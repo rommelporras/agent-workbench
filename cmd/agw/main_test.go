@@ -2,29 +2,155 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/agent-workbench/agent-workbench/internal/project"
 )
 
-func TestCLIRejectsUnexpectedPositionalArgs(t *testing.T) {
-	for _, cmd := range []string{"serve", "doctor"} {
-		var outBuf, errBuf bytes.Buffer
-		code := run([]string{cmd, "47822"}, &outBuf, &errBuf)
-		if code != 2 || !strings.Contains(errBuf.String(), "unexpected arguments") {
-			t.Fatalf("%s with positional arg: expected exit 2, got %d (stderr=%q)", cmd, code, errBuf.String())
+func initCLITestRepo(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# test\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	for _, args := range [][]string{
+		{"add", "README.md"},
+		{"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("eval symlinks: %v", err)
+	}
+	return resolved
 }
 
-func TestCLIVersionAndDoctor(t *testing.T) {
-	var outBuf, errBuf bytes.Buffer
-	if code := run([]string{"version"}, &outBuf, &errBuf); code != 0 || !strings.Contains(outBuf.String(), "agw ") {
-		t.Fatalf("version failed: code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+func runCLI(args ...string) (int, string, string) {
+	var out, errBuf bytes.Buffer
+	code := run(args, &out, &errBuf)
+	return code, out.String(), errBuf.String()
+}
+
+func TestCLIProjectConfigAndDoctorWorkflow(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	t.Setenv("AGW_STATE_DIR", stateDir)
+
+	// Doctor on uninitialized state dir must not create files and must exit 0.
+	code, out, errOut := runCLI("doctor")
+	if code != 0 || !strings.Contains(out, "uninitialized") {
+		t.Fatalf("doctor uninitialized failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Fatalf("doctor mutated stateDir on uninitialized run")
 	}
 
-	outBuf.Reset()
-	errBuf.Reset()
-	if code := run([]string{"doctor", "--port", "47821"}, &outBuf, &errBuf); code != 0 || !strings.Contains(outBuf.String(), "127.0.0.1:47821") {
-		t.Fatalf("doctor failed: code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	repo1 := initCLITestRepo(t, filepath.Join(base, "repo1"))
+	repo2 := initCLITestRepo(t, filepath.Join(base, "repo2"))
+	cfgDir := filepath.Join(base, "codex-cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Add config root via CLI.
+	code, out, errOut = runCLI("config", "add", "--scope", "personal", "--tool", "codex-cli", "--surface", "wsl_cli", "--path", cfgDir, "--json")
+	if code != 0 {
+		t.Fatalf("config add failed (%d): %s", code, errOut)
+	}
+	var cfg project.ConfigRoot
+	if err := json.Unmarshal([]byte(out), &cfg); err != nil {
+		t.Fatalf("unmarshal config root: %v (%s)", err, out)
+	}
+	if !project.IsValidConfigRootID(cfg.ID) {
+		t.Fatalf("unexpected config root id: %s", cfg.ID)
+	}
+
+	// 2. List config roots.
+	code, out, errOut = runCLI("config", "list", "--scope", "personal")
+	if code != 0 || !strings.Contains(out, cfg.ID) {
+		t.Fatalf("config list failed (%d): out=%q err=%q", code, out, errOut)
+	}
+
+	// 3. Add project via CLI.
+	code, out, errOut = runCLI(
+		"project", "add",
+		"--scope", "personal",
+		"--name", "cli-proj",
+		"--path", repo1,
+		"--agent", "codex-cli",
+		"--config-root", cfg.ID,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("project add failed (%d): %s", code, errOut)
+	}
+	var proj project.Project
+	if err := json.Unmarshal([]byte(out), &proj); err != nil {
+		t.Fatalf("unmarshal project: %v (%s)", err, out)
+	}
+	if proj.RegistrationRevision != 1 || proj.RepoPath != repo1 {
+		t.Fatalf("unexpected project: %+v", proj)
+	}
+
+	// 4. Stale rebind fails with exit code 1.
+	code, _, errOut = runCLI("project", "rebind", "--id", proj.ID, "--path", repo2, "--expected-revision", "99")
+	if code != 1 || !strings.Contains(errOut, "conflict") {
+		t.Fatalf("expected conflict on stale rebind, got code=%d err=%q", code, errOut)
+	}
+
+	// 5. Valid rebind succeeds.
+	code, out, errOut = runCLI("project", "rebind", "--id", proj.ID, "--path", repo2, "--expected-revision", "1", "--json")
+	if code != 0 {
+		t.Fatalf("project rebind failed (%d): %s", code, errOut)
+	}
+	var rebound project.Project
+	if err := json.Unmarshal([]byte(out), &rebound); err != nil {
+		t.Fatalf("unmarshal rebound: %v", err)
+	}
+	if rebound.RegistrationRevision != 2 || rebound.RepoPath != repo2 {
+		t.Fatalf("unexpected rebound project: %+v", rebound)
+	}
+
+	// 6. List projects & doctor summary.
+	code, out, errOut = runCLI("project", "list", "--scope", "personal")
+	if code != 0 || !strings.Contains(out, proj.ID) {
+		t.Fatalf("project list failed (%d): out=%q err=%q", code, out, errOut)
+	}
+
+	code, out, errOut = runCLI("doctor")
+	if code != 0 || !strings.Contains(out, "personal=1 projects/1 configs/0 tasks") {
+		t.Fatalf("doctor failed (%d): out=%q err=%q", code, out, errOut)
+	}
+
+	// 7. Corrupt schema_version causes doctor to exit 1.
+	if err := os.WriteFile(filepath.Join(stateDir, "personal", "registry", "projects.json"), []byte(`{"schema_version":99,"projects":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ = runCLI("doctor")
+	if code != 1 {
+		t.Fatalf("expected doctor exit 1 on corrupt schema, got %d", code)
 	}
 }

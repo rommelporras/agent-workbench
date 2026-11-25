@@ -392,3 +392,50 @@ func TestWrapBrowserIsolationMatrix(t *testing.T) {
 		t.Fatalf("rejected requests mutated state: before=%d after=%d", beforeDenials, mutations.Load())
 	}
 }
+
+func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
+	auth, err := security.Config{Port: security.DefaultPort}.Validate()
+	if err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	routes := map[string][]string{
+		"/api/v1/projects":      {http.MethodGet, http.MethodHead},
+		"/api/v1/projects/{id}": {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots":  {http.MethodGet, http.MethodHead},
+	}
+	handler := security.Wrap(auth, routes, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	cases := []struct {
+		name       string
+		method     string
+		target     string
+		wantStatus int
+	}{
+		{"valid project id", http.MethodGet, "/api/v1/projects/proj_0123456789abcdef", http.StatusOK},
+		{"literal template {id} rejected", http.MethodGet, "/api/v1/projects/{id}", http.StatusNotFound},
+		{"invalid project id", http.MethodGet, "/api/v1/projects/bad-id", http.StatusNotFound},
+		{"nested path under project id", http.MethodGet, "/api/v1/projects/proj_0123456789abcdef/extra", http.StatusNotFound},
+		{"POST projects disallowed", http.MethodPost, "/api/v1/projects", http.StatusMethodNotAllowed},
+		{"POST config-roots disallowed", http.MethodPost, "/api/v1/config-roots", http.StatusMethodNotAllowed},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://"+auth.ExpectedHost+tc.target, nil)
+			req.Host = auth.ExpectedHost
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+			if tc.method == http.MethodPost {
+				req.Header.Set("Origin", auth.CanonicalOrigin)
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
+	}
+}

@@ -132,15 +132,26 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
 
     // 2. Framing blocked by CSP frame-ancestors 'none' + X-Frame-Options: DENY.
     const framePage = await context.newPage();
+    let frameAttempted = false;
+    let frameBlockedOrDenied = false;
+    framePage.on("request", (req) => {
+      if (req.url() === `http://localhost:${agwPort}/`) frameAttempted = true;
+    });
+    framePage.on("requestfailed", (req) => {
+      if (req.url() === `http://localhost:${agwPort}/`) frameBlockedOrDenied = true;
+    });
     const frameResponsePromise = framePage
       .waitForResponse((r) => r.url() === `http://localhost:${agwPort}/`, { timeout: 5000 })
       .catch(() => null);
     await framePage.goto(`http://localhost:${attackerPort}/frame`, { waitUntil: "networkidle" });
     const frameResp = await frameResponsePromise;
+    expect(frameAttempted).toBe(true);
     if (frameResp) {
       expect(frameResp.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
       expect(frameResp.headers()["x-frame-options"]).toBe("DENY");
+      frameBlockedOrDenied = true;
     }
+    expect(frameBlockedOrDenied).toBe(true);
     const victimHandle = await framePage.$("#victim");
     expect(victimHandle).not.toBeNull();
     const victimFrame = await victimHandle!.contentFrame();

@@ -9,12 +9,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
 )
@@ -86,8 +90,10 @@ func TestGeneralOptionsStarOverRealListener(t *testing.T) {
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("OPTIONS * (host=%q): expected 403, got %d", host, resp.StatusCode)
 		}
-		if resp.Header.Get("Access-Control-Allow-Origin") != "" || resp.Header.Get("Access-Control-Allow-Methods") != "" {
-			t.Fatalf("OPTIONS * (host=%q): unexpected CORS headers: %+v", host, resp.Header)
+		for k := range resp.Header {
+			if strings.HasPrefix(strings.ToLower(k), "access-control-allow-") {
+				t.Fatalf("OPTIONS * (host=%q): unexpected CORS header %q in %+v", host, k, resp.Header)
+			}
 		}
 	}
 }
@@ -290,5 +296,188 @@ func TestBindConflictDetected(t *testing.T) {
 	_, err = net.Listen("tcp", occupied.Addr().String())
 	if err == nil {
 		t.Fatal("expected bind conflict error on occupied loopback port")
+	}
+}
+
+func initTestRepoForServer(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# test\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	for _, args := range [][]string{
+		{"add", "README.md"},
+		{"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	return dir
+}
+
+func TestGatedRegistryReadAPIs(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	pRepo := initTestRepoForServer(t, filepath.Join(base, "p-repo"))
+	wRepo := initTestRepoForServer(t, filepath.Join(base, "w-repo"))
+	pCfgDir := filepath.Join(base, "p-cfg")
+	wCfgDir := filepath.Join(base, "w-cfg")
+	if err := os.MkdirAll(pCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:   project.ScopePersonal,
+		Tool:    "codex-cli",
+		Surface: project.SurfaceWSLCLI,
+		Path:    pCfgDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:   project.ScopeWork,
+		Tool:    "codex-cli",
+		Surface: project.SurfaceWSLCLI,
+		Path:    wCfgDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pProj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "personal-app",
+		RepoPath:      pRepo,
+		AllowedAgents: []string{"codex-cli"},
+		ConfigRootIDs: []string{pCfg.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wProj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopeWork,
+		Name:          "work-app",
+		RepoPath:      wRepo,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auth, _ := (security.Config{Port: 47821}).Validate()
+	doReq := func(srv *server.Server, method, target string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://"+auth.ExpectedHost+target, nil)
+		r.Host = auth.ExpectedHost
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set("X-AGW-Request", "1")
+		if method == http.MethodPost {
+			r.Header.Set("Origin", auth.CanonicalOrigin)
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		return w
+	}
+
+	// 1. Default server denies all private reads with 403.
+	defaultSrv, err := server.New(auth, "test", testStaticFS(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/v1/projects", "/api/v1/projects/" + pProj.ID, "/api/v1/config-roots"} {
+		if w := doReq(defaultSrv, http.MethodGet, path); w.Code != http.StatusForbidden {
+			t.Fatalf("default GET %s = %d, want 403", path, w.Code)
+		}
+	}
+
+	// 2. Personal-only server filters out work scope and masks project IDs in logs.
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	personalSrv, err := server.NewWithOptions(auth, "test", testStaticFS(), logger, server.Options{
+		Store:               store,
+		EnablePersonalReads: true,
+		EnableWorkReads:     false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := doReq(personalSrv, http.MethodGet, "/api/v1/projects")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/projects = %d: %s", w.Code, w.Body.String())
+	}
+	var listResp struct {
+		Projects []project.Project `json:"projects"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Projects) != 1 || listResp.Projects[0].ID != pProj.ID {
+		t.Fatalf("expected only personal project, got %+v", listResp.Projects)
+	}
+
+	if w := doReq(personalSrv, http.MethodGet, "/api/v1/projects?scope=work"); w.Code != http.StatusForbidden {
+		t.Fatalf("GET /api/v1/projects?scope=work = %d, want 403", w.Code)
+	}
+	if w := doReq(personalSrv, http.MethodGet, "/api/v1/projects?scope=personal&scope=work"); w.Code != http.StatusBadRequest {
+		t.Fatalf("GET /api/v1/projects multi-scope = %d, want 400", w.Code)
+	}
+	if w := doReq(personalSrv, http.MethodGet, "/api/v1/projects/"+pProj.ID); w.Code != http.StatusOK {
+		t.Fatalf("GET personal project by ID = %d", w.Code)
+	}
+	if w := doReq(personalSrv, http.MethodGet, "/api/v1/projects/"+wProj.ID); w.Code != http.StatusNotFound {
+		t.Fatalf("GET work project by ID when disabled = %d, want 404", w.Code)
+	}
+
+	cfgW := doReq(personalSrv, http.MethodGet, "/api/v1/config-roots")
+	if cfgW.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/config-roots = %d", cfgW.Code)
+	}
+	var cfgResp struct {
+		ConfigRoots []project.ConfigRoot `json:"config_roots"`
+	}
+	if err := json.Unmarshal(cfgW.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgResp.ConfigRoots) != 1 || cfgResp.ConfigRoots[0].ID != pCfg.ID {
+		t.Fatalf("expected only personal config root, got %+v", cfgResp.ConfigRoots)
+	}
+
+	// POST registration routes remain disallowed (405).
+	if w := doReq(personalSrv, http.MethodPost, "/api/v1/projects"); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/v1/projects = %d, want 405", w.Code)
+	}
+	if w := doReq(personalSrv, http.MethodPost, "/api/v1/config-roots"); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/v1/config-roots = %d, want 405", w.Code)
+	}
+
+	// Logs must use fixed route template and never leak the project ID.
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"/api/v1/projects/{id}"`) {
+		t.Fatalf("expected fixed-cardinality route in logs, got %s", logs)
+	}
+	if strings.Contains(logs, pProj.ID) || strings.Contains(logs, wProj.ID) {
+		t.Fatalf("project ID leaked into logs: %s", logs)
 	}
 }

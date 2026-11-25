@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 )
 
@@ -23,7 +24,14 @@ const (
 	maxSmokeMsgLen    = 256
 )
 
-// Server hosts the Milestone 0 embedded SPA and browser-isolated API.
+// Options configures optional Milestone 1+ store access and read gates.
+type Options struct {
+	Store               *project.Store
+	EnablePersonalReads bool
+	EnableWorkReads     bool
+}
+
+// Server hosts the Milestone 0/1 embedded SPA and browser-isolated API.
 type Server struct {
 	auth       security.Authority
 	version    string
@@ -31,11 +39,17 @@ type Server struct {
 	smokeCount atomic.Int64
 	staticFS   fs.FS
 	logger     *slog.Logger
+	opts       Options
 	handler    http.Handler
 }
 
-// New constructs a Server with strict security middleware and finite timeouts.
+// New constructs a Server with default zero-login Milestone 0 options.
 func New(auth security.Authority, version string, staticFS fs.FS, logger *slog.Logger) (*Server, error) {
+	return NewWithOptions(auth, version, staticFS, logger, Options{})
+}
+
+// NewWithOptions constructs a Server with strict security middleware, finite timeouts, and read gates.
+func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, logger *slog.Logger, opts Options) (*Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
@@ -56,17 +70,24 @@ func New(auth security.Authority, version string, staticFS fs.FS, logger *slog.L
 		instanceID: newInstanceID(),
 		staticFS:   staticFS,
 		logger:     logger,
+		opts:       opts,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/api/v1/health", s.handleAPIHealth)
 	mux.HandleFunc("/api/v1/smoke", s.handleSmoke)
+	mux.HandleFunc("/api/v1/projects", s.handleProjects)
+	mux.HandleFunc("/api/v1/projects/", s.handleProjectByID)
+	mux.HandleFunc("/api/v1/config-roots", s.handleConfigRoots)
 	mux.HandleFunc("/", s.handleStatic)
 
 	apiRoutes := map[string][]string{
-		"/api/v1/health": {http.MethodGet, http.MethodHead},
-		"/api/v1/smoke":  {http.MethodPost},
+		"/api/v1/health":        {http.MethodGet, http.MethodHead},
+		"/api/v1/smoke":         {http.MethodPost},
+		"/api/v1/projects":      {http.MethodGet, http.MethodHead},
+		"/api/v1/projects/{id}": {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots":  {http.MethodGet, http.MethodHead},
 	}
 
 	secured := security.Wrap(auth, apiRoutes, mux)
@@ -116,14 +137,20 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
+	milestone := "m0"
+	ceiling := "zero-login-m0"
+	if s.opts.EnablePersonalReads || s.opts.EnableWorkReads {
+		milestone = "m1"
+		ceiling = "gated-reads-m1"
+	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
 		"status":      "ok",
 		"product":     "agent-workbench",
 		"version":     s.version,
 		"instance_id": s.instanceID,
-		"milestone":   "m0",
+		"milestone":   milestone,
 		"listen_addr": s.auth.ListenAddr,
-		"ceiling":     "zero-login-m0",
+		"ceiling":     ceiling,
 		"smoke_count": s.smokeCount.Load(),
 	})
 }
@@ -163,6 +190,112 @@ func (s *Server) handleSmoke(w http.ResponseWriter, r *http.Request) {
 		"smoke_count": count,
 		"side_effect": "in-memory-synthetic-only",
 	})
+}
+
+func (s *Server) allowedReadScopes() []project.Scope {
+	var scopes []project.Scope
+	if s.opts.EnablePersonalReads {
+		scopes = append(scopes, project.ScopePersonal)
+	}
+	if s.opts.EnableWorkReads {
+		scopes = append(scopes, project.ScopeWork)
+	}
+	return scopes
+}
+
+func (s *Server) resolveRequestedScopes(w http.ResponseWriter, r *http.Request) ([]project.Scope, bool) {
+	allowed := s.allowedReadScopes()
+	if len(allowed) == 0 {
+		writeJSON(w, r, http.StatusForbidden, map[string]string{"error": "private registry reads disabled"})
+		return nil, false
+	}
+	if s.opts.Store == nil {
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "registry store not configured"})
+		return nil, false
+	}
+	if scopeVals, hasScope := r.URL.Query()["scope"]; hasScope {
+		if len(scopeVals) != 1 || strings.TrimSpace(scopeVals[0]) == "" {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid scope"})
+			return nil, false
+		}
+		sc := project.Scope(strings.TrimSpace(scopeVals[0]))
+		if !project.ValidScope(sc) {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid scope"})
+			return nil, false
+		}
+		permitted := false
+		for _, a := range allowed {
+			if a == sc {
+				permitted = true
+				break
+			}
+		}
+		if !permitted {
+			writeJSON(w, r, http.StatusForbidden, map[string]string{"error": "requested scope reads disabled"})
+			return nil, false
+		}
+		return []project.Scope{sc}, true
+	}
+	return allowed, true
+}
+
+func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	projects, err := s.opts.Store.ListProjects(scopes...)
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	if projects == nil {
+		projects = []project.Project{}
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"projects": projects})
+}
+
+func (s *Server) handleProjectByID(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/v1/projects/")
+	proj, err := s.opts.Store.GetProject(id, scopes...)
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"project": proj})
+}
+
+func (s *Server) handleConfigRoots(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	roots, err := s.opts.Store.ListConfigRoots(scopes...)
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	if roots == nil {
+		roots = []project.ConfigRoot{}
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"config_roots": roots})
+}
+
+func writeStoreError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, project.ErrNotFound):
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+	case errors.Is(err, project.ErrInvalidInput):
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	case errors.Is(err, project.ErrUnsupportedSchema):
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "registry schema unsupported"})
+	default:
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+	}
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
@@ -248,8 +381,11 @@ func safeLogMethod(m string) string {
 
 func safeLogRoute(p string) string {
 	switch {
-	case p == "/", p == "/healthz", p == "/api/v1/health", p == "/api/v1/smoke":
+	case p == "/", p == "/healthz", p == "/api/v1/health", p == "/api/v1/smoke",
+		p == "/api/v1/projects", p == "/api/v1/config-roots":
 		return p
+	case strings.HasPrefix(p, "/api/v1/projects/"):
+		return "/api/v1/projects/{id}"
 	case strings.HasPrefix(p, "/assets/"):
 		return "/assets/*"
 	default:

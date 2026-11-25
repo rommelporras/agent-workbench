@@ -1,0 +1,857 @@
+package project
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	registryDirName     = "registry"
+	projectsFileName    = "projects.json"
+	configRootsFileName = "config-roots.json"
+	tasksFileName       = "tasks.json"
+	gitCommandTimeout   = 5 * time.Second
+	maxGitOutputBytes   = 64 << 10 // 64 KiB
+)
+
+// Store manages the split personal and work project registries on disk.
+type Store struct {
+	stateDir string
+	now      func() time.Time
+}
+
+// DefaultStateDir returns AGW_STATE_DIR if set, otherwise ~/.local/share/agent-workbench.
+func DefaultStateDir() (string, error) {
+	if override := strings.TrimSpace(os.Getenv("AGW_STATE_DIR")); override != "" {
+		abs, err := filepath.Abs(override)
+		if err != nil {
+			return "", fmt.Errorf("resolve AGW_STATE_DIR: %w", err)
+		}
+		return filepath.Clean(abs), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return filepath.Join(home, ".local", "share", "agent-workbench"), nil
+}
+
+// NewStore constructs a Store rooted at stateDir.
+func NewStore(stateDir string) (*Store, error) {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, fmt.Errorf("%w: state directory is required", ErrInvalidInput)
+	}
+	abs, err := filepath.Abs(stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve state directory: %w", err)
+	}
+	return &Store{
+		stateDir: filepath.Clean(abs),
+		now:      func() time.Time { return time.Now().UTC() },
+	}, nil
+}
+
+// StateDir returns the store's root state directory.
+func (s *Store) StateDir() string {
+	return s.stateDir
+}
+
+func (s *Store) storePath(scope Scope, fileName string) string {
+	return filepath.Join(s.stateDir, string(scope), registryDirName, fileName)
+}
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (lb *limitedBuffer) Write(p []byte) (int, error) {
+	rem := lb.limit - lb.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			lb.buf.Write(p[:rem])
+		} else {
+			lb.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+// ResolveGitRepo resolves a candidate repository root using constrained, offline Git flags.
+func ResolveGitRepo(path string) (GitResolution, error) {
+	if strings.TrimSpace(path) == "" {
+		return GitResolution{}, fmt.Errorf("%w: path is required", ErrInvalidInput)
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return GitResolution{}, fmt.Errorf("%w: invalid path: %v", ErrInvalidInput, err)
+	}
+	info, err := os.Stat(absPath)
+	if err != nil || !info.IsDir() {
+		return GitResolution{}, fmt.Errorf("%w: path must be an existing directory", ErrInvalidInput)
+	}
+	canonicalPath, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return GitResolution{}, fmt.Errorf("%w: resolve symlinks: %v", ErrInvalidInput, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), gitCommandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		ctx,
+		"git",
+		"--no-optional-locks",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=/dev/null",
+		"rev-parse",
+		"--show-toplevel",
+		"--git-common-dir",
+	)
+	cmd.Dir = canonicalPath
+	cmd.Env = sanitizedGitEnv()
+
+	stdout := &limitedBuffer{limit: maxGitOutputBytes}
+	stderr := &limitedBuffer{limit: maxGitOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		errText := strings.TrimSpace(stderr.buf.String())
+		if errText == "" {
+			errText = err.Error()
+		}
+		return GitResolution{}, fmt.Errorf("%w: %s", ErrNotGitRepo, errText)
+	}
+
+	lines := strings.Split(strings.TrimSpace(stdout.buf.String()), "\n")
+	if len(lines) != 2 {
+		return GitResolution{}, fmt.Errorf("%w: unexpected git rev-parse output", ErrNotGitRepo)
+	}
+	topLevel, err := filepath.EvalSymlinks(strings.TrimSpace(lines[0]))
+	if err != nil {
+		return GitResolution{}, fmt.Errorf("%w: resolve git toplevel: %v", ErrNotGitRepo, err)
+	}
+	rawCommon := strings.TrimSpace(lines[1])
+	if !filepath.IsAbs(rawCommon) {
+		rawCommon = filepath.Join(canonicalPath, rawCommon)
+	}
+	commonDir, err := filepath.EvalSymlinks(filepath.Clean(rawCommon))
+	if err != nil {
+		return GitResolution{}, fmt.Errorf("%w: resolve git common dir: %v", ErrNotGitRepo, err)
+	}
+
+	if canonicalPath != topLevel {
+		return GitResolution{}, fmt.Errorf("%w: got %s, repo root is %s", ErrSubdirectoryNotRoot, canonicalPath, topLevel)
+	}
+	return GitResolution{
+		RepoPath:     topLevel,
+		GitCommonDir: commonDir,
+	}, nil
+}
+
+func sanitizedGitEnv() []string {
+	var env []string
+	for _, key := range []string{"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"} {
+		if val, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+val)
+		}
+	}
+	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
+	return env
+}
+
+// AddProject registers a Git repository root in the requested scope using canonical dual-scope locking.
+func (s *Store) AddProject(input AddProjectInput) (Project, error) {
+	if !ValidScope(input.Scope) {
+		return Project{}, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, input.Scope)
+	}
+	name := strings.TrimSpace(input.Name)
+	if name == "" {
+		return Project{}, fmt.Errorf("%w: project name is required", ErrInvalidInput)
+	}
+	agents, err := normalizeAgents(input.AllowedAgents)
+	if err != nil {
+		return Project{}, err
+	}
+	classification, err := ValidateClassification(input.Scope, input.DefaultClassification)
+	if err != nil {
+		return Project{}, err
+	}
+	res, err := ResolveGitRepo(input.RepoPath)
+	if err != nil {
+		return Project{}, err
+	}
+	if err := s.checkStateNotInsidePaths(res.RepoPath, res.GitCommonDir); err != nil {
+		return Project{}, err
+	}
+
+	unlock, err := lockBothScopes(s.stateDir)
+	if err != nil {
+		return Project{}, err
+	}
+	defer unlock()
+
+	targetStore, err := s.readProjectsUnlocked(input.Scope)
+	if err != nil {
+		return Project{}, err
+	}
+	otherProjects, err := s.readProjectsUnlocked(OtherScope(input.Scope))
+	if err != nil {
+		return Project{}, err
+	}
+	otherConfigs, err := s.readConfigRootsUnlocked(OtherScope(input.Scope))
+	if err != nil {
+		return Project{}, err
+	}
+
+	if err := checkCrossScopeProjectConflict(otherProjects.Projects, otherConfigs.ConfigRoots, res); err != nil {
+		return Project{}, err
+	}
+	for _, existing := range targetStore.Projects {
+		if existing.RepoPath == res.RepoPath {
+			return Project{}, fmt.Errorf("%w: repo_path %s is already registered in %s scope", ErrConflict, res.RepoPath, input.Scope)
+		}
+	}
+
+	configIDs, err := s.validateConfigRootIDsUnlocked(input.Scope, input.ConfigRootIDs)
+	if err != nil {
+		return Project{}, err
+	}
+
+	id, err := newOpaqueID("proj_")
+	if err != nil {
+		return Project{}, err
+	}
+	now := s.now()
+	proj := Project{
+		SchemaVersion:         SchemaVersion,
+		ID:                    id,
+		Name:                  name,
+		Scope:                 input.Scope,
+		RepoPath:              res.RepoPath,
+		GitCommonDir:          res.GitCommonDir,
+		DefaultClassification: classification,
+		PolicyRevision:        1,
+		AllowedAgents:         agents,
+		ConfigRootIDs:         configIDs,
+		RegistrationRevision:  1,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+	}
+	targetStore.Projects = append(targetStore.Projects, proj)
+	if err := writeJSONAtomic(s.storePath(input.Scope, projectsFileName), targetStore); err != nil {
+		return Project{}, err
+	}
+	return proj, nil
+}
+
+// ListProjects returns registered projects for the specified scopes (both scopes if none specified).
+func (s *Store) ListProjects(scopes ...Scope) ([]Project, error) {
+	selected, err := normalizeScopeList(scopes)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := lockSelectedScopes(s.stateDir, selected)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	var out []Project
+	for _, sc := range selected {
+		st, err := s.readProjectsUnlocked(sc)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st.Projects...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+// GetProject returns a single project by opaque ID from the allowed scopes.
+func (s *Store) GetProject(id string, scopes ...Scope) (Project, error) {
+	if !IsValidProjectID(id) {
+		return Project{}, fmt.Errorf("%w: invalid project id %q", ErrInvalidInput, id)
+	}
+	selected, err := normalizeScopeList(scopes)
+	if err != nil {
+		return Project{}, err
+	}
+	unlock, err := lockSelectedScopes(s.stateDir, selected)
+	if err != nil {
+		return Project{}, err
+	}
+	defer unlock()
+
+	for _, sc := range selected {
+		st, err := s.readProjectsUnlocked(sc)
+		if err != nil {
+			return Project{}, err
+		}
+		for _, p := range st.Projects {
+			if p.ID == id {
+				return p, nil
+			}
+		}
+	}
+	return Project{}, fmt.Errorf("%w: project %s", ErrNotFound, id)
+}
+
+// RebindProject updates an existing project's repo_path using optimistic concurrency (ExpectedRevision).
+func (s *Store) RebindProject(input RebindProjectInput) (Project, error) {
+	if !IsValidProjectID(input.ID) {
+		return Project{}, fmt.Errorf("%w: invalid project id %q", ErrInvalidInput, input.ID)
+	}
+	if input.ExpectedRevision < 1 {
+		return Project{}, fmt.Errorf("%w: expected_revision must be >= 1", ErrInvalidInput)
+	}
+	res, err := ResolveGitRepo(input.NewRepoPath)
+	if err != nil {
+		return Project{}, err
+	}
+	if err := s.checkStateNotInsidePaths(res.RepoPath, res.GitCommonDir); err != nil {
+		return Project{}, err
+	}
+
+	unlock, err := lockBothScopes(s.stateDir)
+	if err != nil {
+		return Project{}, err
+	}
+	defer unlock()
+
+	for _, sc := range AllScopes() {
+		targetStore, err := s.readProjectsUnlocked(sc)
+		if err != nil {
+			return Project{}, err
+		}
+		idx := -1
+		for i := range targetStore.Projects {
+			if targetStore.Projects[i].ID == input.ID {
+				idx = i
+				break
+			}
+		}
+		if idx == -1 {
+			continue
+		}
+
+		proj := targetStore.Projects[idx]
+		if proj.RegistrationRevision != input.ExpectedRevision {
+			return Project{}, fmt.Errorf("%w: expected revision %d, actual %d", ErrConflict, input.ExpectedRevision, proj.RegistrationRevision)
+		}
+
+		otherProjects, err := s.readProjectsUnlocked(OtherScope(sc))
+		if err != nil {
+			return Project{}, err
+		}
+		otherConfigs, err := s.readConfigRootsUnlocked(OtherScope(sc))
+		if err != nil {
+			return Project{}, err
+		}
+		if err := checkCrossScopeProjectConflict(otherProjects.Projects, otherConfigs.ConfigRoots, res); err != nil {
+			return Project{}, err
+		}
+		for i, existing := range targetStore.Projects {
+			if i != idx && existing.RepoPath == res.RepoPath {
+				return Project{}, fmt.Errorf("%w: repo_path %s is already registered in %s scope", ErrConflict, res.RepoPath, sc)
+			}
+		}
+
+		proj.RepoPath = res.RepoPath
+		proj.GitCommonDir = res.GitCommonDir
+		proj.RegistrationRevision++
+		proj.UpdatedAt = s.now()
+		targetStore.Projects[idx] = proj
+		if err := writeJSONAtomic(s.storePath(sc, projectsFileName), targetStore); err != nil {
+			return Project{}, err
+		}
+		return proj, nil
+	}
+
+	return Project{}, fmt.Errorf("%w: project %s", ErrNotFound, input.ID)
+}
+
+// AddConfigRoot registers a native agent config directory in the requested scope.
+func (s *Store) AddConfigRoot(input AddConfigRootInput) (ConfigRoot, error) {
+	if !ValidScope(input.Scope) {
+		return ConfigRoot{}, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, input.Scope)
+	}
+	if !ValidAgent(input.Tool) {
+		return ConfigRoot{}, fmt.Errorf("%w: unsupported tool %q", ErrInvalidInput, input.Tool)
+	}
+	surface := input.Surface
+	if surface == "" {
+		surface = SurfaceWSLCLI
+	}
+	if !ValidSurface(surface) {
+		return ConfigRoot{}, fmt.Errorf("%w: unsupported surface %q", ErrInvalidInput, surface)
+	}
+
+	logicalPath, expectedResolved, observedResolved, expectedKind, err := resolveConfigRootPaths(input.Path, input.Optional)
+	if err != nil {
+		return ConfigRoot{}, err
+	}
+	if err := s.checkStateNotInsidePaths(logicalPath, expectedResolved); err != nil {
+		return ConfigRoot{}, err
+	}
+
+	unlock, err := lockBothScopes(s.stateDir)
+	if err != nil {
+		return ConfigRoot{}, err
+	}
+	defer unlock()
+
+	targetStore, err := s.readConfigRootsUnlocked(input.Scope)
+	if err != nil {
+		return ConfigRoot{}, err
+	}
+	otherConfigs, err := s.readConfigRootsUnlocked(OtherScope(input.Scope))
+	if err != nil {
+		return ConfigRoot{}, err
+	}
+	otherProjects, err := s.readProjectsUnlocked(OtherScope(input.Scope))
+	if err != nil {
+		return ConfigRoot{}, err
+	}
+
+	for _, existing := range otherConfigs.ConfigRoots {
+		if pathsOverlap(existing.ExpectedResolvedPath, expectedResolved) || pathsOverlap(existing.LogicalPath, logicalPath) {
+			return ConfigRoot{}, fmt.Errorf("%w: config root %s overlaps %s in %s scope", ErrCrossScopeConflict, expectedResolved, existing.ExpectedResolvedPath, OtherScope(input.Scope))
+		}
+	}
+	for _, existing := range otherProjects.Projects {
+		if pathsOverlap(existing.RepoPath, expectedResolved) || pathsOverlap(existing.RepoPath, logicalPath) ||
+			pathsOverlap(existing.GitCommonDir, expectedResolved) || pathsOverlap(existing.GitCommonDir, logicalPath) {
+			return ConfigRoot{}, fmt.Errorf("%w: config root %s overlaps project %s in %s scope", ErrCrossScopeConflict, expectedResolved, existing.RepoPath, OtherScope(input.Scope))
+		}
+	}
+	for _, existing := range targetStore.ConfigRoots {
+		if existing.Tool == input.Tool && existing.Surface == surface &&
+			(existing.ExpectedResolvedPath == expectedResolved || existing.LogicalPath == logicalPath) {
+			return ConfigRoot{}, fmt.Errorf("%w: config root (%s, %s, %s) already registered", ErrConflict, input.Tool, surface, logicalPath)
+		}
+	}
+
+	id, err := newOpaqueID("cfg_")
+	if err != nil {
+		return ConfigRoot{}, err
+	}
+	now := s.now()
+	root := ConfigRoot{
+		SchemaVersion:        SchemaVersion,
+		ID:                   id,
+		Tool:                 input.Tool,
+		Surface:              surface,
+		Scope:                input.Scope,
+		LogicalPath:          logicalPath,
+		ExpectedResolvedPath: expectedResolved,
+		ObservedResolvedPath: observedResolved,
+		ExpectedKind:         expectedKind,
+		WritePolicy:          "read_only",
+		RegistrationRevision: 1,
+		ObservedAt:           now,
+		IncludeGlobs:         nonNilSlice(input.IncludeGlobs),
+		ExcludeGlobs:         nonNilSlice(input.ExcludeGlobs),
+		SnapshotExcludeGlobs: nonNilSlice(input.SnapshotExcludeGlobs),
+		Optional:             input.Optional,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	targetStore.ConfigRoots = append(targetStore.ConfigRoots, root)
+	if err := writeJSONAtomic(s.storePath(input.Scope, configRootsFileName), targetStore); err != nil {
+		return ConfigRoot{}, err
+	}
+	return root, nil
+}
+
+// ListConfigRoots returns registered config roots for the specified scopes (both scopes if none specified).
+func (s *Store) ListConfigRoots(scopes ...Scope) ([]ConfigRoot, error) {
+	selected, err := normalizeScopeList(scopes)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := lockSelectedScopes(s.stateDir, selected)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	var out []ConfigRoot
+	for _, sc := range selected {
+		st, err := s.readConfigRootsUnlocked(sc)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st.ConfigRoots...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+// ResolveTaskID returns an existing opaque task_<16-hex> mapping or creates a new one for (projectID, externalRef).
+func (s *Store) ResolveTaskID(scope Scope, projectID, externalRef string) (TaskMapping, error) {
+	if !ValidScope(scope) {
+		return TaskMapping{}, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
+	}
+	if !IsValidProjectID(projectID) {
+		return TaskMapping{}, fmt.Errorf("%w: invalid project id %q", ErrInvalidInput, projectID)
+	}
+	ref := strings.TrimSpace(externalRef)
+	if ref == "" || strings.ContainsAny(ref, "\r\n\x00") {
+		return TaskMapping{}, fmt.Errorf("%w: invalid external task ref", ErrInvalidInput)
+	}
+
+	lk, err := lockScope(s.stateDir, scope)
+	if err != nil {
+		return TaskMapping{}, err
+	}
+	defer lk.release()
+
+	projStore, err := s.readProjectsUnlocked(scope)
+	if err != nil {
+		return TaskMapping{}, err
+	}
+	foundProject := false
+	for _, p := range projStore.Projects {
+		if p.ID == projectID {
+			foundProject = true
+			break
+		}
+	}
+	if !foundProject {
+		return TaskMapping{}, fmt.Errorf("%w: project %s in scope %s", ErrNotFound, projectID, scope)
+	}
+
+	taskStore, err := s.readTasksUnlocked(scope)
+	if err != nil {
+		return TaskMapping{}, err
+	}
+	for _, t := range taskStore.Tasks {
+		if t.ProjectID == projectID && t.ExternalRef == ref {
+			return t, nil
+		}
+	}
+
+	taskID, err := newOpaqueID("task_")
+	if err != nil {
+		return TaskMapping{}, err
+	}
+	mapping := TaskMapping{
+		SchemaVersion: SchemaVersion,
+		TaskID:        taskID,
+		ProjectID:     projectID,
+		ExternalRef:   ref,
+		CreatedAt:     s.now(),
+	}
+	taskStore.Tasks = append(taskStore.Tasks, mapping)
+	if err := writeJSONAtomic(s.storePath(scope, tasksFileName), taskStore); err != nil {
+		return TaskMapping{}, err
+	}
+	return mapping, nil
+}
+
+// InspectScopeReadOnly performs non-mutating permission and schema checks for doctor.
+func (s *Store) InspectScopeReadOnly(scope Scope) (ScopeInspection, error) {
+	if !ValidScope(scope) {
+		return ScopeInspection{}, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
+	}
+	scopeDir := filepath.Join(s.stateDir, string(scope))
+	info, err := os.Lstat(scopeDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ScopeInspection{Scope: scope, Exists: false}, nil
+		}
+		return ScopeInspection{}, fmt.Errorf("stat %s: %w", scopeDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		return ScopeInspection{}, fmt.Errorf("%w: %s has mode %o", ErrInsecurePermissions, scopeDir, info.Mode().Perm())
+	}
+
+	regDir := filepath.Join(scopeDir, registryDirName)
+	if rInfo, err := os.Lstat(regDir); err == nil {
+		if rInfo.Mode()&os.ModeSymlink != 0 || !rInfo.IsDir() || rInfo.Mode().Perm()&0o077 != 0 {
+			return ScopeInspection{}, fmt.Errorf("%w: %s has mode %o", ErrInsecurePermissions, regDir, rInfo.Mode().Perm())
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ScopeInspection{}, fmt.Errorf("stat %s: %w", regDir, err)
+	}
+
+	projs, err := s.readProjectsUnlocked(scope)
+	if err != nil {
+		return ScopeInspection{}, err
+	}
+	cfgs, err := s.readConfigRootsUnlocked(scope)
+	if err != nil {
+		return ScopeInspection{}, err
+	}
+	tasks, err := s.readTasksUnlocked(scope)
+	if err != nil {
+		return ScopeInspection{}, err
+	}
+	return ScopeInspection{
+		Scope:       scope,
+		Exists:      true,
+		Projects:    len(projs.Projects),
+		ConfigRoots: len(cfgs.ConfigRoots),
+		Tasks:       len(tasks.Tasks),
+	}, nil
+}
+
+func (s *Store) readProjectsUnlocked(scope Scope) (ProjectStore, error) {
+	return readJSONFile(s.storePath(scope, projectsFileName), ProjectStore{
+		SchemaVersion: SchemaVersion,
+		Projects:      []Project{},
+	}, func(st ProjectStore) error {
+		for i, p := range st.Projects {
+			if p.SchemaVersion != SchemaVersion {
+				return fmt.Errorf("%w: project[%d] schema_version=%d", ErrUnsupportedSchema, i, p.SchemaVersion)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) readConfigRootsUnlocked(scope Scope) (ConfigRootStore, error) {
+	return readJSONFile(s.storePath(scope, configRootsFileName), ConfigRootStore{
+		SchemaVersion: SchemaVersion,
+		ConfigRoots:   []ConfigRoot{},
+	}, func(st ConfigRootStore) error {
+		for i, c := range st.ConfigRoots {
+			if c.SchemaVersion != SchemaVersion {
+				return fmt.Errorf("%w: config_root[%d] schema_version=%d", ErrUnsupportedSchema, i, c.SchemaVersion)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) readTasksUnlocked(scope Scope) (TaskStore, error) {
+	return readJSONFile(s.storePath(scope, tasksFileName), TaskStore{
+		SchemaVersion: SchemaVersion,
+		Tasks:         []TaskMapping{},
+	}, func(st TaskStore) error {
+		for i, t := range st.Tasks {
+			if t.SchemaVersion != SchemaVersion {
+				return fmt.Errorf("%w: task[%d] schema_version=%d", ErrUnsupportedSchema, i, t.SchemaVersion)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) validateConfigRootIDsUnlocked(scope Scope, ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return []string{}, nil
+	}
+	cfgStore, err := s.readConfigRootsUnlocked(scope)
+	if err != nil {
+		return nil, err
+	}
+	known := make(map[string]struct{}, len(cfgStore.ConfigRoots))
+	for _, cr := range cfgStore.ConfigRoots {
+		known[cr.ID] = struct{}{}
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if !IsValidConfigRootID(trimmed) {
+			return nil, fmt.Errorf("%w: invalid config_root_id %q", ErrInvalidInput, id)
+		}
+		if _, ok := known[trimmed]; !ok {
+			return nil, fmt.Errorf("%w: config_root_id %s not found in %s scope", ErrNotFound, trimmed, scope)
+		}
+		if !slices.Contains(out, trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) checkStateNotInsidePaths(paths ...string) error {
+	stateResolved := resolveExistingOrClean(s.stateDir)
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if pathsOverlap(stateResolved, p) {
+			return fmt.Errorf("%w: state=%s path=%s", ErrStateInsideRepo, stateResolved, p)
+		}
+	}
+	return nil
+}
+
+func checkCrossScopeProjectConflict(otherProjects []Project, otherConfigs []ConfigRoot, res GitResolution) error {
+	for _, p := range otherProjects {
+		if p.GitCommonDir == res.GitCommonDir {
+			return fmt.Errorf("%w: git_common_dir %s already registered in %s scope", ErrCrossScopeConflict, res.GitCommonDir, p.Scope)
+		}
+		if pathsOverlap(p.RepoPath, res.RepoPath) {
+			return fmt.Errorf("%w: repo_path %s overlaps %s in %s scope", ErrCrossScopeConflict, res.RepoPath, p.RepoPath, p.Scope)
+		}
+	}
+	for _, c := range otherConfigs {
+		if pathsOverlap(c.ExpectedResolvedPath, res.RepoPath) || pathsOverlap(c.LogicalPath, res.RepoPath) ||
+			pathsOverlap(c.ExpectedResolvedPath, res.GitCommonDir) || pathsOverlap(c.LogicalPath, res.GitCommonDir) {
+			return fmt.Errorf("%w: repo_path %s overlaps config root %s in %s scope", ErrCrossScopeConflict, res.RepoPath, c.ExpectedResolvedPath, c.Scope)
+		}
+	}
+	return nil
+}
+
+func normalizeAgents(agents []string) ([]string, error) {
+	if len(agents) == 0 {
+		return nil, fmt.Errorf("%w: at least one allowed agent is required", ErrInvalidInput)
+	}
+	out := make([]string, 0, len(agents))
+	for _, a := range agents {
+		trimmed := strings.TrimSpace(a)
+		if !ValidAgent(trimmed) {
+			return nil, fmt.Errorf("%w: unsupported agent %q", ErrInvalidInput, a)
+		}
+		if !slices.Contains(out, trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	return out, nil
+}
+
+func nonNilSlice(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func normalizeScopeList(scopes []Scope) ([]Scope, error) {
+	if len(scopes) == 0 {
+		return AllScopes(), nil
+	}
+	var hasPersonal, hasWork bool
+	for _, sc := range scopes {
+		if !ValidScope(sc) {
+			return nil, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, sc)
+		}
+		if sc == ScopePersonal {
+			hasPersonal = true
+		} else {
+			hasWork = true
+		}
+	}
+	var out []Scope
+	if hasPersonal {
+		out = append(out, ScopePersonal)
+	}
+	if hasWork {
+		out = append(out, ScopeWork)
+	}
+	return out, nil
+}
+
+func lockSelectedScopes(stateDir string, selected []Scope) (func(), error) {
+	if len(selected) == 2 {
+		return lockBothScopes(stateDir)
+	}
+	lk, err := lockScope(stateDir, selected[0])
+	if err != nil {
+		return nil, err
+	}
+	return lk.release, nil
+}
+
+func resolveConfigRootPaths(path string, optional bool) (logicalPath, expectedResolved string, observedResolved *string, expectedKind string, err error) {
+	if strings.TrimSpace(path) == "" {
+		return "", "", nil, "", fmt.Errorf("%w: config root path is required", ErrInvalidInput)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", "", nil, "", fmt.Errorf("%w: invalid path: %v", ErrInvalidInput, err)
+	}
+	abs = filepath.Clean(abs)
+
+	linfo, err := os.Lstat(abs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && optional {
+			resolved := resolveExistingOrClean(abs)
+			return abs, resolved, nil, "directory", nil
+		}
+		return "", "", nil, "", fmt.Errorf("%w: stat config root path %s: %v", ErrInvalidInput, abs, err)
+	}
+
+	switch {
+	case linfo.Mode()&os.ModeSymlink != 0:
+		expectedKind = "symlink"
+	case linfo.IsDir():
+		expectedKind = "directory"
+	case linfo.Mode().IsRegular():
+		expectedKind = "regular_file"
+	default:
+		return "", "", nil, "", fmt.Errorf("%w: unsupported config root file type", ErrInvalidInput)
+	}
+
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", "", nil, "", fmt.Errorf("%w: resolve symlinks for %s: %v", ErrInvalidInput, abs, err)
+	}
+	return abs, resolved, &resolved, expectedKind, nil
+}
+
+func resolveExistingOrClean(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+		cur = parent
+	}
+}
+
+func pathsOverlap(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	return ca == cb || isSubpath(ca, cb) || isSubpath(cb, ca)
+}
+
+func isSubpath(child, parent string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}

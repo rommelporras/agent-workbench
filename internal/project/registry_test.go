@@ -1,0 +1,568 @@
+package project
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func initGitRepo(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	runGit(t, dir, "init")
+	runGit(t, dir, "config", "user.name", "Test User")
+	runGit(t, dir, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# test\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "init")
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("eval symlinks %s: %v", dir, err)
+	}
+	return resolved
+}
+
+func addGitWorktree(t *testing.T, mainRepo, worktreeDir, branch string) string {
+	t.Helper()
+	runGit(t, mainRepo, "worktree", "add", "-b", branch, worktreeDir)
+	resolved, err := filepath.EvalSymlinks(worktreeDir)
+	if err != nil {
+		t.Fatalf("eval symlinks %s: %v", worktreeDir, err)
+	}
+	return resolved
+}
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+}
+
+func TestAddProjectAndPermissions(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	repoDir := initGitRepo(t, filepath.Join(base, "repos", "alpha"))
+
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	proj, err := store.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "alpha",
+		RepoPath:      repoDir,
+		AllowedAgents: []string{"codex-cli", "agy-cli", "codex-cli"},
+	})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	if !IsValidProjectID(proj.ID) {
+		t.Fatalf("invalid project id %q", proj.ID)
+	}
+	if proj.RegistrationRevision != 1 || proj.PolicyRevision != 1 || proj.DefaultClassification != "personal" || len(proj.AllowedAgents) != 2 {
+		t.Fatalf("unexpected project fields: %+v", proj)
+	}
+
+	// Verify 0700 dirs and 0600 files under <stateDir>/<scope>/registry/.
+	for _, dir := range []string{
+		stateDir,
+		filepath.Join(stateDir, "personal"),
+		filepath.Join(stateDir, "personal", "registry"),
+	} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat %s: %v", dir, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("dir %s perm = %o, want 0700", dir, perm)
+		}
+	}
+	for _, file := range []string{
+		filepath.Join(stateDir, "personal", ".lock"),
+		filepath.Join(stateDir, "personal", "registry", "projects.json"),
+	} {
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatalf("stat %s: %v", file, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("file %s perm = %o, want 0600", file, perm)
+		}
+	}
+
+	got, err := store.GetProject(proj.ID)
+	if err != nil {
+		t.Fatalf("GetProject: %v", err)
+	}
+	if got.RepoPath != repoDir {
+		t.Fatalf("RepoPath = %s, want %s", got.RepoPath, repoDir)
+	}
+}
+
+func TestAddProjectValidationRejections(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	repoDir := initGitRepo(t, filepath.Join(base, "repo"))
+	subDir := filepath.Join(repoDir, "nested")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir subdir: %v", err)
+	}
+	nonGitDir := filepath.Join(base, "not-git")
+	if err := os.MkdirAll(nonGitDir, 0o755); err != nil {
+		t.Fatalf("mkdir non-git: %v", err)
+	}
+
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		input   AddProjectInput
+		wantErr error
+	}{
+		{
+			name: "non-git dir",
+			input: AddProjectInput{
+				Scope:         ScopePersonal,
+				Name:          "ng",
+				RepoPath:      nonGitDir,
+				AllowedAgents: []string{"codex-cli"},
+			},
+			wantErr: ErrNotGitRepo,
+		},
+		{
+			name: "subdirectory not root",
+			input: AddProjectInput{
+				Scope:         ScopePersonal,
+				Name:          "sub",
+				RepoPath:      subDir,
+				AllowedAgents: []string{"codex-cli"},
+			},
+			wantErr: ErrSubdirectoryNotRoot,
+		},
+		{
+			name: "invalid agent",
+			input: AddProjectInput{
+				Scope:         ScopePersonal,
+				Name:          "bad-agent",
+				RepoPath:      repoDir,
+				AllowedAgents: []string{"unknown-agent"},
+			},
+			wantErr: ErrInvalidInput,
+		},
+		{
+			name: "personal classification in work scope",
+			input: AddProjectInput{
+				Scope:                 ScopeWork,
+				Name:                  "bad-class",
+				RepoPath:              repoDir,
+				AllowedAgents:         []string{"codex-cli"},
+				DefaultClassification: "personal",
+			},
+			wantErr: ErrInvalidInput,
+		},
+		{
+			name: "internal classification in personal scope",
+			input: AddProjectInput{
+				Scope:                 ScopePersonal,
+				Name:                  "bad-class-2",
+				RepoPath:              repoDir,
+				AllowedAgents:         []string{"codex-cli"},
+				DefaultClassification: "internal",
+			},
+			wantErr: ErrInvalidInput,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := store.AddProject(tc.input)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("AddProject error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	// State dir inside repo must be rejected.
+	insideStore, err := NewStore(filepath.Join(repoDir, ".agw-state"))
+	if err != nil {
+		t.Fatalf("NewStore inside: %v", err)
+	}
+	_, err = insideStore.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "inside",
+		RepoPath:      repoDir,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if !errors.Is(err, ErrStateInsideRepo) {
+		t.Fatalf("state inside repo error = %v, want ErrStateInsideRepo", err)
+	}
+}
+
+func TestUnsupportedSchemaAndInsecureStateFailClosed(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	regDir := filepath.Join(stateDir, "personal", "registry")
+	if err := os.MkdirAll(regDir, 0o700); err != nil {
+		t.Fatalf("mkdir personal/registry: %v", err)
+	}
+	if err := os.Chmod(filepath.Join(stateDir, "personal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Top-level unknown schema_version fails closed.
+	projFile := filepath.Join(regDir, "projects.json")
+	if err := os.WriteFile(projFile, []byte(`{"schema_version":99,"projects":[]}`), 0o600); err != nil {
+		t.Fatalf("write bad schema: %v", err)
+	}
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if _, err := store.ListProjects(ScopePersonal); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("ListProjects error = %v, want ErrUnsupportedSchema", err)
+	}
+
+	// Per-record unknown schema_version also fails closed.
+	if err := os.WriteFile(projFile, []byte(`{"schema_version":1,"projects":[{"schema_version":2,"id":"proj_0123456789abcdef"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ListProjects(ScopePersonal); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("per-record schema_version error = %v, want ErrUnsupportedSchema", err)
+	}
+
+	// Symlinked scope dir fails closed.
+	symState := filepath.Join(base, "sym-state")
+	if err := os.MkdirAll(symState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(stateDir, "personal"), filepath.Join(symState, "personal")); err != nil {
+		t.Fatal(err)
+	}
+	symStore, err := NewStore(symState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := symStore.ListProjects(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("symlinked scope dir error = %v, want ErrInsecurePermissions", err)
+	}
+}
+
+func TestLinkedWorktreesAndCrossScopeConflicts(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	mainRepo := initGitRepo(t, filepath.Join(base, "main-repo"))
+	wtSameScope := addGitWorktree(t, mainRepo, filepath.Join(base, "wt-personal"), "feat-p")
+	wtOtherScope := addGitWorktree(t, mainRepo, filepath.Join(base, "wt-work"), "feat-w")
+
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	if _, err := store.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "main",
+		RepoPath:      mainRepo,
+		AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatalf("AddProject main: %v", err)
+	}
+
+	// Linked worktree in the SAME scope is allowed.
+	if _, err := store.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "wt-personal",
+		RepoPath:      wtSameScope,
+		AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatalf("AddProject same-scope worktree: %v", err)
+	}
+
+	// Linked worktree in the OTHER scope must fail closed.
+	_, err = store.AddProject(AddProjectInput{
+		Scope:         ScopeWork,
+		Name:          "wt-work",
+		RepoPath:      wtOtherScope,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if !errors.Is(err, ErrCrossScopeConflict) {
+		t.Fatalf("cross-scope worktree error = %v, want ErrCrossScopeConflict", err)
+	}
+
+	// Overlapping physical root in work scope must fail.
+	nestedRepo := initGitRepo(t, filepath.Join(mainRepo, "nested-repo"))
+	_, err = store.AddProject(AddProjectInput{
+		Scope:         ScopeWork,
+		Name:          "nested-work",
+		RepoPath:      nestedRepo,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if !errors.Is(err, ErrCrossScopeConflict) {
+		t.Fatalf("overlapping root error = %v, want ErrCrossScopeConflict", err)
+	}
+}
+
+func TestConcurrentCrossScopeRegistrationRace(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	mainRepo := initGitRepo(t, filepath.Join(base, "race-main"))
+	wtRepo := addGitWorktree(t, mainRepo, filepath.Join(base, "race-wt"), "race-branch")
+
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errs[0] = store.AddProject(AddProjectInput{
+			Scope:         ScopePersonal,
+			Name:          "race-p",
+			RepoPath:      mainRepo,
+			AllowedAgents: []string{"codex-cli"},
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errs[1] = store.AddProject(AddProjectInput{
+			Scope:         ScopeWork,
+			Name:          "race-w",
+			RepoPath:      wtRepo,
+			AllowedAgents: []string{"codex-cli"},
+		})
+	}()
+
+	close(start)
+	wg.Wait()
+
+	successCount := 0
+	conflictCount := 0
+	for _, e := range errs {
+		if e == nil {
+			successCount++
+		} else if errors.Is(e, ErrCrossScopeConflict) {
+			conflictCount++
+		} else {
+			t.Fatalf("unexpected race error: %v", e)
+		}
+	}
+	if successCount != 1 || conflictCount != 1 {
+		t.Fatalf("expected 1 success and 1 ErrCrossScopeConflict, got errs=%v", errs)
+	}
+}
+
+func TestRebindProjectOptimisticConcurrency(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	repoA := initGitRepo(t, filepath.Join(base, "repo-a"))
+	repoB := initGitRepo(t, filepath.Join(base, "repo-b"))
+	workRepo := initGitRepo(t, filepath.Join(base, "repo-work"))
+
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	proj, err := store.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "rebind-test",
+		RepoPath:      repoA,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	if _, err := store.AddProject(AddProjectInput{
+		Scope:         ScopeWork,
+		Name:          "work-proj",
+		RepoPath:      workRepo,
+		AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatalf("AddProject work: %v", err)
+	}
+
+	if _, err := store.RebindProject(RebindProjectInput{
+		ID:               proj.ID,
+		NewRepoPath:      repoB,
+		ExpectedRevision: 99,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale revision error = %v, want ErrConflict", err)
+	}
+
+	if _, err := store.RebindProject(RebindProjectInput{
+		ID:               proj.ID,
+		NewRepoPath:      workRepo,
+		ExpectedRevision: 1,
+	}); !errors.Is(err, ErrCrossScopeConflict) {
+		t.Fatalf("cross-scope rebind error = %v, want ErrCrossScopeConflict", err)
+	}
+
+	updated, err := store.RebindProject(RebindProjectInput{
+		ID:               proj.ID,
+		NewRepoPath:      repoB,
+		ExpectedRevision: 1,
+	})
+	if err != nil {
+		t.Fatalf("RebindProject: %v", err)
+	}
+	if updated.RegistrationRevision != 2 || updated.RepoPath != repoB {
+		t.Fatalf("unexpected rebound project: %+v", updated)
+	}
+}
+
+func TestConfigRootsAndOpaqueTaskMapping(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	realCfg := filepath.Join(base, "real-codex")
+	if err := os.MkdirAll(realCfg, 0o755); err != nil {
+		t.Fatalf("mkdir realCfg: %v", err)
+	}
+	symCfg := filepath.Join(base, "sym-codex")
+	if err := os.Symlink(realCfg, symCfg); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	realCfgResolved, err := filepath.EvalSymlinks(realCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	symCfgAbs, err := filepath.Abs(symCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink cycle must fail even with Optional: true.
+	loopA := filepath.Join(base, "loop-a")
+	loopB := filepath.Join(base, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	if _, err := store.AddConfigRoot(AddConfigRootInput{
+		Scope:    ScopePersonal,
+		Tool:     "codex-cli",
+		Surface:  SurfaceWSLCLI,
+		Path:     loopA,
+		Optional: true,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("symlink cycle error = %v, want ErrInvalidInput", err)
+	}
+
+	// Missing non-optional config root fails.
+	missingCfg := filepath.Join(base, "does-not-exist")
+	if _, err := store.AddConfigRoot(AddConfigRootInput{
+		Scope:    ScopePersonal,
+		Tool:     "codex-cli",
+		Surface:  SurfaceWSLCLI,
+		Path:     missingCfg,
+		Optional: false,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("missing non-optional error = %v, want ErrInvalidInput", err)
+	}
+
+	// Missing optional config root succeeds with nil ObservedResolvedPath.
+	optRoot, err := store.AddConfigRoot(AddConfigRootInput{
+		Scope:    ScopePersonal,
+		Tool:     "kiro-cli",
+		Surface:  SurfaceWSLCLI,
+		Path:     missingCfg,
+		Optional: true,
+	})
+	if err != nil {
+		t.Fatalf("missing optional error = %v", err)
+	}
+	if optRoot.ObservedResolvedPath != nil {
+		t.Fatalf("expected nil ObservedResolvedPath for missing optional root")
+	}
+
+	// Symlinked existing config root preserves LogicalPath AND ExpectedResolvedPath.
+	cr, err := store.AddConfigRoot(AddConfigRootInput{
+		Scope:        ScopePersonal,
+		Tool:         "codex-cli",
+		Surface:      SurfaceWSLCLI,
+		Path:         symCfg,
+		IncludeGlobs: []string{"skills/**"},
+	})
+	if err != nil {
+		t.Fatalf("AddConfigRoot symlink: %v", err)
+	}
+	if !IsValidConfigRootID(cr.ID) || cr.LogicalPath != symCfgAbs || cr.ExpectedResolvedPath != realCfgResolved || cr.ExpectedKind != "symlink" {
+		t.Fatalf("unexpected config root: %+v", cr)
+	}
+
+	// Cross-scope overlap fails.
+	if _, err := store.AddConfigRoot(AddConfigRootInput{
+		Scope:   ScopeWork,
+		Tool:    "codex-cli",
+		Surface: SurfaceWSLCLI,
+		Path:    realCfg,
+	}); !errors.Is(err, ErrCrossScopeConflict) {
+		t.Fatalf("cross-scope config root error = %v, want ErrCrossScopeConflict", err)
+	}
+
+	// Register a project and verify opaque task ID mapping with hostile ref.
+	repoDir := initGitRepo(t, filepath.Join(base, "task-repo"))
+	proj, err := store.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "task-proj",
+		RepoPath:      repoDir,
+		AllowedAgents: []string{"codex-cli"},
+		ConfigRootIDs: []string{cr.ID},
+	})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+
+	// Cross-scope project-local config root inside personal repo must fail.
+	if _, err := store.AddConfigRoot(AddConfigRootInput{
+		Scope:   ScopeWork,
+		Tool:    "kiro-cli",
+		Surface: SurfaceProjectLocal,
+		Path:    repoDir,
+	}); !errors.Is(err, ErrCrossScopeConflict) {
+		t.Fatalf("cross-scope config root inside project error = %v, want ErrCrossScopeConflict", err)
+	}
+
+	hostileRef := "../../etc/passwd"
+	m1, err := store.ResolveTaskID(ScopePersonal, proj.ID, hostileRef)
+	if err != nil {
+		t.Fatalf("ResolveTaskID: %v", err)
+	}
+	if !IsValidTaskID(m1.TaskID) {
+		t.Fatalf("invalid task id %q", m1.TaskID)
+	}
+	m2, err := store.ResolveTaskID(ScopePersonal, proj.ID, hostileRef)
+	if err != nil {
+		t.Fatalf("ResolveTaskID second call: %v", err)
+	}
+	if m1.TaskID != m2.TaskID {
+		t.Fatalf("task id not deterministic/idempotent: %s != %s", m1.TaskID, m2.TaskID)
+	}
+}

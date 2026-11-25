@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,16 +11,19 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
 )
 
-var version = "0.1.0-m0"
+var version = "0.1.0-m1"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -34,6 +38,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "serve":
 		return runServe(args[1:], stdout, stderr)
+	case "project":
+		return runProject(args[1:], stdout, stderr)
+	case "config":
+		return runConfig(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "agw %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -50,17 +58,45 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 0")
+	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 1")
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  agw serve [--port 47821]   Start the local loopback web UI and API")
-	fmt.Fprintln(w, "  agw doctor [--port 47821]  Verify Milestone 0 configuration and environment")
-	fmt.Fprintln(w, "  agw version                Print version information")
+	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
+	fmt.Fprintln(w, "  agw project <list|add|rebind> [flags]")
+	fmt.Fprintln(w, "  agw config <list|add> [flags]")
+	fmt.Fprintln(w, "  agw doctor [--port 47821]")
+	fmt.Fprintln(w, "  agw version")
+}
+
+func openStore() (*project.Store, error) {
+	stateDir, err := project.DefaultStateDir()
+	if err != nil {
+		return nil, err
+	}
+	return project.NewStore(stateDir)
+}
+
+type stringListFlag []string
+
+func (s *stringListFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringListFlag) Set(val string) error {
+	for _, part := range strings.Split(val, ",") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			*s = append(*s, trimmed)
+		}
+	}
+	return nil
 }
 
 func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	port := fs.Int("port", security.DefaultPort, "loopback port to bind (127.0.0.1:<port>)")
+	enablePersonal := fs.Bool("enable-personal-reads", false, "enable read-only HTTP GET for personal scope")
+	enableWork := fs.Bool("enable-work-reads", false, "enable read-only HTTP GET for work scope")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -75,6 +111,15 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	var store *project.Store
+	if *enablePersonal || *enableWork {
+		store, err = openStore()
+		if err != nil {
+			fmt.Fprintf(stderr, "failed to open registry store: %v\n", err)
+			return 1
+		}
+	}
+
 	ln, err := net.Listen("tcp", auth.ListenAddr)
 	if err != nil {
 		fmt.Fprintf(stderr, "failed to bind %s: %v\n", auth.ListenAddr, err)
@@ -83,7 +128,11 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	srv, err := server.New(auth, version, nil, logger)
+	srv, err := server.NewWithOptions(auth, version, nil, logger, server.Options{
+		Store:               store,
+		EnablePersonalReads: *enablePersonal,
+		EnableWorkReads:     *enableWork,
+	})
 	if err != nil {
 		_ = ln.Close()
 		fmt.Fprintf(stderr, "failed to initialize server: %v\n", err)
@@ -122,6 +171,272 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+func runProject(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: agw project <list|add|rebind> [flags]")
+		return 2
+	}
+	switch args[0] {
+	case "list":
+		return runProjectList(args[1:], stdout, stderr)
+	case "add":
+		return runProjectAdd(args[1:], stdout, stderr)
+	case "rebind":
+		return runProjectRebind(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown project subcommand %q\n", args[0])
+		return 2
+	}
+}
+
+func runProjectList(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("project list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "filter scope (personal|work)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	var scopes []project.Scope
+	if *scopeStr != "" {
+		sc := project.Scope(*scopeStr)
+		if !project.ValidScope(sc) {
+			fmt.Fprintf(stderr, "invalid scope %q\n", *scopeStr)
+			return 2
+		}
+		scopes = append(scopes, sc)
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	projects, err := store.ListProjects(scopes...)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if *jsonOut {
+		if projects == nil {
+			projects = []project.Project{}
+		}
+		_ = json.NewEncoder(stdout).Encode(map[string]any{"projects": projects})
+		return 0
+	}
+	if len(projects) == 0 {
+		fmt.Fprintln(stdout, "no projects registered")
+		return 0
+	}
+	for _, p := range projects {
+		fmt.Fprintf(stdout, "%s\t%s\t%s\trev=%d\t%s\n", p.ID, p.Scope, p.Name, p.RegistrationRevision, p.RepoPath)
+	}
+	return 0
+}
+
+func runProjectAdd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("project add", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "scope (personal|work)")
+	name := fs.String("name", "", "project name")
+	repoPath := fs.String("path", "", "git repository root path")
+	classification := fs.String("classification", "", "default_classification (sensitive|internal|general_development|personal)")
+	var agents stringListFlag
+	var configRoots stringListFlag
+	fs.Var(&agents, "agent", "allowed agent (repeatable or comma-separated)")
+	fs.Var(&configRoots, "config-root", "config root id (repeatable or comma-separated)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	proj, err := store.AddProject(project.AddProjectInput{
+		Scope:                 project.Scope(*scopeStr),
+		Name:                  *name,
+		RepoPath:              *repoPath,
+		AllowedAgents:         agents,
+		ConfigRootIDs:         configRoots,
+		DefaultClassification: *classification,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(proj)
+		return 0
+	}
+	fmt.Fprintf(stdout, "registered %s (%s, %s, rev=%d)\n", proj.ID, proj.Scope, proj.RepoPath, proj.RegistrationRevision)
+	return 0
+}
+
+func runProjectRebind(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("project rebind", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	id := fs.String("id", "", "project id (proj_...)")
+	newPath := fs.String("path", "", "new git repository root path")
+	expectedRev := fs.Int("expected-revision", 0, "expected current registration_revision")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	proj, err := store.RebindProject(project.RebindProjectInput{
+		ID:               *id,
+		NewRepoPath:      *newPath,
+		ExpectedRevision: *expectedRev,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(proj)
+		return 0
+	}
+	fmt.Fprintf(stdout, "rebound %s to %s (rev=%d)\n", proj.ID, proj.RepoPath, proj.RegistrationRevision)
+	return 0
+}
+
+func runConfig(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: agw config <list|add> [flags]")
+		return 2
+	}
+	switch args[0] {
+	case "list":
+		return runConfigList(args[1:], stdout, stderr)
+	case "add":
+		return runConfigAdd(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown config subcommand %q\n", args[0])
+		return 2
+	}
+}
+
+func runConfigList(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "filter scope (personal|work)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	var scopes []project.Scope
+	if *scopeStr != "" {
+		sc := project.Scope(*scopeStr)
+		if !project.ValidScope(sc) {
+			fmt.Fprintf(stderr, "invalid scope %q\n", *scopeStr)
+			return 2
+		}
+		scopes = append(scopes, sc)
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	roots, err := store.ListConfigRoots(scopes...)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if *jsonOut {
+		if roots == nil {
+			roots = []project.ConfigRoot{}
+		}
+		_ = json.NewEncoder(stdout).Encode(map[string]any{"config_roots": roots})
+		return 0
+	}
+	if len(roots) == 0 {
+		fmt.Fprintln(stdout, "no config roots registered")
+		return 0
+	}
+	for _, r := range roots {
+		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\toptional=%t\t%s\n", r.ID, r.Scope, r.Tool, r.Surface, r.Optional, r.LogicalPath)
+	}
+	return 0
+}
+
+func runConfigAdd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config add", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "scope (personal|work)")
+	tool := fs.String("tool", "", "tool (kiro-cli|kiro-ide|claude-code|codex-cli|codex-web|agy-cli|agy-desktop)")
+	surface := fs.String("surface", string(project.SurfaceWSLCLI), "surface (wsl_cli|windows_desktop|project_local)")
+	cfgPath := fs.String("path", "", "config directory path")
+	var includeGlobs, excludeGlobs, snapshotExcludeGlobs stringListFlag
+	fs.Var(&includeGlobs, "include-glob", "include glob (repeatable or comma-separated)")
+	fs.Var(&excludeGlobs, "exclude-glob", "exclude glob (repeatable or comma-separated)")
+	fs.Var(&snapshotExcludeGlobs, "snapshot-exclude-glob", "snapshot exclude glob (repeatable or comma-separated)")
+	optional := fs.Bool("optional", false, "allow registering a not-yet-created directory")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	cr, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:                project.Scope(*scopeStr),
+		Tool:                 *tool,
+		Surface:              project.Surface(*surface),
+		Path:                 *cfgPath,
+		IncludeGlobs:         includeGlobs,
+		ExcludeGlobs:         excludeGlobs,
+		SnapshotExcludeGlobs: snapshotExcludeGlobs,
+		Optional:             *optional,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(cr)
+		return 0
+	}
+	fmt.Fprintf(stdout, "registered %s (%s, %s, %s)\n", cr.ID, cr.Scope, cr.Tool, cr.LogicalPath)
+	return 0
+}
+
 func runDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -140,11 +455,47 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	fmt.Fprintf(stdout, "agw doctor (Milestone 0 — isolated)\n")
+	exitCode := 0
+	gitStatus := "ok"
+	if out, gitErr := exec.Command("git", "--version").Output(); gitErr != nil {
+		gitStatus = fmt.Sprintf("error (%v)", gitErr)
+		exitCode = 1
+	} else {
+		gitStatus = strings.TrimSpace(string(out))
+	}
+
+	stateDir, stateErr := project.DefaultStateDir()
+	registryStatus := "uninitialized"
+	if stateErr != nil {
+		stateDir = fmt.Sprintf("error (%v)", stateErr)
+		registryStatus = "error"
+		exitCode = 1
+	} else if store, err := project.NewStore(stateDir); err != nil {
+		registryStatus = fmt.Sprintf("error (%v)", err)
+		exitCode = 1
+	} else {
+		pInsp, pErr := store.InspectScopeReadOnly(project.ScopePersonal)
+		wInsp, wErr := store.InspectScopeReadOnly(project.ScopeWork)
+		if pErr != nil || wErr != nil {
+			registryStatus = fmt.Sprintf("error (personal=%v, work=%v)", pErr, wErr)
+			exitCode = 1
+		} else if !pInsp.Exists && !wInsp.Exists {
+			registryStatus = "uninitialized (read-only check; zero files created)"
+		} else {
+			registryStatus = fmt.Sprintf("ok (personal=%d projects/%d configs/%d tasks, work=%d projects/%d configs/%d tasks)",
+				pInsp.Projects, pInsp.ConfigRoots, pInsp.Tasks,
+				wInsp.Projects, wInsp.ConfigRoots, wInsp.Tasks)
+		}
+	}
+
+	fmt.Fprintf(stdout, "agw doctor (Milestone 1)\n")
 	fmt.Fprintf(stdout, "  version          : %s\n", version)
 	fmt.Fprintf(stdout, "  go runtime       : %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(stdout, "  git runtime      : %s\n", gitStatus)
 	fmt.Fprintf(stdout, "  listen_addr      : %s\n", auth.ListenAddr)
 	fmt.Fprintf(stdout, "  canonical_origin : %s\n", auth.CanonicalOrigin)
-	fmt.Fprintf(stdout, "  isolation        : active (no real repos or native configs accessed)\n")
-	return 0
+	fmt.Fprintf(stdout, "  state_dir        : %s\n", stateDir)
+	fmt.Fprintf(stdout, "  registry         : %s\n", registryStatus)
+	fmt.Fprintf(stdout, "  http_reads       : disabled by default (opt-in via --enable-personal-reads / --enable-work-reads)\n")
+	return exitCode
 }

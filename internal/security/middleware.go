@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"path"
 	"strings"
+
+	"github.com/agent-workbench/agent-workbench/internal/project"
 )
 
 const (
@@ -167,7 +169,7 @@ func Wrap(auth Authority, apiRoutes map[string][]string, next http.Handler) http
 
 		// 2. Private / API routes under /api/v1/.
 		if strings.HasPrefix(reqPath, "/api/v1/") {
-			allowedMethods, exists := apiRoutes[reqPath]
+			allowedMethods, exists := lookupAPIRoute(apiRoutes, reqPath)
 			if !exists {
 				writeJSONError(w, http.StatusNotFound, "not found")
 				return
@@ -234,4 +236,21 @@ func Wrap(auth Authority, apiRoutes map[string][]string, next http.Handler) http
 		// 4. All other paths fail closed.
 		writeJSONError(w, http.StatusNotFound, "not found")
 	})
+}
+
+func lookupAPIRoute(apiRoutes map[string][]string, reqPath string) ([]string, bool) {
+	if !strings.Contains(reqPath, "{") {
+		if methods, ok := apiRoutes[reqPath]; ok {
+			return methods, true
+		}
+	}
+	const prefix = "/api/v1/projects/"
+	if strings.HasPrefix(reqPath, prefix) {
+		id := strings.TrimPrefix(reqPath, prefix)
+		if !strings.Contains(id, "/") && project.IsValidProjectID(id) {
+			methods, ok := apiRoutes["/api/v1/projects/{id}"]
+			return methods, ok
+		}
+	}
+	return nil, false
 }

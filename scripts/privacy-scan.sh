@@ -2,13 +2,36 @@
 set -euo pipefail
 
 # Scans tracked files (or explicit file paths passed as args) for private-key headers,
-# AWS access keys, and standalone 12-digit numeric identifiers (outside lockfiles).
+# AWS access keys, and standalone 12-digit numeric identifiers (outside lockfile integrity hashes).
 # Never prints matched source lines to stdout/stderr.
-# Exit codes: 0 = clean, 1 = match found, 2 = scanner/usage error.
+# Exit codes: 0 = clean, 1 = match found, 2 = scanner/usage/enumeration error.
 
 KEY_PAT="-----BEGIN .*PRIVATE"" KEY-----"
 AWS_PAT="(AKIA|ASIA)[0-9A-Z]{16}"
 NUM_PAT="(^|[^0-9])[0-9]{12}([^0-9]|$)"
+
+check_num_rule() {
+  local f="$1"
+  local rc=0
+  if [ "$(basename "$f")" = "package-lock.json" ]; then
+    # Exclude only npm SHA integrity hash lines; still scan resolved URLs and all other fields.
+    local tmp_filtered
+    tmp_filtered="$(mktemp)"
+    if ! grep -v '"integrity":' -- "$f" > "$tmp_filtered"; then
+      local grc=$?
+      rm -f "$tmp_filtered"
+      if [ "$grc" -gt 1 ]; then
+        return 2
+      fi
+      return 1
+    fi
+    grep -qP -e "$NUM_PAT" -- "$tmp_filtered" || rc=$?
+    rm -f "$tmp_filtered"
+    return "$rc"
+  fi
+  grep -qP -e "$NUM_PAT" -- "$f" || rc=$?
+  return "$rc"
+}
 
 check_file() {
   local f="$1"
@@ -49,20 +72,15 @@ check_file() {
     return 2
   fi
 
-  case "$(basename "$f")" in
-    package-lock.json) ;;
-    *)
-      rc=0
-      grep -qP -e "$NUM_PAT" -- "$f" || rc=$?
-      if [ "$rc" -eq 0 ]; then
-        printf "%s: matched 12-digit-id rule\n" "$f" >&2
-        matched=1
-      elif [ "$rc" -gt 1 ]; then
-        printf "ERROR: grep failed on %s\n" "$f" >&2
-        return 2
-      fi
-      ;;
-  esac
+  rc=0
+  check_num_rule "$f" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf "%s: matched 12-digit-id rule\n" "$f" >&2
+    matched=1
+  elif [ "$rc" -gt 1 ]; then
+    printf "ERROR: grep failed on %s\n" "$f" >&2
+    return 2
+  fi
 
   return "$matched"
 }
@@ -89,6 +107,19 @@ main() {
     return 2
   fi
 
+  local list_file
+  list_file="$(mktemp)"
+  trap 'rm -f "$list_file"' RETURN
+
+  if ! git ls-files -z > "$list_file"; then
+    printf "ERROR: git ls-files enumeration failed\n" >&2
+    return 2
+  fi
+  if [ ! -s "$list_file" ]; then
+    printf "ERROR: git ls-files returned zero tracked files\n" >&2
+    return 2
+  fi
+
   while IFS= read -r -d '' f; do
     rc=0
     check_file "$f" || rc=$?
@@ -97,7 +128,7 @@ main() {
     elif [ "$rc" -eq 1 ]; then
       found=1
     fi
-  done < <(git ls-files -z)
+  done < "$list_file"
 
   return "$found"
 }
