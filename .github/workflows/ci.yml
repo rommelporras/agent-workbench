@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies & typecheck
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+
+      - name: Build embedded binary
+        run: make build
+
+      - name: Go vet and race tests
+        run: make vet test-go
+
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+
+      - name: Run real-browser security suite
+        run: make test-browser
+
+      - name: Public-repo privacy hygiene check
+        run: |
+          if grep -rnE '(\b[0-9]{12}\b|AKIA[0-9A-Z]{16}|BEGIN.*PRIVATE KEY)' \
+            --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist \
+            --exclude-dir=bin --exclude-dir=static \
+            --exclude=ci.yml --exclude=package-lock.json .; then
+            echo "ERROR: Potential secret or account identifier detected"
+            exit 1
+          fi

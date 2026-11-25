@@ -1,0 +1,185 @@
+import { expect, test } from "@playwright/test";
+import { spawn, type ChildProcess } from "node:child_process";
+import http from "node:http";
+import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close();
+        reject(new Error("failed to allocate port"));
+        return;
+      }
+      const port = addr.port;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitForHealthz(port: number, proc: ChildProcess, stderrChunks: string[]): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`agw exited early (${proc.exitCode}): ${stderrChunks.join("")}`);
+    }
+    try {
+      const ok = await new Promise<boolean>((resolve) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/healthz",
+            method: "GET",
+            headers: { Host: `localhost:${port}` },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode === 200);
+          },
+        );
+        req.on("error", () => resolve(false));
+        req.end();
+      });
+      if (ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`agw did not become ready on port ${port}: ${stderrChunks.join("")}`);
+}
+
+test.describe("Milestone 0 browser isolation against compiled embedded SPA", () => {
+  let agwPort = 0;
+  let attackerPort = 0;
+  let agwProc: ChildProcess | null = null;
+  let attackerServer: http.Server | null = null;
+
+  test.beforeAll(async () => {
+    agwPort = await getFreePort();
+    attackerPort = await getFreePort();
+
+    const binPath = path.resolve(currentDir, "../../../bin/agw");
+    const stderrChunks: string[] = [];
+    agwProc = spawn(binPath, ["serve", "--port", String(agwPort)], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    agwProc.stderr?.on("data", (chunk) => stderrChunks.push(String(chunk)));
+    await waitForHealthz(agwPort, agwProc, stderrChunks);
+
+    attackerServer = http.createServer((req, res) => {
+      if (req.url === "/frame") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><body>
+          <iframe id="victim" src="http://localhost:${agwPort}/"></iframe>
+        </body></html>`);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><body>attacker-origin</body></html>");
+    });
+
+    await new Promise<void>((resolve) => {
+      attackerServer!.listen(attackerPort, "127.0.0.1", () => resolve());
+    });
+  });
+
+  test.afterAll(async () => {
+    if (agwProc && agwProc.exitCode === null) {
+      await new Promise<void>((resolve) => {
+        agwProc!.once("exit", () => resolve());
+        agwProc!.kill("SIGTERM");
+        setTimeout(() => {
+          if (agwProc && agwProc.exitCode === null) agwProc.kill("SIGKILL");
+          resolve();
+        }, 3000);
+      });
+    }
+    if (attackerServer) {
+      await new Promise<void>((resolve) => attackerServer!.close(() => resolve()));
+    }
+  });
+
+  test("same-origin works, framing, cross-port, and cross-site calls are denied with untouched state", async ({ browser }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+
+    const consoleErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+
+    // 1. Legitimate same-origin load + smoke mutation.
+    const rootResp = await page.goto(`http://localhost:${agwPort}/`, { waitUntil: "networkidle" });
+    expect(rootResp?.status()).toBe(200);
+    expect(rootResp?.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
+    expect(rootResp?.headers()["x-frame-options"]).toBe("DENY");
+
+    await expect(page.getByTestId("smoke-count")).toHaveText("0");
+    await page.getByRole("button", { name: "Run Smoke" }).click();
+    await expect(page.getByTestId("smoke-result")).toContainText("smoke_count: 1");
+    await expect(page.getByTestId("smoke-count")).toHaveText("1");
+    expect(consoleErrors).toEqual([]);
+
+    // 2. Framing blocked by CSP frame-ancestors 'none' + X-Frame-Options: DENY.
+    const framePage = await context.newPage();
+    await framePage.goto(`http://localhost:${attackerPort}/frame`, { waitUntil: "networkidle" });
+    await framePage.waitForTimeout(300);
+    const victimHandle = await framePage.$("#victim");
+    const victimFrame = await victimHandle?.contentFrame();
+    const victimURL = victimFrame?.url() ?? "";
+    expect(victimURL === "" || victimURL === "about:blank" || victimURL.startsWith("chrome-error://")).toBe(true);
+
+    // 3. Cross-port (same-site: http://localhost:attackerPort) AND foreign cross-site (http://127.0.0.1:attackerPort) are blocked.
+    for (const attackerHost of ["localhost", "127.0.0.1"]) {
+      const attackPage = await context.newPage();
+      await attackPage.goto(`http://${attackerHost}:${attackerPort}/attack`, { waitUntil: "load" });
+
+      const attackResults = await attackPage.evaluate(async (targetPort: number) => {
+        const results: Record<string, string> = {};
+        const attempts: Array<[string, RequestInit]> = [
+          ["simpleGet", { method: "GET" }],
+          ["customGet", { method: "GET", headers: { "X-AGW-Request": "1" } }],
+          ["simplePost", { method: "POST", headers: { "Content-Type": "text/plain" }, body: '{"message":"evil"}' }],
+          [
+            "customPost",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-AGW-Request": "1" },
+              body: '{"message":"evil"}',
+            },
+          ],
+        ];
+
+        for (const [name, init] of attempts) {
+          try {
+            const r = await fetch(`http://localhost:${targetPort}/api/v1/${name.includes("Get") ? "health" : "smoke"}`, init);
+            results[name] = `status:${r.status}`;
+          } catch {
+            results[name] = "blocked";
+          }
+        }
+        return results;
+      }, agwPort);
+
+      for (const [name, outcome] of Object.entries(attackResults)) {
+        expect(outcome, `${attackerHost} ${name} should be blocked or non-200`).not.toBe("status:200");
+      }
+      await attackPage.close();
+    }
+
+    // 4. Verify legitimate origin still reports smoke_count === 1 (zero state change after denials).
+    await page.getByRole("button", { name: "Refresh Status" }).click();
+    await expect(page.getByTestId("smoke-count")).toHaveText("1");
+    await context.close();
+  });
+});

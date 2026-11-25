@@ -1,0 +1,40 @@
+# Local private briefs and notes
+*.local.md
+.local/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Go build & test outputs
+/bin/
+/agw
+*.test
+*.out
+coverage.*
+
+# Embedded static assets (synced from web/dist during build)
+internal/server/static/*
+!internal/server/static/.gitkeep
+
+# Frontend (React / Vite)
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# Browser test artifacts
+test-results/
+playwright-report/
+web/test-results/
+web/playwright-report/
+
+# Editor & OS artifacts
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+*.swp
+*.swo
+*~
