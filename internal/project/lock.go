@@ -227,50 +227,35 @@ func lockScopeFromStateFD(stateFD int, scope Scope, forbidDevIno *[2]uint64) (*s
 	if err != nil {
 		return nil, err
 	}
-	regF, err := ensureAndOpenDirAt(int(scopeF.Fd()), registryDirName)
+	lockF, err := openOrInitLockFile(scopeF, scope)
 	if err != nil {
 		_ = scopeF.Close()
 		return nil, err
 	}
-
-	fd, err := syscall.Openat(int(scopeF.Fd()), ".lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, uint32(filePerm))
-	if err != nil {
-		_ = regF.Close()
-		_ = scopeF.Close()
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, fmt.Errorf("%w: lock file must not be a symlink", ErrInsecurePermissions)
-		}
-		return nil, fmt.Errorf("open lock file %s/.lock: %w", scope, err)
-	}
-	lockF := os.NewFile(uintptr(fd), ".lock")
 	var st syscall.Stat_t
 	if err := syscall.Fstat(int(lockF.Fd()), &st); err != nil {
 		_ = lockF.Close()
-		_ = regF.Close()
 		_ = scopeF.Close()
 		return nil, fmt.Errorf("fstat lock file: %w", err)
 	}
-	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+	if err := verifyExactFilePerm(st, ".lock"); err != nil {
 		_ = lockF.Close()
-		_ = regF.Close()
 		_ = scopeF.Close()
-		return nil, fmt.Errorf("%w: lock file must be a regular file", ErrInsecurePermissions)
+		return nil, err
 	}
 	if forbidDevIno != nil && uint64(st.Dev) == forbidDevIno[0] && uint64(st.Ino) == forbidDevIno[1] {
 		_ = lockF.Close()
-		_ = regF.Close()
 		_ = scopeF.Close()
 		return nil, fmt.Errorf("%w: personal and work lock files must be distinct", ErrInsecurePermissions)
 	}
-	if err := lockF.Chmod(filePerm); err != nil {
-		_ = lockF.Close()
-		_ = regF.Close()
-		_ = scopeF.Close()
-		return nil, fmt.Errorf("%w: chmod lock file: %v", ErrInsecurePermissions, err)
-	}
 	if err := flockRetry(lockF, syscall.LOCK_EX, filepath.Join(string(scope), ".lock")); err != nil {
 		_ = lockF.Close()
-		_ = regF.Close()
+		_ = scopeF.Close()
+		return nil, err
+	}
+	regF, err := ensureAndOpenDirAt(int(scopeF.Fd()), registryDirName)
+	if err != nil {
+		_ = lockF.Close()
 		_ = scopeF.Close()
 		return nil, err
 	}
@@ -281,6 +266,70 @@ func lockScopeFromStateFD(stateFD int, scope Scope, forbidDevIno *[2]uint64) (*s
 		lockDev:  uint64(st.Dev),
 		lockIno:  uint64(st.Ino),
 	}, nil
+}
+
+// openOrInitLockFile opens an existing .lock without creating it. A missing .lock is only
+// created (O_EXCL) when no store partition holds data; otherwise it fails closed so a
+// replacement inode can never break mutual exclusion with a holder of the old inode.
+func openOrInitLockFile(scopeF *os.File, scope Scope) (*os.File, error) {
+	const base = syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	for attempt := 0; attempt < 2; attempt++ {
+		fd, err := syscall.Openat(int(scopeF.Fd()), ".lock", base, 0)
+		if err == nil {
+			return os.NewFile(uintptr(fd), ".lock"), nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%w: lock file must not be a symlink", ErrInsecurePermissions)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("open lock file %s/.lock: %w", scope, err)
+		}
+		if err := checkPopulatedWithoutLock(scopeF, scope); err != nil {
+			return nil, err
+		}
+		fd, err = syscall.Openat(int(scopeF.Fd()), ".lock", base|syscall.O_CREAT|syscall.O_EXCL, uint32(filePerm))
+		if err == nil {
+			lockF := os.NewFile(uintptr(fd), ".lock")
+			if cerr := lockF.Chmod(filePerm); cerr != nil {
+				_ = lockF.Close()
+				return nil, fmt.Errorf("%w: chmod lock file: %v", ErrInsecurePermissions, cerr)
+			}
+			return lockF, nil
+		}
+		if !errors.Is(err, syscall.EEXIST) {
+			return nil, fmt.Errorf("create lock file %s/.lock: %w", scope, err)
+		}
+	}
+	return nil, fmt.Errorf("%w: lock file for %s changed during initialization", ErrInsecurePermissions, scope)
+}
+
+// checkPopulatedWithoutLock fails closed when any store partition under scopeF holds entries.
+func checkPopulatedWithoutLock(scopeF *os.File, scope Scope) error {
+	for _, subDir := range []string{registryDirName, "checkpoints", "handoffs"} {
+		subF, subSt, subErr := openDirAt(int(scopeF.Fd()), subDir)
+		if subErr != nil {
+			if errors.Is(subErr, os.ErrNotExist) {
+				continue
+			}
+			if errors.Is(subErr, syscall.ELOOP) || errors.Is(subErr, syscall.ENOTDIR) {
+				return fmt.Errorf("%w: %s dir must not be a symlink: %v", ErrInsecurePermissions, subDir, subErr)
+			}
+			return fmt.Errorf("open %s dir: %w", subDir, subErr)
+		}
+		if permErr := verifyExactDirPerm(subSt, subDir); permErr != nil {
+			_ = subF.Close()
+			return permErr
+		}
+		names, readErr := subF.Readdirnames(1)
+		_ = subF.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return fmt.Errorf("read %s dir: %w", subDir, readErr)
+		}
+		if len(names) > 0 {
+			return fmt.Errorf("%w: populated %s scope (%s) is missing .lock file", ErrInsecurePermissions, scope, subDir)
+		}
+	}
+	return nil
 }
 
 // lockBothScopes opens stateDir once and acquires personal then work lock from that descriptor.
@@ -362,36 +411,9 @@ func lockScopeReadOnlyFromStateFD(stateFD int, scope Scope) (*scopeLock, bool, e
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// Treat an uninitialized/empty scope as empty; fail closed if any store partition has files.
-			for _, subDir := range []string{registryDirName, "checkpoints", "handoffs"} {
-				subF, subSt, subErr := openDirAt(int(scopeF.Fd()), subDir)
-				if subErr != nil {
-					if errors.Is(subErr, os.ErrNotExist) {
-						continue
-					}
-					_ = scopeF.Close()
-					if errors.Is(subErr, syscall.ELOOP) || errors.Is(subErr, syscall.ENOTDIR) {
-						return nil, false, fmt.Errorf("%w: %s dir must not be a symlink: %v", ErrInsecurePermissions, subDir, subErr)
-					}
-					return nil, false, fmt.Errorf("open %s dir: %w", subDir, subErr)
-				}
-				if permErr := verifyExactDirPerm(subSt, subDir); permErr != nil {
-					_ = subF.Close()
-					_ = scopeF.Close()
-					return nil, false, permErr
-				}
-				names, readErr := subF.Readdirnames(1)
-				_ = subF.Close()
-				if readErr != nil && !errors.Is(readErr, io.EOF) {
-					_ = scopeF.Close()
-					return nil, false, fmt.Errorf("read %s dir: %w", subDir, readErr)
-				}
-				if len(names) > 0 {
-					_ = scopeF.Close()
-					return nil, false, fmt.Errorf("%w: populated %s scope (%s) is missing .lock file", ErrInsecurePermissions, scope, subDir)
-				}
-			}
+			perr := checkPopulatedWithoutLock(scopeF, scope)
 			_ = scopeF.Close()
-			return nil, false, nil
+			return nil, false, perr
 		}
 		_ = scopeF.Close()
 		if errors.Is(err, syscall.ELOOP) {

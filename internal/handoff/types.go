@@ -314,37 +314,46 @@ func EvaluateObservedTestFreshness(tests []ObservedTest, captureComplete, change
 
 // Checkpoint represents a persisted machine-verified repository snapshot + optional advisory notes.
 type Checkpoint struct {
-	SchemaVersion        int                  `json:"schema_version"`
-	ID                   string               `json:"id"`
-	ProjectID            string               `json:"project_id"`
-	Scope                project.Scope        `json:"scope"`
-	TaskID               string               `json:"task_id"`
-	TaskRef              string               `json:"task_ref"`
-	CaptureStartedAt     time.Time            `json:"capture_started_at"`
-	CaptureFinishedAt    time.Time            `json:"capture_finished_at"`
-	CaptureComplete      bool                 `json:"capture_complete"`
-	ChangedDuringCapture bool                 `json:"changed_during_capture"`
-	GitState             gitops.GitState      `json:"git_state"`
-	ChangedFiles         []gitops.ChangedFile `json:"changed_files"`
-	DiffStat             string               `json:"diff_stat"`
-	FingerprintVersion   int                  `json:"fingerprint_version"`
-	WorktreeFingerprint  string               `json:"worktree_fingerprint"`
-	CaptureWarnings      []string             `json:"capture_warnings"`
-	ObservedTests        []ObservedTest       `json:"observed_tests"`
-	Notes                *CheckpointNotes     `json:"notes"`
+	SchemaVersion         int                  `json:"schema_version"`
+	ID                    string               `json:"id"`
+	ProjectID             string               `json:"project_id"`
+	Scope                 project.Scope        `json:"scope"`
+	TaskID                string               `json:"task_id"`
+	TaskRef               string               `json:"task_ref"`
+	CaptureStartedAt      time.Time            `json:"capture_started_at"`
+	CaptureFinishedAt     time.Time            `json:"capture_finished_at"`
+	RepoPath              string               `json:"repo_path"`
+	GitCommonDir          string               `json:"git_common_dir"`
+	RegistrationRevision  int                  `json:"registration_revision"`
+	CaptureComplete       bool                 `json:"capture_complete"`
+	ChangedDuringCapture  bool                 `json:"changed_during_capture"`
+	GitState              gitops.GitState      `json:"git_state"`
+	ChangedFiles          []gitops.ChangedFile `json:"changed_files"`
+	ChangedFilesTotal     int                  `json:"changed_files_total"`
+	ChangedFilesTruncated bool                 `json:"changed_files_truncated"`
+	DiffStat              string               `json:"diff_stat"`
+	FingerprintVersion    int                  `json:"fingerprint_version"`
+	WorktreeFingerprint   string               `json:"worktree_fingerprint"`
+	CaptureWarnings       []string             `json:"capture_warnings"`
+	ObservedTests         []ObservedTest       `json:"observed_tests"`
+	Notes                 *CheckpointNotes     `json:"notes"`
 }
 
 // MachineVerifiedState groups machine-observed Git and test facts in a Handoff.
 type MachineVerifiedState struct {
-	RepoPath             string               `json:"repo_path"`
-	GitState             gitops.GitState      `json:"git_state"`
-	ChangedFiles         []gitops.ChangedFile `json:"changed_files"`
-	DiffStat             string               `json:"diff_stat"`
-	FingerprintVersion   int                  `json:"fingerprint_version"`
-	WorktreeFingerprint  string               `json:"worktree_fingerprint"`
-	CaptureComplete      bool                 `json:"capture_complete"`
-	ChangedDuringCapture bool                 `json:"changed_during_capture"`
-	ObservedTests        []ObservedTest       `json:"observed_tests"`
+	RepoPath              string               `json:"repo_path"`
+	GitCommonDir          string               `json:"git_common_dir"`
+	RegistrationRevision  int                  `json:"registration_revision"`
+	GitState              gitops.GitState      `json:"git_state"`
+	ChangedFiles          []gitops.ChangedFile `json:"changed_files"`
+	ChangedFilesTotal     int                  `json:"changed_files_total"`
+	ChangedFilesTruncated bool                 `json:"changed_files_truncated"`
+	DiffStat              string               `json:"diff_stat"`
+	FingerprintVersion    int                  `json:"fingerprint_version"`
+	WorktreeFingerprint   string               `json:"worktree_fingerprint"`
+	CaptureComplete       bool                 `json:"capture_complete"`
+	ChangedDuringCapture  bool                 `json:"changed_during_capture"`
+	ObservedTests         []ObservedTest       `json:"observed_tests"`
 }
 
 // Handoff represents a private canonical handoff or recovery record.
@@ -358,6 +367,7 @@ type Handoff struct {
 	TaskRef                string               `json:"task_ref"`
 	SourceCheckpointID     string               `json:"source_checkpoint_id,omitempty"`
 	SourceNotesRevision    int                  `json:"source_notes_revision"`
+	NotesCheckpointID      string               `json:"notes_checkpoint_id,omitempty"`
 	LiveCheckpointID       string               `json:"live_checkpoint_id,omitempty"`
 	Scope                  project.Scope        `json:"scope"`
 	Classification         string               `json:"classification"`

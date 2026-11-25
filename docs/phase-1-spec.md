@@ -43,7 +43,7 @@ All persisted records are versioned JSON (`schema_version: 1`) stored under `~/.
 
 ### Advisory-Note Ingestion (`v0.1` Workflow)
 Users or source agents supply structured advisory notes persisted directly on `Checkpoint` without hooks, MCP, or extra LLM calls:
-- **CLI:** `agw checkpoint create --project <id> [--notes-file <path> | --notes-json -]`
+- **CLI:** `agw checkpoint create --project <id> --task <ref> [--notes-file <path> | --notes-json -]`
 - **Web UI (when enabled):** Structured checkpoint form (`PUT /api/v1/checkpoints/{id}/notes` with `notes_revision` check)
 - Updating notes increments `notes_revision`, refreshes `advisory_notes_updated_at`, and invalidates any prior `RedactionReport` approval. Milestone 3 handoff previews remain strictly private inside Workbench until Milestone 4 authorizes external delivery.
 

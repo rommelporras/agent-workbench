@@ -94,28 +94,47 @@ func (s *Service) CreateCheckpoint(ctx context.Context, input CreateCheckpointIn
 		return Checkpoint{}, err
 	}
 	warnings := nonNilStrings(inspRes.Warnings)
+	capRepoPath, capCommonDir := inspRes.RepoPath, inspRes.GitCommonDir
+	if capRepoPath == "" {
+		capRepoPath = proj.RepoPath
+	}
+	if capCommonDir == "" {
+		capCommonDir = proj.GitCommonDir
+	}
 	chk := Checkpoint{
-		SchemaVersion:        SchemaVersion,
-		ID:                   chkID,
-		ProjectID:            proj.ID,
-		Scope:                proj.Scope,
-		TaskID:               taskMap.TaskID,
-		TaskRef:              taskMap.ExternalRef,
-		CaptureStartedAt:     inspRes.CaptureStartedAt,
-		CaptureFinishedAt:    inspRes.CaptureFinishedAt,
-		CaptureComplete:      inspRes.CaptureComplete,
-		ChangedDuringCapture: inspRes.ChangedDuringCapture,
-		GitState:             inspRes.GitState,
-		ChangedFiles:         inspRes.ChangedFiles,
-		DiffStat:             inspRes.DiffStat,
-		FingerprintVersion:   inspRes.FingerprintVersion,
-		WorktreeFingerprint:  inspRes.WorktreeFingerprint,
-		CaptureWarnings:      warnings,
-		ObservedTests:        []ObservedTest{},
-		Notes:                notesPtr,
+		SchemaVersion:         SchemaVersion,
+		ID:                    chkID,
+		ProjectID:             proj.ID,
+		Scope:                 proj.Scope,
+		TaskID:                taskMap.TaskID,
+		TaskRef:               taskMap.ExternalRef,
+		RepoPath:              capRepoPath,
+		GitCommonDir:          capCommonDir,
+		RegistrationRevision:  proj.RegistrationRevision,
+		CaptureStartedAt:      inspRes.CaptureStartedAt,
+		CaptureFinishedAt:     inspRes.CaptureFinishedAt,
+		CaptureComplete:       inspRes.CaptureComplete,
+		ChangedDuringCapture:  inspRes.ChangedDuringCapture,
+		GitState:              inspRes.GitState,
+		ChangedFiles:          inspRes.ChangedFiles,
+		ChangedFilesTotal:     inspRes.ChangedFilesTotal,
+		ChangedFilesTruncated: inspRes.ChangedFilesTruncated,
+		DiffStat:              inspRes.DiffStat,
+		FingerprintVersion:    inspRes.FingerprintVersion,
+		WorktreeFingerprint:   inspRes.WorktreeFingerprint,
+		CaptureWarnings:       warnings,
+		ObservedTests:         []ObservedTest{},
+		Notes:                 notesPtr,
 	}
 
 	if err := s.store.WithScopeWriteLock(proj.Scope, func(scopeDir *os.File) error {
+		cur, err := s.store.GetProjectInScopeLocked(scopeDir, proj.Scope, proj.ID)
+		if err != nil {
+			return mapProjectErr(err)
+		}
+		if cur.RegistrationRevision != proj.RegistrationRevision || cur.RepoPath != proj.RepoPath || cur.GitCommonDir != proj.GitCommonDir {
+			return fmt.Errorf("%w: project %s registration changed during capture (revision %d -> %d)", ErrConflict, proj.ID, proj.RegistrationRevision, cur.RegistrationRevision)
+		}
 		taskDir, closeAll, err := ensureTaskStorageDir(scopeDir, checkpointsDirName, proj.ID, taskMap.TaskID)
 		if err != nil {
 			return err
@@ -274,7 +293,7 @@ func (s *Service) GenerateHandoffPreview(ctx context.Context, input HandoffPrevi
 		return Handoff{}, err
 	}
 
-	var srcChk Checkpoint
+	var srcChk, notesChk Checkpoint
 	if input.SourceCheckpointID != "" {
 		chk, err := s.GetCheckpoint(input.SourceCheckpointID, proj.Scope)
 		if err != nil {
@@ -284,20 +303,27 @@ func (s *Service) GenerateHandoffPreview(ctx context.Context, input HandoffPrevi
 			return Handoff{}, fmt.Errorf("%w: source_checkpoint_id %s does not belong to (%s, %s)", ErrInvalidInput, chk.ID, proj.ID, taskMap.TaskID)
 		}
 		srcChk = chk
+		notesChk = chk
 	} else {
 		chks, err := s.ListCheckpoints(proj.ID, proj.Scope)
 		if err != nil {
 			return Handoff{}, err
 		}
 		for i := len(chks) - 1; i >= 0; i-- {
-			if chks[i].TaskID == taskMap.TaskID {
-				if srcChk.ID == "" {
-					srcChk = chks[i]
-				}
-				if chks[i].Notes != nil {
-					srcChk = chks[i]
+			if chks[i].TaskID != taskMap.TaskID {
+				continue
+			}
+			if srcChk.ID == "" {
+				srcChk = chks[i] // latest capture supplies machine evidence
+				notesChk = chks[i]
+				if srcChk.Notes != nil {
 					break
 				}
+				continue
+			}
+			if chks[i].Notes != nil {
+				notesChk = chks[i] // carry older advisory notes forward, identified separately
+				break
 			}
 		}
 		if srcChk.ID == "" {
@@ -305,7 +331,7 @@ func (s *Service) GenerateHandoffPreview(ctx context.Context, input HandoffPrevi
 		}
 	}
 
-	return s.persistHandoff(proj, taskMap, HandoffKindNormal, srcChk, "", effectiveClass, input.SourceAgent, input.TargetAgent, mode, byteLimit)
+	return s.persistHandoff(proj, taskMap, HandoffKindNormal, srcChk, notesChk, "", effectiveClass, input.SourceAgent, input.TargetAgent, mode, byteLimit)
 }
 
 // RecoverHandoff reconstructs a recovery handoff using a fresh live checkpoint,
@@ -344,7 +370,7 @@ func (s *Service) RecoverHandoff(ctx context.Context, input RecoverHandoffInput,
 		return Handoff{}, err
 	}
 
-	return s.persistHandoff(proj, taskMap, HandoffKindRecovery, priorChk, liveChk.ID, effectiveClass, input.SourceAgent, input.TargetAgent, mode, byteLimit, liveChk)
+	return s.persistHandoff(proj, taskMap, HandoffKindRecovery, liveChk, priorChk, liveChk.ID, effectiveClass, input.SourceAgent, input.TargetAgent, mode, byteLimit)
 }
 
 // ListHandoffs returns private handoffs for an optional projectID across allowed scopes (side-effect-free).
@@ -424,11 +450,28 @@ func (s *Service) validateHandoffPolicy(projectID, taskRef, sourceAgent, targetA
 		err = fmt.Errorf("%w: target_agent %q is not allowed on project %s", ErrPolicyDenied, targetAgent, proj.ID)
 		return
 	}
-	effectiveClass, err = EffectiveClassification(proj.Scope, proj.DefaultClassification, requestedClass)
+	taskMap, err = s.store.ResolveTaskID(proj.Scope, proj.ID, trimmedRef)
+	if err != nil {
+		err = mapProjectErr(err)
+		return
+	}
+	floor := proj.DefaultClassification
+	if project.ClassificationRank(taskMap.Classification) > 0 {
+		defNorm, vErr := project.ValidateClassification(proj.Scope, proj.DefaultClassification)
+		if vErr != nil {
+			err = fmt.Errorf("%w: %v", ErrPolicyDenied, vErr)
+			return
+		}
+		floor = defNorm
+		if project.ClassificationRank(taskMap.Classification) > project.ClassificationRank(defNorm) {
+			floor = taskMap.Classification
+		}
+	}
+	effectiveClass, err = EffectiveClassification(proj.Scope, floor, requestedClass)
 	if err != nil {
 		return
 	}
-	taskMap, err = s.store.ResolveTaskID(proj.Scope, proj.ID, trimmedRef)
+	taskMap, err = s.store.RaiseTaskClassification(proj.Scope, taskMap.TaskID, effectiveClass)
 	if err != nil {
 		err = mapProjectErr(err)
 		return
@@ -440,29 +483,30 @@ func (s *Service) persistHandoff(
 	proj project.Project,
 	taskMap project.TaskMapping,
 	kind string,
-	priorChk Checkpoint,
+	mvChk Checkpoint,
+	notesChk Checkpoint,
 	liveChkID string,
 	classification string,
 	sourceAgent string,
 	targetAgent string,
 	mode string,
 	byteLimit int,
-	liveChkOpt ...Checkpoint,
 ) (Handoff, error) {
-	mvChk := priorChk
-	if len(liveChkOpt) > 0 {
-		mvChk = liveChkOpt[0]
-	}
 
 	warnings := nonNilStrings(mvChk.CaptureWarnings)
 	advisory := UnknownAdvisoryNotes()
 	notesRev := 0
 	var notesUpdatedAt *time.Time
-	if priorChk.ID != "" && priorChk.Notes != nil {
-		advisory = priorChk.Notes.AdvisoryNotes
-		notesRev = priorChk.Notes.NotesRevision
-		ts := priorChk.Notes.AdvisoryNotesUpdatedAt
+	notesSourceID := ""
+	if notesChk.ID != "" && notesChk.Notes != nil {
+		advisory = notesChk.Notes.AdvisoryNotes
+		notesRev = notesChk.Notes.NotesRevision
+		ts := notesChk.Notes.AdvisoryNotesUpdatedAt
 		notesUpdatedAt = &ts
+		notesSourceID = notesChk.ID
+		if kind == HandoffKindNormal && notesChk.ID != mvChk.ID {
+			warnings = append(warnings, "advisory notes carried forward from earlier checkpoint "+notesChk.ID+"; latest checkpoint "+mvChk.ID+" has no notes")
+		}
 	} else if kind == HandoffKindRecovery {
 		warnings = append(warnings, "no prior checkpoint reasoning; advisory fields marked unknown")
 	}
@@ -475,6 +519,10 @@ func (s *Service) persistHandoff(
 		mvChk.GitState.UntrackedCount,
 	)
 
+	sourceChkID := mvChk.ID
+	if kind == HandoffKindRecovery {
+		sourceChkID = notesChk.ID
+	}
 	hofID, err := newOpaqueID("hof_")
 	if err != nil {
 		return Handoff{}, err
@@ -487,8 +535,9 @@ func (s *Service) persistHandoff(
 		ProjectID:           proj.ID,
 		TaskID:              taskMap.TaskID,
 		TaskRef:             taskMap.ExternalRef,
-		SourceCheckpointID:  priorChk.ID,
+		SourceCheckpointID:  sourceChkID,
 		SourceNotesRevision: notesRev,
+		NotesCheckpointID:   notesSourceID,
 		LiveCheckpointID:    liveChkID,
 		Scope:               proj.Scope,
 		Classification:      classification,
@@ -497,15 +546,19 @@ func (s *Service) persistHandoff(
 		TargetAgent:         targetAgent,
 		Mode:                mode,
 		MachineVerified: MachineVerifiedState{
-			RepoPath:             proj.RepoPath,
-			GitState:             mvChk.GitState,
-			ChangedFiles:         mvChk.ChangedFiles,
-			DiffStat:             mvChk.DiffStat,
-			FingerprintVersion:   mvChk.FingerprintVersion,
-			WorktreeFingerprint:  mvChk.WorktreeFingerprint,
-			CaptureComplete:      mvChk.CaptureComplete,
-			ChangedDuringCapture: mvChk.ChangedDuringCapture,
-			ObservedTests:        observed,
+			RepoPath:              mvChk.RepoPath,
+			GitCommonDir:          mvChk.GitCommonDir,
+			RegistrationRevision:  mvChk.RegistrationRevision,
+			GitState:              mvChk.GitState,
+			ChangedFiles:          mvChk.ChangedFiles,
+			ChangedFilesTotal:     mvChk.ChangedFilesTotal,
+			ChangedFilesTruncated: mvChk.ChangedFilesTruncated,
+			DiffStat:              mvChk.DiffStat,
+			FingerprintVersion:    mvChk.FingerprintVersion,
+			WorktreeFingerprint:   mvChk.WorktreeFingerprint,
+			CaptureComplete:       mvChk.CaptureComplete,
+			ChangedDuringCapture:  mvChk.ChangedDuringCapture,
+			ObservedTests:         observed,
 		},
 		AdvisoryAgentNotes:     advisory,
 		AdvisoryNotesUpdatedAt: notesUpdatedAt,
@@ -730,6 +783,9 @@ func validateCheckpointRecord(c Checkpoint, scope project.Scope, expectedProject
 	if c.ID == "" || c.ID != expectedID || c.ProjectID != expectedProjectID || c.TaskID != expectedTaskID {
 		return fmt.Errorf("%w: checkpoint record (%s, %s, %s) does not match path (%s, %s, %s)",
 			ErrCrossScopeConflict, c.ID, c.ProjectID, c.TaskID, expectedID, expectedProjectID, expectedTaskID)
+	}
+	if c.RepoPath == "" || c.RegistrationRevision < 1 {
+		return fmt.Errorf("%w: checkpoint %s missing captured repository identity", ErrUnsupportedSchema, c.ID)
 	}
 	return nil
 }

@@ -79,3 +79,93 @@ export async function runSmoke(message: string): Promise<SmokeResponse> {
   }
   return (await res.json()) as SmokeResponse;
 }
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export interface ProvenanceItem {
+  text: string;
+  provenance: string;
+}
+
+export interface StructuredList {
+  list_state: string;
+  items: ProvenanceItem[];
+}
+
+export interface AdvisoryNotesPayload {
+  objective: string;
+  requirements: StructuredList;
+  acceptance_criteria: StructuredList;
+  constraints: StructuredList;
+  source_references: string[];
+  completed: string[];
+  decisions: string[];
+  assumptions: string[];
+  known_issues: string[];
+  next_steps: string[];
+  reported_tests: Array<{ command: string; outcome: string; summary?: string; provenance: string }>;
+}
+
+export interface CheckpointSummary {
+  id: string;
+  project_id: string;
+  task_ref: string;
+  scope: string;
+  notes: { advisory_notes: AdvisoryNotesPayload; notes_revision: number } | null;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+}
+
+async function readJSON<T>(res: Response, label: string): Promise<T> {
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const body = (await res.json()) as { error?: string };
+      detail = body.error ? `: ${body.error}` : "";
+    } catch {
+      // ignore non-JSON error bodies
+    }
+    throw new ApiError(res.status, `${label} failed (${res.status})${detail}`);
+  }
+  return (await res.json()) as T;
+}
+
+export async function fetchProjects(): Promise<ProjectSummary[]> {
+  const res = await fetch("/api/v1/projects", { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" });
+  const data = await readJSON<{ projects?: ProjectSummary[] }>(res, "Projects fetch");
+  return data.projects ?? [];
+}
+
+export async function fetchProjectCheckpoints(projectID: string): Promise<CheckpointSummary[]> {
+  const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
+    method: "GET",
+    headers: { "X-AGW-Request": "1" },
+    cache: "no-store",
+  });
+  const data = await readJSON<{ checkpoints?: CheckpointSummary[] }>(res, "Checkpoints fetch");
+  return data.checkpoints ?? [];
+}
+
+export async function updateCheckpointNotes(
+  checkpointID: string,
+  expectedNotesRevision: number,
+  advisoryNotes: AdvisoryNotesPayload,
+): Promise<CheckpointSummary> {
+  const res = await fetch(`/api/v1/checkpoints/${encodeURIComponent(checkpointID)}/notes`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "X-AGW-Request": "1" },
+    body: JSON.stringify({ expected_notes_revision: expectedNotesRevision, advisory_notes: advisoryNotes }),
+    cache: "no-store",
+  });
+  const data = await readJSON<{ checkpoint: CheckpointSummary }>(res, "Notes update");
+  return data.checkpoint;
+}

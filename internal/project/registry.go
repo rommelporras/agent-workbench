@@ -621,6 +621,64 @@ func (s *Store) ResolveTaskID(scope Scope, projectID, externalRef string) (TaskM
 	return mapping, nil
 }
 
+// GetProjectInScopeLocked reads a project from scopeDir's registry for callers already
+// holding the scope lock (via WithScopeWriteLock).
+func (s *Store) GetProjectInScopeLocked(scopeDir *os.File, scope Scope, projectID string) (Project, error) {
+	if !IsValidProjectID(projectID) {
+		return Project{}, fmt.Errorf("%w: invalid project id %q", ErrInvalidInput, projectID)
+	}
+	regDir, exists, err := OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
+	if err != nil {
+		return Project{}, err
+	}
+	if !exists {
+		return Project{}, fmt.Errorf("%w: project %s", ErrNotFound, projectID)
+	}
+	defer regDir.Close()
+	st, err := s.readProjectsAt(regDir, scope)
+	if err != nil {
+		return Project{}, err
+	}
+	for _, p := range st.Projects {
+		if p.ID == projectID {
+			return p, nil
+		}
+	}
+	return Project{}, fmt.Errorf("%w: project %s", ErrNotFound, projectID)
+}
+
+// RaiseTaskClassification persists class as the task's classification floor under the scope
+// lock. The floor only ever increases: a lower or equal class leaves the stored value intact.
+func (s *Store) RaiseTaskClassification(scope Scope, taskID, class string) (TaskMapping, error) {
+	norm, err := ValidateClassification(scope, class)
+	if err != nil {
+		return TaskMapping{}, err
+	}
+	lk, err := lockScope(s.stateDir, scope)
+	if err != nil {
+		return TaskMapping{}, err
+	}
+	defer lk.release()
+
+	taskStore, err := s.readTasksAt(lk.regDir)
+	if err != nil {
+		return TaskMapping{}, err
+	}
+	for i, t := range taskStore.Tasks {
+		if t.TaskID != taskID {
+			continue
+		}
+		if ClassificationRank(norm) > ClassificationRank(t.Classification) {
+			taskStore.Tasks[i].Classification = norm
+			if err := writeJSONAtomicAt(lk.regDir, tasksFileName, taskStore); err != nil {
+				return TaskMapping{}, err
+			}
+		}
+		return taskStore.Tasks[i], nil
+	}
+	return TaskMapping{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+}
+
 // InspectScopeReadOnly performs non-mutating permission, schema, and registered-root health checks for doctor.
 func (s *Store) InspectScopeReadOnly(scope Scope) (ScopeInspection, error) {
 	if !ValidScope(scope) {
@@ -731,6 +789,9 @@ func (s *Store) readTasksAt(regDir *os.File) (TaskStore, error) {
 		for i, t := range st.Tasks {
 			if t.SchemaVersion != SchemaVersion {
 				return fmt.Errorf("%w: task[%d] schema_version=%d", ErrUnsupportedSchema, i, t.SchemaVersion)
+			}
+			if t.Classification != "" && ClassificationRank(t.Classification) == 0 {
+				return fmt.Errorf("%w: task[%d] classification %q", ErrUnsupportedSchema, i, t.Classification)
 			}
 		}
 		return nil

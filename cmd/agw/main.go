@@ -560,7 +560,14 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	return exitCode
 }
 
+// maxNotesInputBytes caps advisory-notes JSON from files, stdin, or inline flags.
+const maxNotesInputBytes = 128 << 10
+
 func loadAdvisoryNotesFlag(notesFile, notesJSON string) (*handoff.AdvisoryNotes, error) {
+	return loadAdvisoryNotesFlagWithStdin(notesFile, notesJSON, os.Stdin)
+}
+
+func loadAdvisoryNotesFlagWithStdin(notesFile, notesJSON string, stdin io.Reader) (*handoff.AdvisoryNotes, error) {
 	if notesFile != "" && notesJSON != "" {
 		return nil, fmt.Errorf("pass only one of --notes-file or --notes-json")
 	}
@@ -568,20 +575,29 @@ func loadAdvisoryNotesFlag(notesFile, notesJSON string) (*handoff.AdvisoryNotes,
 		return nil, nil
 	}
 	var raw []byte
-	if notesFile != "" {
-		data, err := os.ReadFile(notesFile)
+	switch {
+	case notesFile != "":
+		f, err := os.Open(notesFile)
+		if err != nil {
+			return nil, fmt.Errorf("read notes-file: %w", err)
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, maxNotesInputBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("read notes-file: %w", err)
 		}
 		raw = data
-	} else if notesJSON == "-" {
-		data, err := io.ReadAll(io.LimitReader(os.Stdin, 128<<10))
+	case notesJSON == "-":
+		data, err := io.ReadAll(io.LimitReader(stdin, maxNotesInputBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("read stdin notes-json: %w", err)
 		}
 		raw = data
-	} else {
+	default:
 		raw = []byte(notesJSON)
+	}
+	if len(raw) > maxNotesInputBytes {
+		return nil, fmt.Errorf("advisory notes input exceeds %d bytes", maxNotesInputBytes)
 	}
 
 	var notes handoff.AdvisoryNotes

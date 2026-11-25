@@ -611,3 +611,49 @@ func TestSymlinkByteBudgetExactAndBelowLimit(t *testing.T) {
 		t.Fatalf("600-byte exact budget for 300B target: err=%v res=%+v", err600, res600)
 	}
 }
+
+func TestChangedFilesCapKeepsFullTotalOnUnbornHead(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "unborn")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitEnv(t, dir, nil, "init", "-b", "main")
+	for i := 0; i < 201; i++ {
+		name := filepath.Join(dir, "f"+strings.Repeat("0", 3-len(itoa(i)))+itoa(i)+".txt")
+		if err := os.WriteFile(name, []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGitEnv(t, dir, nil, "add", ".")
+	res, err := Inspect(context.Background(), dir, DefaultLimits())
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if len(res.ChangedFiles) != 200 || res.ChangedFilesTotal != 201 || !res.ChangedFilesTruncated {
+		t.Fatalf("changed files len=%d total=%d truncated=%v", len(res.ChangedFiles), res.ChangedFilesTotal, res.ChangedFilesTruncated)
+	}
+	if res.DiffStat != "201 file(s) changed (unborn HEAD)" {
+		t.Fatalf("DiffStat = %q", res.DiffStat)
+	}
+	found := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "truncated to 200 of 201") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing truncation warning: %v", res.Warnings)
+	}
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b []byte
+	for i > 0 {
+		b = append([]byte{byte('0' + i%10)}, b...)
+		i /= 10
+	}
+	return string(b)
+}

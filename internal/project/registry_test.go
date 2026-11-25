@@ -807,3 +807,34 @@ func TestHardlinkedLocksAndConfigDriftDoctorChecks(t *testing.T) {
 		t.Fatalf("hardlinked locks error = %v, want ErrInsecurePermissions", err)
 	}
 }
+
+func TestWriterFailsClosedWhenPopulatedScopeLosesLock(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	repoDir := initGitRepo(t, filepath.Join(base, "repo"))
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := store.AddProject(AddProjectInput{Scope: ScopePersonal, Name: "p", RepoPath: repoDir, AllowedAgents: []string{"codex-cli"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(stateDir, "personal", ".lock")
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.ResolveTaskID(ScopePersonal, proj.ID, "PROJ-1"); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("ResolveTaskID err = %v, want ErrInsecurePermissions", err)
+	}
+	if err := store.WithScopeWriteLock(ScopePersonal, func(*os.File) error { return nil }); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("WithScopeWriteLock err = %v, want ErrInsecurePermissions", err)
+	}
+	if _, err := store.AddProject(AddProjectInput{Scope: ScopePersonal, Name: "q", RepoPath: initGitRepo(t, filepath.Join(base, "repo2")), AllowedAgents: []string{"codex-cli"}}); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("AddProject err = %v, want ErrInsecurePermissions", err)
+	}
+	if _, err := os.Lstat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".lock must not be recreated, lstat err = %v", err)
+	}
+}

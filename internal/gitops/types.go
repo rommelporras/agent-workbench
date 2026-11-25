@@ -88,10 +88,13 @@ type InspectionResult struct {
 	WorktreeFingerprint  string        `json:"worktree_fingerprint"`
 	GitState             GitState      `json:"git_state"`
 	ChangedFiles         []ChangedFile `json:"changed_files"`
-	DiffStat             string        `json:"diff_stat"`
-	Warnings             []string      `json:"warnings"`
-	ChildProcsUsed       int           `json:"child_procs_used"`
-	BytesRead            int64         `json:"bytes_read"`
+	// ChangedFilesTotal is the full count of status entries; ChangedFiles is capped.
+	ChangedFilesTotal     int      `json:"changed_files_total"`
+	ChangedFilesTruncated bool     `json:"changed_files_truncated"`
+	DiffStat              string   `json:"diff_stat"`
+	Warnings              []string `json:"warnings"`
+	ChildProcsUsed        int      `json:"child_procs_used"`
+	BytesRead             int64    `json:"bytes_read"`
 }
 
 // IndexEntry represents one entry from `git ls-files --stage -z`.
@@ -104,10 +107,10 @@ type IndexEntry struct {
 
 // WorkingTreeEntry represents one working-tree delta record in the v1 fingerprint.
 type WorkingTreeEntry struct {
-	Kind       string // "F" (regular), "L" (symlink), "D" (deleted), "T" (dir/gitlink/typechange)
-	Mode       string // octal mode for "F"
-	DigestHex  string // sha256 hex of contents ("F") or link target ("L")
-	Path       []byte
+	Kind      string // "F" (regular), "L" (symlink), "D" (deleted), "T" (dir/gitlink/typechange)
+	Mode      string // octal mode for "F"
+	DigestHex string // sha256 hex of contents ("F") or link target ("L")
+	Path      []byte
 }
 
 // SafeJSONPath encodes arbitrary raw path bytes safely for JSON output.

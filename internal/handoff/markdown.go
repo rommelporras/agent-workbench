@@ -117,6 +117,9 @@ func formatHandoffBody(h Handoff, drop map[string]bool) string {
 	fmt.Fprintf(&b, "- **Scope / Classification:** `%s` / `%s` (policy_revision=%d)\n", h.Scope, h.Classification, h.PolicyRevision)
 	fmt.Fprintf(&b, "- **Task:** `%s` (`%s`)\n", escapePlainTextLine(h.TaskRef), h.TaskID)
 	fmt.Fprintf(&b, "- **Agents:** `%s` -> `%s` (mode: `%s`)\n", h.SourceAgent, h.TargetAgent, h.Mode)
+	if h.NotesCheckpointID != "" && h.NotesCheckpointID != h.SourceCheckpointID {
+		fmt.Fprintf(&b, "- **Advisory Notes Source:** `%s` (notes_revision=%d; carried forward)\n", h.NotesCheckpointID, h.SourceNotesRevision)
+	}
 	if h.SourceCheckpointID != "" {
 		fmt.Fprintf(&b, "- **Source Checkpoint:** `%s` (notes_revision=%d)\n", h.SourceCheckpointID, h.SourceNotesRevision)
 	} else {
@@ -127,6 +130,7 @@ func formatHandoffBody(h Handoff, drop map[string]bool) string {
 	}
 
 	b.WriteString("\n## Machine-Verified State\n\n")
+	fmt.Fprintf(&b, "- **Repository:** `%s` (registration_revision=%d)\n", escapePlainTextLine(h.MachineVerified.RepoPath), h.MachineVerified.RegistrationRevision)
 	fmt.Fprintf(&b, "- **Branch / HEAD:** `%s` / `%s` (`%s`)\n", escapePlainTextLine(h.MachineVerified.GitState.Branch), h.MachineVerified.GitState.Head, h.MachineVerified.GitState.HeadState)
 	if h.MachineVerified.GitState.HasUpstream {
 		fmt.Fprintf(&b, "- **Upstream:** `%s` (ahead=%d, behind=%d)\n", escapePlainTextLine(h.MachineVerified.GitState.Upstream), h.MachineVerified.GitState.Ahead, h.MachineVerified.GitState.Behind)
@@ -138,7 +142,11 @@ func formatHandoffBody(h Handoff, drop map[string]bool) string {
 		fmt.Fprintf(&b, "- **Diff Stat:** `%s`\n", escapePlainTextLine(h.MachineVerified.DiffStat))
 	}
 	if !drop["changed_files"] && len(h.MachineVerified.ChangedFiles) > 0 {
-		b.WriteString("- **Changed Files:**\n")
+		if h.MachineVerified.ChangedFilesTruncated {
+			fmt.Fprintf(&b, "- **Changed Files (showing %d of %d; truncated):**\n", len(h.MachineVerified.ChangedFiles), h.MachineVerified.ChangedFilesTotal)
+		} else {
+			b.WriteString("- **Changed Files:**\n")
+		}
 		for _, cf := range h.MachineVerified.ChangedFiles {
 			fmt.Fprintf(&b, "  - `[%s%s]` `%s`\n", cf.IndexStatus, cf.WorktreeStatus, escapePlainTextLine(cf.Path))
 		}

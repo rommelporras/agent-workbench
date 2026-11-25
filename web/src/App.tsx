@@ -13,6 +13,7 @@ import {
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./components/ui/card";
+import { CheckpointNotesCard } from "./components/CheckpointNotesCard";
 import { SafeMarkdownPreview } from "./components/SafeMarkdownPreview";
 import {
   fetchHandoffs,
@@ -288,6 +289,8 @@ export default function App() {
               </CardContent>
             </Card>
           </div>
+
+          {hasEnabledReads && <CheckpointNotesCard />}
 
           {/* Private Handoff Previews (only shown when HTTP read scopes are opted in) */}
           {hasEnabledReads && (

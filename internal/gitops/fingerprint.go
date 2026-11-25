@@ -124,6 +124,7 @@ func InspectWithOptions(ctx context.Context, repoPath string, limits Limits, opt
 		CaptureStartedAt:   started,
 		FingerprintVersion: FingerprintVersion,
 		Warnings:           []string{},
+		ChangedFiles:       []ChangedFile{},
 	}
 
 	limits = normalizeLimits(limits)
@@ -290,6 +291,11 @@ func InspectWithOptions(ctx context.Context, repoPath string, limits Limits, opt
 	res.GitState.UnmergedCount = parsedStatus.unmergedCount
 	res.GitState.UntrackedCount = len(parsedStatus.untrackedPaths)
 	res.ChangedFiles = parsedStatus.changedFiles
+	res.ChangedFilesTotal = parsedStatus.totalChanged
+	res.ChangedFilesTruncated = parsedStatus.totalChanged > len(parsedStatus.changedFiles)
+	if res.ChangedFilesTruncated {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("changed_files inventory truncated to %d of %d entries", len(parsedStatus.changedFiles), parsedStatus.totalChanged))
+	}
 
 	// 6. Hash working-tree modified/unmerged/deleted entries (symlinks hashed as links).
 	wtEntries, hashedEntries, wtErr := hashWorkingTreeEntries(ctx, canonicalRoot, parsedStatus.wtPaths, limits, &res.BytesRead)
@@ -303,7 +309,7 @@ func InspectWithOptions(ctx context.Context, repoPath string, limits Limits, opt
 
 	// Optional bounded diff --shortstat summary.
 	if headState == "unborn" {
-		res.DiffStat = fmt.Sprintf("%d file(s) changed (unborn HEAD)", len(res.ChangedFiles))
+		res.DiffStat = fmt.Sprintf("%d file(s) changed (unborn HEAD)", res.ChangedFilesTotal)
 	} else {
 		diffOut, diffErrBuf, diffErr := r.run(ctx, "diff", "--shortstat", "HEAD")
 		if diffErr != nil {
@@ -468,6 +474,7 @@ type statusSummary struct {
 	wtPaths        [][]byte
 	untrackedPaths [][]byte
 	changedFiles   []ChangedFile
+	totalChanged   int
 }
 
 const maxReportedChangedFiles = 200
@@ -496,6 +503,7 @@ func parseStatusPorcelainZ(raw []byte) (statusSummary, error) {
 			i++
 		}
 
+		sum.totalChanged++
 		if len(sum.changedFiles) < maxReportedChangedFiles {
 			disp, rawHex := SafeJSONPath(pathBytes)
 			sum.changedFiles = append(sum.changedFiles, ChangedFile{

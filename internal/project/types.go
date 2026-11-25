@@ -130,6 +130,22 @@ func ValidateClassification(scope Scope, classification string) (string, error) 
 	}
 }
 
+// ClassificationRank orders classifications from least to most restrictive (0 when unsupported).
+func ClassificationRank(c string) int {
+	switch c {
+	case "personal":
+		return 1
+	case "general_development":
+		return 2
+	case "internal":
+		return 3
+	case "sensitive":
+		return 4
+	default:
+		return 0
+	}
+}
+
 // IsValidProjectID reports whether id matches proj_<16 lowercase hex chars>.
 func IsValidProjectID(id string) bool {
 	return hasHexPrefix(id, "proj_")
@@ -172,19 +188,19 @@ func newOpaqueID(prefix string) (string, error) {
 
 // Project represents a registered local Git repository root.
 type Project struct {
-	SchemaVersion        int       `json:"schema_version"`
-	ID                   string    `json:"id"`
-	Name                 string    `json:"name"`
-	Scope                Scope     `json:"scope"`
-	RepoPath             string    `json:"repo_path"`
-	GitCommonDir         string    `json:"git_common_dir"`
-	DefaultClassification string   `json:"default_classification"`
-	PolicyRevision       int       `json:"policy_revision"`
-	AllowedAgents        []string  `json:"allowed_agents"`
-	ConfigRootIDs        []string  `json:"config_root_ids"`
-	RegistrationRevision int       `json:"registration_revision"`
-	CreatedAt            time.Time `json:"created_at"`
-	UpdatedAt            time.Time `json:"updated_at"`
+	SchemaVersion         int       `json:"schema_version"`
+	ID                    string    `json:"id"`
+	Name                  string    `json:"name"`
+	Scope                 Scope     `json:"scope"`
+	RepoPath              string    `json:"repo_path"`
+	GitCommonDir          string    `json:"git_common_dir"`
+	DefaultClassification string    `json:"default_classification"`
+	PolicyRevision        int       `json:"policy_revision"`
+	AllowedAgents         []string  `json:"allowed_agents"`
+	ConfigRootIDs         []string  `json:"config_root_ids"`
+	RegistrationRevision  int       `json:"registration_revision"`
+	CreatedAt             time.Time `json:"created_at"`
+	UpdatedAt             time.Time `json:"updated_at"`
 }
 
 // ProjectStore is the on-disk envelope for registry/projects.json.
@@ -223,11 +239,13 @@ type ConfigRootStore struct {
 
 // TaskMapping maps an opaque task_<16-hex> identifier to a project and external reference.
 type TaskMapping struct {
-	SchemaVersion int       `json:"schema_version"`
-	TaskID        string    `json:"task_id"`
-	ProjectID     string    `json:"project_id"`
-	ExternalRef   string    `json:"external_ref"`
-	CreatedAt     time.Time `json:"created_at"`
+	SchemaVersion int    `json:"schema_version"`
+	TaskID        string `json:"task_id"`
+	ProjectID     string `json:"project_id"`
+	ExternalRef   string `json:"external_ref"`
+	// Classification is the persisted, monotonically non-decreasing task classification floor.
+	Classification string    `json:"classification,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // TaskStore is the on-disk envelope for registry/tasks.json.

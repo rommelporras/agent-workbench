@@ -333,3 +333,17 @@ func TestCLICheckpointAndHandoffWorkflow(t *testing.T) {
 		t.Fatalf("unexpected normal handoff: %+v", normHof)
 	}
 }
+
+func TestNotesInputSizeLimitRejectsBeforeDecoding(t *testing.T) {
+	valid := `{"objective":"x","requirements":{"list_state":"unknown","items":[]},"acceptance_criteria":{"list_state":"unknown","items":[]},"constraints":{"list_state":"unknown","items":[]}}`
+	padded := valid + strings.Repeat(" ", maxNotesInputBytes-len(valid)) + `{"x":1}`
+	if _, err := loadAdvisoryNotesFlagWithStdin("", "-", strings.NewReader(padded)); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized stdin err = %v, want size-limit error", err)
+	}
+	if _, err := loadAdvisoryNotesFlagWithStdin("", "-", strings.NewReader(valid+` {"x":1}`)); err == nil || !strings.Contains(err.Error(), "trailing") {
+		t.Fatalf("trailing data err = %v, want trailing-data error", err)
+	}
+	if _, err := loadAdvisoryNotesFlagWithStdin("", "-", strings.NewReader(valid)); err != nil {
+		t.Fatalf("valid stdin rejected: %v", err)
+	}
+}

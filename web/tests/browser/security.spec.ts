@@ -220,6 +220,9 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
   let m3Port = 0;
   let m3Proc: ChildProcess | null = null;
   let tmpRoot = "";
+  let m3Bin = "";
+  let m3Env: NodeJS.ProcessEnv = {};
+  let m3CheckpointID = "";
 
   test.beforeAll(async () => {
     m3Port = await getFreePort();
@@ -249,11 +252,14 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       objective: "#### Deep Heading\n\n#tag #123 #\n\n<script>window.__xss=1</script><img src=x onerror=\"window.__xss=2\">",
       next_steps: ["verify inert markdown"],
     });
-    execFileSync(
+    const chkRaw = execFileSync(
       binPath,
       ["checkpoint", "create", "--project", proj.id, "--task", "PROJ-99", "--notes-json", notesPayload, "--json"],
       { env: cliEnv, encoding: "utf8" },
     );
+    m3CheckpointID = (JSON.parse(chkRaw) as { id: string }).id;
+    m3Bin = binPath;
+    m3Env = cliEnv;
     execFileSync(
       binPath,
       ["handoff", "preview", "--project", proj.id, "--task", "PROJ-99", "--source-agent", "codex-cli", "--target-agent", "claude-code", "--mode", "quick", "--json"],
@@ -378,6 +384,52 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     const xssVal = await page.evaluate(() => (window as { __xss?: unknown }).__xss);
     expect(xssVal).toBeUndefined();
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
+  test("checkpoint notes form saves with revision check and surfaces stale-revision conflicts", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      // The deliberate 409 produces one browser-logged resource error; anything else is a failure.
+      if (msg.type() === "error" && !msg.text().includes("409")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("1");
+
+    // 1. Successful edit: 1 -> 2, persisted across reload.
+    await page.getByLabel("Objective", { exact: true }).fill("Edited via SPA form");
+    await page.getByRole("button", { name: "Save notes" }).click();
+    await expect(page.getByTestId("notes-save-status")).toContainText("notes_revision 2");
+    await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("2");
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("2");
+    await expect(page.getByLabel("Objective", { exact: true })).toHaveValue("Edited via SPA form");
+
+    // 2. Out-of-band CLI edit (2 -> 3) makes the SPA's revision stale -> 409 conflict.
+    const cliNotes = JSON.stringify({ objective: "Edited via CLI" });
+    execFileSync(
+      m3Bin,
+      ["checkpoint", "notes", "--id", m3CheckpointID, "--expected-revision", "2", "--notes-json", cliNotes, "--json"],
+      { env: m3Env, encoding: "utf8" },
+    );
+    await page.getByLabel("Objective", { exact: true }).fill("Stale SPA edit");
+    await page.getByRole("button", { name: "Save notes" }).click();
+    await expect(page.getByTestId("notes-save-error")).toContainText("Conflict");
+    await page.getByRole("button", { name: "Reload" }).click();
+    await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("3");
+    await expect(page.getByLabel("Objective", { exact: true })).toHaveValue("Edited via CLI");
+
+    // 3. Layout at desktop and split viewports.
+    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+      await page.setViewportSize(vp);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+      expect(overflow, `horizontal overflow at ${vp.width}`).toBe(false);
+    }
     expect(errors).toEqual([]);
     await context.close();
   });
