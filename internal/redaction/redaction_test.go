@@ -1,0 +1,358 @@
+package redaction
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
+	"github.com/agent-workbench/agent-workbench/internal/project"
+)
+
+func initTestRepo(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "main.go"},
+		{"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func TestFullArtifactScannerMasksSecretsAcrossBodyAndMetadata(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hofSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redSvc, err := NewService(store, hofSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo := initTestRepo(t, filepath.Join(base, "repo-sec"))
+	// Branch name and untracked filename both contain synthetic secrets (built via concat so repo privacy scan stays clean).
+	fakeAWS := "AKIA" + "IOSFODNN7EXAMPL1"
+	fakeGH := "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+	fakePEM := "-----BEGIN " + "RSA PRIVATE" + " KEY-----"
+	branchName := "feat/" + fakeAWS
+	cmd := exec.Command("git", "checkout", "-b", branchName)
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git checkout: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(repo, fakeGH+".txt"), []byte("clean\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	proj, err := store.AddProject(project.AddProjectInput{
+		Scope:                 project.ScopeWork,
+		Name:                  "sec",
+		RepoPath:              repo,
+		AllowedAgents:         []string{"kiro-cli", "codex-cli"},
+		DefaultClassification: "internal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := handoff.AdvisoryNotes{
+		Objective:          "Check key " + fakePEM,
+		Requirements:       handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		AcceptanceCriteria: handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		Constraints:        handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+	}
+	chk, err := hofSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID:     proj.ID,
+		TaskRef:       "SEC-1",
+		AdvisoryNotes: &notes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hof, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID:          proj.ID,
+		TaskRef:            "SEC-1",
+		SourceCheckpointID: chk.ID,
+		SourceAgent:        "codex-cli",
+		TargetAgent:        "kiro-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: hof.ID})
+	if err != nil {
+		t.Fatalf("PreviewRedaction: %v", err)
+	}
+	if rep.ScanOutcome != OutcomeFailed || len(rep.Findings) < 3 {
+		t.Fatalf("expected failed scan with >=3 findings (branch, filename, objective), got outcome=%s findings=%+v", rep.ScanOutcome, rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if strings.Contains(f.RedactedPreview, fakeAWS) || strings.Contains(f.RedactedPreview, fakeGH) || strings.Contains(f.RedactedPreview, fakePEM) {
+			t.Fatalf("redacted_preview leaked raw secret: %+v", f)
+		}
+		if !strings.Contains(f.RedactedPreview, "[REDACTED:") {
+			t.Fatalf("expected [REDACTED:...] marker in %+v", f)
+		}
+	}
+	if _, err := redSvc.ApproveRedaction(ApproveInput{ReportID: rep.ID}); !errors.Is(err, ErrScanFailed) {
+		t.Fatalf("approving failed scan err = %v, want ErrScanFailed", err)
+	}
+}
+
+func TestSensitivePolicyBlockingApprovalInvalidationAndAtomicExport(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hofSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 26, 2, 0, 0, 0, time.UTC)
+	var clipOut string
+	redSvc, err := NewService(store, hofSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redSvc = redSvc.WithNow(func() time.Time { return now }).WithClipboard(func(s string) error {
+		clipOut = s
+		return nil
+	})
+
+	repo := initTestRepo(t, filepath.Join(base, "repo-pol"))
+	proj, err := store.AddProject(project.AddProjectInput{
+		Scope:                 project.ScopeWork,
+		Name:                  "pol",
+		RepoPath:              repo,
+		AllowedAgents:         []string{"kiro-cli", "codex-cli"},
+		DefaultClassification: "sensitive",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := handoff.AdvisoryNotes{
+		Objective:          "Clean sensitive handoff",
+		Requirements:       handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		AcceptanceCriteria: handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		Constraints:        handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+	}
+	chk, err := hofSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID:     proj.ID,
+		TaskRef:       "POL-1",
+		AdvisoryNotes: &notes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hof, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID:          proj.ID,
+		TaskRef:            "POL-1",
+		SourceCheckpointID: chk.ID,
+		SourceAgent:        "codex-cli",
+		TargetAgent:        "kiro-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Sensitive work task blocked for personal agent (codex-cli) and for clipboard channel.
+	blockedAgent, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: hof.ID, TargetAgent: "codex-cli", DeliveryChannel: ChannelFile})
+	if err != nil || !blockedAgent.BlockedByPolicy {
+		t.Fatalf("expected blocked_by_policy for codex-cli on sensitive work task, err=%v rep=%+v", err, blockedAgent)
+	}
+	if _, err := redSvc.ApproveRedaction(ApproveInput{ReportID: blockedAgent.ID}); !errors.Is(err, ErrPolicyDenied) {
+		t.Fatalf("approving policy-blocked report err = %v, want ErrPolicyDenied", err)
+	}
+
+	blockedClip, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: hof.ID, TargetAgent: "kiro-cli", DeliveryChannel: ChannelClipboard})
+	if err != nil || !blockedClip.BlockedByPolicy {
+		t.Fatalf("expected blocked_by_policy for clipboard on sensitive task, err=%v rep=%+v", err, blockedClip)
+	}
+
+	// 2. Clean kiro-cli + file report succeeds, approves, and rejects channel/agent/scanner/expiry/notes drift.
+	rep, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: hof.ID, TargetAgent: "kiro-cli", DeliveryChannel: ChannelFile})
+	if err != nil || rep.ScanOutcome != OutcomePassed || rep.BlockedByPolicy {
+		t.Fatalf("expected clean eligible report, err=%v rep=%+v", err, rep)
+	}
+	// Unapproved export fails closed.
+	if _, err := redSvc.ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID}); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("unapproved export err = %v, want ErrApprovalInvalid", err)
+	}
+	if _, err := redSvc.ApproveRedaction(ApproveInput{ReportID: rep.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Channel mismatch -> ErrApprovalInvalid (or ErrPolicyDenied for sensitive clipboard).
+	if _, err := redSvc.ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID, DeliveryChannel: ChannelClipboard}); err == nil {
+		t.Fatalf("expected channel mismatch / policy denial on export")
+	}
+	// Target agent mismatch -> ErrPolicyDenied or ErrApprovalInvalid.
+	if _, err := redSvc.ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID, TargetAgent: "kiro-ide"}); err == nil {
+		t.Fatalf("expected target agent mismatch error")
+	}
+	// Scanner revision bump -> ErrApprovalInvalid.
+	if _, err := redSvc.WithScannerRevision(2).ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID}); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("scanner revision drift err = %v, want ErrApprovalInvalid", err)
+	}
+	// Expired approval -> ErrApprovalInvalid.
+	if _, err := redSvc.WithNow(func() time.Time { return now.Add(DefaultApprovalTTL + time.Minute) }).ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID}); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("expired approval err = %v, want ErrApprovalInvalid", err)
+	}
+
+	// Valid export succeeds, writes 0600 file under <scope>/exports/<proj>/<task>/<exp>.md, never inside repo.
+	res, err := redSvc.ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID})
+	if err != nil {
+		t.Fatalf("ExportHandoff: %v", err)
+	}
+	if !strings.HasPrefix(res.ExportPath, filepath.Join(stateDir, "work", "exports", proj.ID, hof.TaskID)) || clipOut != "" {
+		t.Fatalf("unexpected export path %q or clipOut %q", res.ExportPath, clipOut)
+	}
+	info, err := os.Stat(res.ExportPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("export file stat=(%v, %v), want 0600", info, err)
+	}
+
+	// Editing checkpoint notes invalidates prior approval via notes_revision drift.
+	notes.Objective = "Updated objective after approval"
+	if _, err := hofSvc.UpdateCheckpointNotes(handoff.UpdateNotesInput{
+		CheckpointID:          chk.ID,
+		ExpectedNotesRevision: 1,
+		AdvisoryNotes:         notes,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redSvc.ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID}); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("notes_revision drift err = %v, want ErrApprovalInvalid", err)
+	}
+
+	// Missing .lock with populated exports/redactions fails closed.
+	_ = os.Remove(filepath.Join(stateDir, "work", ".lock"))
+	if _, err := redSvc.GetReport(rep.ID); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("missing lock err = %v, want ErrInsecurePermissions", err)
+	}
+}
+
+func TestRedactionAuditFixesAdjacentSecretsStaleHandoffAndBindingOrder(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hofSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redSvc, err := NewService(store, hofSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Adjacent secrets + multi-byte UTF-8 runes never leak neighboring secrets or split UTF-8.
+	s1 := "AKIA" + "IOSFODNN7EXAMPL2"
+	s2 := "ghp_" + "ZYXWVUTSRQPONMLKJIHGFEDCBA123456"
+	payload := "prefix-日本語-" + s1 + "," + s2 + "-日本語-suffix"
+	findings := ScanArtifact(handoff.Handoff{}, payload)
+	if len(findings) < 2 {
+		t.Fatalf("expected >=2 findings, got %+v", findings)
+	}
+	for _, f := range findings {
+		if strings.Contains(f.RedactedPreview, s1) || strings.Contains(f.RedactedPreview, s2) {
+			t.Fatalf("adjacent secret leaked in preview: %+v", f)
+		}
+	}
+
+	// 2. Stale handoff notes_revision cannot bypass PreviewRedaction or ExportHandoff;
+	// and failed ExportHandoff with Approve:true must not persist ApprovedByUser=true.
+	repo := initTestRepo(t, filepath.Join(base, "repo-audit"))
+	proj, err := store.AddProject(project.AddProjectInput{
+		Scope: project.ScopeWork, Name: "aud", RepoPath: repo,
+		AllowedAgents: []string{"kiro-cli", "kiro-ide"}, DefaultClassification: "internal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := handoff.AdvisoryNotes{
+		Objective:          "v1",
+		Requirements:       handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		AcceptanceCriteria: handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		Constraints:        handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+	}
+	chk, err := hofSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: proj.ID, TaskRef: "AUD-1", AdvisoryNotes: &notes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hof, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "AUD-1", SourceCheckpointID: chk.ID,
+		SourceAgent: "kiro-cli", TargetAgent: "kiro-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: hof.ID, TargetAgent: "kiro-cli", DeliveryChannel: ChannelFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mismatched target_agent with Approve:true must fail AND keep ApprovedByUser == false on disk.
+	if _, err := redSvc.ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID, TargetAgent: "kiro-ide", Approve: true}); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("mismatched agent err = %v, want ErrApprovalInvalid", err)
+	}
+	reloaded, err := redSvc.GetReport(rep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ApprovedByUser {
+		t.Fatalf("ApprovedByUser must remain false when binding checks fail")
+	}
+
+	// Updating checkpoint notes invalidates PreviewRedaction on stale hof_1.
+	notes.Objective = "v2"
+	if _, err := hofSvc.UpdateCheckpointNotes(handoff.UpdateNotesInput{
+		CheckpointID: chk.ID, ExpectedNotesRevision: 1, AdvisoryNotes: notes,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: hof.ID}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale handoff PreviewRedaction err = %v, want ErrConflict", err)
+	}
+}

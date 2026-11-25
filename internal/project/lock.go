@@ -305,7 +305,7 @@ func openOrInitLockFile(scopeF *os.File, scope Scope) (*os.File, error) {
 
 // checkPopulatedWithoutLock fails closed when any store partition under scopeF holds entries.
 func checkPopulatedWithoutLock(scopeF *os.File, scope Scope) error {
-	for _, subDir := range []string{registryDirName, "checkpoints", "handoffs"} {
+	for _, subDir := range []string{registryDirName, "checkpoints", "handoffs", "redactions", "exports"} {
 		subF, subSt, subErr := openDirAt(int(scopeF.Fd()), subDir)
 		if subErr != nil {
 			if errors.Is(subErr, os.ErrNotExist) {
@@ -587,14 +587,26 @@ func WriteJSONAtomicAt(regDir *os.File, fileName string, v any) error {
 }
 
 func writeJSONAtomicAt(regDir *os.File, fileName string, v any) error {
-	if regDir == nil {
-		return fmt.Errorf("registry directory descriptor is nil")
-	}
 	payload, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", fileName, err)
 	}
 	payload = append(payload, '\n')
+	return writeBytesAtomicAt(regDir, fileName, payload)
+}
+
+// WriteBytesAtomicAt writes raw bytes as a 0600 regular file atomically via Openat + Renameat + dir.Sync.
+func WriteBytesAtomicAt(dir *os.File, fileName string, payload []byte) error {
+	if err := validateSingleSegment(fileName); err != nil {
+		return err
+	}
+	return writeBytesAtomicAt(dir, fileName, payload)
+}
+
+func writeBytesAtomicAt(regDir *os.File, fileName string, payload []byte) error {
+	if regDir == nil {
+		return fmt.Errorf("registry directory descriptor is nil")
+	}
 
 	var randBytes [8]byte
 	if _, err := rand.Read(randBytes[:]); err != nil {

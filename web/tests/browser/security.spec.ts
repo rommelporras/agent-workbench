@@ -309,9 +309,9 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
 
-    await expect(page.locator("h1")).toHaveText("Local Control Plane — Milestone 3");
+    await expect(page.locator("h1")).toHaveText("Local Control Plane — Milestone 4");
     await expect(page.getByText("Opt-In HTTP Scope (personal)")).toBeVisible();
-    await expect(page.locator("aside")).toContainText("M3");
+    await expect(page.locator("aside")).toContainText("M4");
 
     const preview = page.getByTestId("safe-markdown-preview");
     await expect(preview).toBeVisible();

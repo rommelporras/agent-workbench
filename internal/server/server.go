@@ -17,6 +17,7 @@ import (
 
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
+	"github.com/agent-workbench/agent-workbench/internal/redaction"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 )
 
@@ -33,7 +34,7 @@ type Options struct {
 	EnableWorkReads     bool
 }
 
-// Server hosts the Milestone 0-3 embedded SPA and browser-isolated API.
+// Server hosts the Milestone 0-4 embedded SPA and browser-isolated API.
 type Server struct {
 	auth       security.Authority
 	version    string
@@ -43,6 +44,7 @@ type Server struct {
 	logger     *slog.Logger
 	opts       Options
 	handoffs   *handoff.Service
+	redactions *redaction.Service
 	handler    http.Handler
 }
 
@@ -68,9 +70,14 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 	}
 
 	var hSvc *handoff.Service
+	var rSvc *redaction.Service
 	if opts.Store != nil {
 		var err error
 		hSvc, err = handoff.NewService(opts.Store)
+		if err != nil {
+			return nil, err
+		}
+		rSvc, err = redaction.NewService(opts.Store, hSvc)
 		if err != nil {
 			return nil, err
 		}
@@ -84,6 +91,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		logger:     logger,
 		opts:       opts,
 		handoffs:   hSvc,
+		redactions: rSvc,
 	}
 
 	mux := http.NewServeMux()
@@ -167,8 +175,8 @@ func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 		enabledScopes = []project.Scope{}
 	}
 	if len(enabledScopes) > 0 {
-		milestone = "m3"
-		ceiling = "gated-m3"
+		milestone = "m4"
+		ceiling = "gated-m4"
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
 		"status":              "ok",
@@ -391,7 +399,19 @@ func (s *Server) handleHandoffPreview(w http.ResponseWriter, r *http.Request) {
 		writeHandoffError(w, r, err)
 		return
 	}
-	writeJSON(w, r, http.StatusCreated, map[string]any{"handoff": hof})
+	rep, err := s.redactions.PreviewRedaction(redaction.PreviewInput{
+		HandoffID:       hof.ID,
+		TargetAgent:     hof.TargetAgent,
+		DeliveryChannel: redaction.ChannelFile,
+	}, scopes...)
+	if err != nil {
+		writeRedactionError(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusCreated, map[string]any{
+		"handoff":          hof,
+		"redaction_report": rep,
+	})
 }
 
 func (s *Server) handleHandoffRecover(w http.ResponseWriter, r *http.Request) {
@@ -444,6 +464,25 @@ func writeHandoffError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, handoff.ErrUnsupportedSchema):
 		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "schema unsupported"})
 	case errors.Is(err, handoff.ErrCrossScopeConflict), errors.Is(err, project.ErrInsecurePermissions):
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "registry integrity error"})
+	default:
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+	}
+}
+
+func writeRedactionError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, redaction.ErrInvalidInput):
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	case errors.Is(err, redaction.ErrNotFound):
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+	case errors.Is(err, redaction.ErrConflict):
+		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "conflict"})
+	case errors.Is(err, redaction.ErrPolicyDenied):
+		writeJSON(w, r, http.StatusForbidden, map[string]string{"error": "policy denied"})
+	case errors.Is(err, redaction.ErrUnsupportedSchema):
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "schema unsupported"})
+	case errors.Is(err, redaction.ErrCrossScopeConflict), errors.Is(err, project.ErrInsecurePermissions):
 		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "registry integrity error"})
 	default:
 		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "internal error"})

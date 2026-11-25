@@ -21,11 +21,12 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
+	"github.com/agent-workbench/agent-workbench/internal/redaction"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
 )
 
-var version = "0.1.0-m3"
+var version = "0.1.0-m4"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -64,13 +65,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 3")
+	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 4")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
 	fmt.Fprintln(w, "  agw config <list|add> [flags]")
 	fmt.Fprintln(w, "  agw checkpoint <create|notes> [flags]")
-	fmt.Fprintln(w, "  agw handoff <preview|recover> [flags]")
+	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
 	fmt.Fprintln(w, "  agw version")
 }
@@ -548,7 +549,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "agw doctor (Milestone 3)\n")
+	fmt.Fprintf(stdout, "agw doctor (Milestone 4)\n")
 	fmt.Fprintf(stdout, "  version          : %s\n", version)
 	fmt.Fprintf(stdout, "  go runtime       : %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(stdout, "  git runtime      : %s\n", gitStatus)
@@ -737,7 +738,7 @@ func runCheckpointNotes(args []string, stdout, stderr io.Writer) int {
 
 func runHandoff(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: agw handoff <preview|recover> [flags]")
+		fmt.Fprintln(stderr, "usage: agw handoff <preview|recover|export> [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -745,6 +746,8 @@ func runHandoff(args []string, stdout, stderr io.Writer) int {
 		return runHandoffPreview(args[1:], stdout, stderr)
 	case "recover":
 		return runHandoffRecover(args[1:], stdout, stderr)
+	case "export":
+		return runHandoffExport(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown handoff subcommand %q\n", args[0])
 		return 2
@@ -849,4 +852,109 @@ func runHandoffRecover(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "recovery handoff %s (live_checkpoint=%s, scope=%s, classification=%s, tokens~%d)\n\n%s",
 		hof.ID, hof.LiveCheckpointID, hof.Scope, hof.Classification, hof.EstimatedTokens, hof.MarkdownPreview)
 	return 0
+}
+
+func runHandoffExport(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("handoff export", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	handoffID := fs.String("handoff", "", "handoff id (hof_...)")
+	reportID := fs.String("report", "", "redaction report id (red_...)")
+	channel := fs.String("channel", redaction.ChannelFile, "delivery channel (file|clipboard)")
+	dstAgent := fs.String("target-agent", "", "target agent id (optional override)")
+	approve := fs.Bool("approve", false, "approve clean, policy-permitted report for export")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	hofSvc, err := handoff.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	redSvc, err := redaction.NewService(store, hofSvc)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	redSvc = redSvc.WithClipboard(defaultClipboardWriter)
+
+	repID := *reportID
+	if repID == "" {
+		rep, err := redSvc.PreviewRedaction(redaction.PreviewInput{
+			HandoffID:       *handoffID,
+			TargetAgent:     *dstAgent,
+			DeliveryChannel: *channel,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if !*approve {
+			if *jsonOut {
+				_ = json.NewEncoder(stdout).Encode(rep)
+			} else if rep.ScanOutcome != redaction.OutcomePassed {
+				fmt.Fprintf(stderr, "error: report %s failed redaction scan (%d findings)\n", rep.ID, len(rep.Findings))
+				return 1
+			} else if rep.BlockedByPolicy {
+				fmt.Fprintf(stderr, "error: report %s blocked by policy: %s\n", rep.ID, strings.Join(rep.BlockReasons, "; "))
+				return 1
+			}
+			fmt.Fprintf(stderr, "error: report %s requires explicit approval (--approve)\n", rep.ID)
+			return 1
+		}
+		repID = rep.ID
+	}
+
+	res, err := redSvc.ExportHandoff(redaction.ExportInput{
+		HandoffID:       *handoffID,
+		ReportID:        repID,
+		DeliveryChannel: *channel,
+		TargetAgent:     *dstAgent,
+		Approve:         *approve,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(res)
+		return 0
+	}
+	fmt.Fprintf(stdout, "exported %s (report=%s, handoff=%s, channel=%s, path=%s)\n",
+		res.ExportID, res.ReportID, res.HandoffID, res.DeliveryChannel, res.ExportPath)
+	return 0
+}
+
+func defaultClipboardWriter(payload string) error {
+	candidates := [][]string{
+		{"clip.exe"},
+		{"wl-copy"},
+		{"xclip", "-selection", "clipboard"},
+	}
+	for _, args := range candidates {
+		path, err := exec.LookPath(args[0])
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, path, args[1:]...)
+		cmd.Stdin = strings.NewReader(payload)
+		out, runErr := cmd.CombinedOutput()
+		cancel()
+		if runErr != nil {
+			return fmt.Errorf("%s failed: %w (%s)", args[0], runErr, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	return fmt.Errorf("no supported clipboard utility found (clip.exe, wl-copy, xclip)")
 }

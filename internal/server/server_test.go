@@ -618,6 +618,22 @@ func TestGatedHandoffAndCheckpointHTTPFlow(t *testing.T) {
 	if pw.Code != http.StatusCreated {
 		t.Fatalf("POST preview = %d: %s", pw.Code, pw.Body.String())
 	}
+	var prevResp struct {
+		Handoff         handoff.Handoff `json:"handoff"`
+		RedactionReport struct {
+			ID          string `json:"id"`
+			ScanOutcome string `json:"scan_outcome"`
+		} `json:"redaction_report"`
+	}
+	if err := json.Unmarshal(pw.Body.Bytes(), &prevResp); err != nil {
+		t.Fatal(err)
+	}
+	if prevResp.RedactionReport.ID == "" || prevResp.RedactionReport.ScanOutcome != "passed" {
+		t.Fatalf("expected redaction_report from preview, got %+v", prevResp.RedactionReport)
+	}
+	if expW := sendJSON(pSrv, http.MethodPost, "/api/v1/handoffs/export", `{}`); expW.Code != http.StatusNotFound {
+		t.Fatalf("POST /api/v1/handoffs/export = %d, want 404 (CLI-only)", expW.Code)
+	}
 	rw := sendJSON(pSrv, http.MethodPost, "/api/v1/handoffs/recover", `{"project_id":"`+pProj.ID+`","task_ref":"T-REC","source_agent":"codex-cli","target_agent":"kiro-cli"}`)
 	if rw.Code != http.StatusCreated {
 		t.Fatalf("POST recover = %d: %s", rw.Code, rw.Body.String())

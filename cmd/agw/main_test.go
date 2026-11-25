@@ -347,3 +347,75 @@ func TestNotesInputSizeLimitRejectsBeforeDecoding(t *testing.T) {
 		t.Fatalf("valid stdin rejected: %v", err)
 	}
 }
+
+func TestCLIHandoffExportWorkflow(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	t.Setenv("AGW_STATE_DIR", stateDir)
+	repoDir := initCLITestRepo(t, filepath.Join(base, "repo-export"))
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{
+		"project", "add", "--scope", "work", "--name", "exp", "--path", repoDir,
+		"--classification", "sensitive", "--agent", "kiro-cli", "--agent", "codex-cli", "--json",
+	}, &out, &errBuf); code != 0 {
+		t.Fatalf("project add failed (%d): %s", code, errBuf.String())
+	}
+	var proj project.Project
+	if err := json.Unmarshal(out.Bytes(), &proj); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{
+		"checkpoint", "create", "--project", proj.ID, "--task", "EXP-1",
+		"--notes-json", `{"objective":"Export clean handoff","requirements":{"list_state":"confirmed_empty"},"acceptance_criteria":{"list_state":"confirmed_empty"},"constraints":{"list_state":"unknown"}}`,
+		"--json",
+	}, &out, &errBuf); code != 0 {
+		t.Fatalf("checkpoint create failed (%d): %s", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{
+		"handoff", "preview", "--project", proj.ID, "--task", "EXP-1",
+		"--source-agent", "codex-cli", "--target-agent", "kiro-cli", "--json",
+	}, &out, &errBuf); code != 0 {
+		t.Fatalf("handoff preview failed (%d): %s", code, errBuf.String())
+	}
+	var hof handoff.Handoff
+	if err := json.Unmarshal(out.Bytes(), &hof); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sensitive task to clipboard must fail.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{
+		"handoff", "export", "--handoff", hof.ID, "--channel", "clipboard", "--approve",
+	}, &out, &errBuf); code == 0 {
+		t.Fatalf("expected sensitive clipboard export to fail")
+	}
+
+	// Unapproved export fails.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{
+		"handoff", "export", "--handoff", hof.ID, "--channel", "file",
+	}, &out, &errBuf); code == 0 {
+		t.Fatalf("expected unapproved export to fail")
+	}
+
+	// Approved file export to kiro-cli succeeds with 0600 output.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{
+		"handoff", "export", "--handoff", hof.ID, "--channel", "file", "--approve", "--json",
+	}, &out, &errBuf); code != 0 {
+		t.Fatalf("handoff export failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"export_id":`) || !strings.Contains(out.String(), filepath.Join("work", "exports", proj.ID, hof.TaskID)) {
+		t.Fatalf("unexpected export output: %s", out.String())
+	}
+}
