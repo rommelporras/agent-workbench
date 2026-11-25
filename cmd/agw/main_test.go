@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 )
 
@@ -134,10 +135,32 @@ func TestCLIProjectConfigAndDoctorWorkflow(t *testing.T) {
 		t.Fatalf("unexpected rebound project: %+v", rebound)
 	}
 
-	// 6. List projects & doctor summary.
+	// 6. List projects, inspect registered project, & doctor summary.
 	code, out, errOut = runCLI("project", "list", "--scope", "personal")
 	if code != 0 || !strings.Contains(out, proj.ID) {
 		t.Fatalf("project list failed (%d): out=%q err=%q", code, out, errOut)
+	}
+
+	code, out, errOut = runCLI("project", "inspect", "--id", proj.ID, "--json")
+	if code != 0 {
+		t.Fatalf("project inspect failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	var inspRes gitops.InspectionResult
+	if err := json.Unmarshal([]byte(out), &inspRes); err != nil {
+		t.Fatalf("unmarshal inspect result: %v (%s)", err, out)
+	}
+	if !inspRes.CaptureComplete || !strings.HasPrefix(inspRes.WorktreeFingerprint, "sha256:") {
+		t.Fatalf("unexpected inspect result: %+v", inspRes)
+	}
+
+	// Human-readable output & invalid ID rejection.
+	code, out, errOut = runCLI("project", "inspect", "--id", proj.ID)
+	if code != 0 || !strings.Contains(out, "fingerprint=sha256:") {
+		t.Fatalf("project inspect human output failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	code, _, _ = runCLI("project", "inspect", "--id", "bad-id")
+	if code != 1 {
+		t.Fatalf("expected exit 1 on invalid project id, got %d", code)
 	}
 
 	code, out, errOut = runCLI("doctor")

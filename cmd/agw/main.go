@@ -18,12 +18,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
 )
 
-var version = "0.1.0-m1"
+var version = "0.1.0-m2"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -58,10 +59,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 1")
+	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 2")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
-	fmt.Fprintln(w, "  agw project <list|add|rebind> [flags]")
+	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
 	fmt.Fprintln(w, "  agw config <list|add> [flags]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
 	fmt.Fprintln(w, "  agw version")
@@ -173,7 +174,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 func runProject(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: agw project <list|add|rebind> [flags]")
+		fmt.Fprintln(stderr, "usage: agw project <list|add|rebind|inspect> [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -183,6 +184,8 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 		return runProjectAdd(args[1:], stdout, stderr)
 	case "rebind":
 		return runProjectRebind(args[1:], stdout, stderr)
+	case "inspect":
+		return runProjectInspect(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown project subcommand %q\n", args[0])
 		return 2
@@ -319,6 +322,53 @@ func runProjectRebind(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	fmt.Fprintf(stdout, "rebound %s to %s (rev=%d)\n", proj.ID, proj.RepoPath, proj.RegistrationRevision)
+	return 0
+}
+
+func runProjectInspect(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("project inspect", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	id := fs.String("id", "", "project id (proj_...)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	proj, err := store.GetProject(*id)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	res, inspErr := gitops.Inspect(context.Background(), proj.RepoPath, gitops.DefaultLimits())
+	if inspErr == nil && (res.RepoPath != proj.RepoPath || res.GitCommonDir != proj.GitCommonDir) {
+		inspErr = fmt.Errorf("registered repository identity drifted for %s", proj.ID)
+		res.CaptureComplete = false
+		res.WorktreeFingerprint = ""
+		res.Warnings = append(res.Warnings, inspErr.Error())
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(res)
+		if inspErr != nil {
+			return 1
+		}
+		return 0
+	}
+	if inspErr != nil {
+		fmt.Fprintf(stderr, "error: %v\n", inspErr)
+		return 1
+	}
+	fmt.Fprintf(stdout, "%s\tbranch=%s\thead=%s\tstaged=%d\tunstaged=%d\tunmerged=%d\tuntracked=%d\tfingerprint=%s\n",
+		proj.ID, res.GitState.Branch, res.GitState.Head, res.GitState.StagedCount, res.GitState.UnstagedCount,
+		res.GitState.UnmergedCount, res.GitState.UntrackedCount, res.WorktreeFingerprint)
 	return 0
 }
 
@@ -494,7 +544,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "agw doctor (Milestone 1)\n")
+	fmt.Fprintf(stdout, "agw doctor (Milestone 2)\n")
 	fmt.Fprintf(stdout, "  version          : %s\n", version)
 	fmt.Fprintf(stdout, "  go runtime       : %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(stdout, "  git runtime      : %s\n", gitStatus)
