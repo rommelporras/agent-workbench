@@ -538,12 +538,20 @@ func openParentNoFollow(repoFD int, rawPath []byte) (int, string, bool, error) {
 	return curFD, leaf, false, nil
 }
 
-func readlinkAt(dirFD int, name string) (string, error) {
+func readlinkAtBounded(dirFD int, name string, maxBytes int64) (string, int64, error) {
 	namePtr, err := syscall.BytePtrFromString(name)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	buf := make([]byte, 256)
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	capLimit := maxBytes + 1
+	initSize := int64(256)
+	if capLimit < initSize {
+		initSize = capLimit
+	}
+	buf := make([]byte, initSize)
 	for {
 		n, _, errno := syscall.Syscall6(
 			syscall.SYS_READLINKAT,
@@ -555,12 +563,19 @@ func readlinkAt(dirFD int, name string) (string, error) {
 			0,
 		)
 		if errno != 0 {
-			return "", errno
+			return "", 0, errno
+		}
+		if int64(n) > maxBytes {
+			return "", int64(n), fmt.Errorf("%w: symlink target exceeded byte budget (%d)", ErrLimitExceeded, maxBytes)
 		}
 		if int(n) < len(buf) {
-			return string(buf[:n]), nil
+			return string(buf[:n]), int64(n), nil
 		}
-		buf = make([]byte, len(buf)*2)
+		nextSize := int64(len(buf)) * 2
+		if nextSize > capLimit {
+			nextSize = capLimit
+		}
+		buf = make([]byte, nextSize)
 	}
 }
 
@@ -583,13 +598,21 @@ func readBoundedWithContext(ctx context.Context, f *os.File, maxBytes int64) (st
 		if err := ctx.Err(); err != nil {
 			return "", total, fmt.Errorf("%w: %v", ErrLimitExceeded, err)
 		}
-		n, err := f.Read(buf)
+		rem := (maxBytes - total) + 1
+		if rem <= 0 {
+			return "", total, fmt.Errorf("%w: file read exceeded %d bytes", ErrLimitExceeded, maxBytes)
+		}
+		chunk := buf
+		if rem < int64(len(chunk)) {
+			chunk = buf[:rem]
+		}
+		n, err := f.Read(chunk)
 		if n > 0 {
 			total += int64(n)
 			if total > maxBytes {
 				return "", total, fmt.Errorf("%w: file read exceeded %d bytes", ErrLimitExceeded, maxBytes)
 			}
-			_, _ = h.Write(buf[:n])
+			_, _ = h.Write(chunk[:n])
 		}
 		if err == io.EOF {
 			return hex.EncodeToString(h.Sum(nil)), total, nil
@@ -625,10 +648,19 @@ func hashWorkingTreeEntries(ctx context.Context, repoRoot string, wtPaths [][]by
 			continue
 		}
 
-		// 1. Check symlink via readlinkat without following.
-		if target, rlErr := readlinkAt(parentFD, leaf); rlErr == nil {
+		// 1. Check symlink via readlinkat without following, charging target bytes against budget.
+		remForSym := limits.MaxTotalReadBytes - *totalRead
+		maxSym := limits.MaxFileReadBytes
+		if remForSym < maxSym {
+			maxSym = remForSym
+		}
+		if target, symBytes, rlErr := readlinkAtBounded(parentFD, leaf, maxSym); rlErr == nil {
 			if parentFD != repoFD {
 				_ = syscall.Close(parentFD)
+			}
+			*totalRead += symBytes
+			if *totalRead > limits.MaxTotalReadBytes {
+				return nil, nil, fmt.Errorf("%w: symlink read exceeded MaxTotalReadBytes (%d)", ErrLimitExceeded, limits.MaxTotalReadBytes)
 			}
 			sum := sha256.Sum256([]byte(target))
 			digestHex := hex.EncodeToString(sum[:])
@@ -646,6 +678,10 @@ func hashWorkingTreeEntries(ctx context.Context, repoRoot string, wtPaths [][]by
 		} else if !errors.Is(rlErr, syscall.EINVAL) {
 			if parentFD != repoFD {
 				_ = syscall.Close(parentFD)
+			}
+			if errors.Is(rlErr, ErrLimitExceeded) {
+				*totalRead += symBytes
+				return nil, nil, rlErr
 			}
 			if errors.Is(rlErr, os.ErrNotExist) {
 				out = append(out, WorkingTreeEntry{Kind: "D", Path: rawPath})
@@ -758,15 +794,28 @@ func verifyHashedEntriesUnchanged(ctx context.Context, repoRoot string, metas []
 		}
 
 		if m.kind == "L" {
-			target, rlErr := readlinkAt(parentFD, leaf)
+			remForSym := limits.MaxTotalReadBytes - *totalRead
+			maxSym := limits.MaxFileReadBytes
+			if remForSym < maxSym {
+				maxSym = remForSym
+			}
+			target, symBytes, rlErr := readlinkAtBounded(parentFD, leaf, maxSym)
 			if parentFD != repoFD {
 				_ = syscall.Close(parentFD)
 			}
 			if rlErr != nil {
+				if errors.Is(rlErr, ErrLimitExceeded) {
+					*totalRead += symBytes
+					return rlErr
+				}
 				if errors.Is(rlErr, os.ErrNotExist) || errors.Is(rlErr, syscall.EINVAL) {
 					return fmt.Errorf("%w: symlink %s changed during capture", ErrChangedDuringCapture, string(m.rawPath))
 				}
 				return fmt.Errorf("%w: readlinkat %s: %v", ErrIncompleteCapture, string(m.rawPath), rlErr)
+			}
+			*totalRead += symBytes
+			if *totalRead > limits.MaxTotalReadBytes {
+				return fmt.Errorf("%w: symlink verification exceeded MaxTotalReadBytes (%d)", ErrLimitExceeded, limits.MaxTotalReadBytes)
 			}
 			sum := sha256.Sum256([]byte(target))
 			if hex.EncodeToString(sum[:]) != m.digestHex {

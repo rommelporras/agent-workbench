@@ -552,3 +552,45 @@ func TestEffectiveHelperDiscoveryAndSymlinkRevalidation(t *testing.T) {
 		t.Fatalf("expected ErrIncompleteCapture on malformed config in discoverHelperOverrides, got %v", discErr)
 	}
 }
+
+func TestSymlinkByteBudgetExactAndBelowLimit(t *testing.T) {
+	base := t.TempDir()
+	repo := initDeterministicRepo(t, filepath.Join(base, "sym-budget"))
+
+	symPath := filepath.Join(repo, "tracked-link")
+	if err := os.Symlink("initial-target", symPath); err != nil {
+		t.Fatal(err)
+	}
+	runGitEnv(t, repo, nil, "add", "tracked-link")
+	runGitEnv(t, repo, nil, "commit", "-m", "add tracked symlink")
+
+	// Modify symlink to an exact 14-byte target ("target-14bytes").
+	if err := os.Remove(symPath); err != nil {
+		t.Fatal(err)
+	}
+	const target14 = "target-14bytes"
+	if len(target14) != 14 {
+		t.Fatalf("expected 14-byte target")
+	}
+	if err := os.Symlink(target14, symPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 1-byte total budget must fail on first pass.
+	res1, err1 := Inspect(context.Background(), repo, Limits{MaxTotalReadBytes: 1})
+	if !errors.Is(err1, ErrLimitExceeded) || res1.CaptureComplete || res1.WorktreeFingerprint != "" {
+		t.Fatalf("1-byte budget: err=%v res=%+v", err1, res1)
+	}
+
+	// 2. 27-byte total budget (1 byte below two-pass 28-byte total) must fail on verification pass.
+	res27, err27 := Inspect(context.Background(), repo, Limits{MaxTotalReadBytes: 27})
+	if !errors.Is(err27, ErrLimitExceeded) || res27.CaptureComplete || res27.WorktreeFingerprint != "" {
+		t.Fatalf("27-byte budget: err=%v res=%+v", err27, res27)
+	}
+
+	// 3. Exact 28-byte total budget succeeds with BytesRead == 28.
+	res28, err28 := Inspect(context.Background(), repo, Limits{MaxTotalReadBytes: 28})
+	if err28 != nil || !res28.CaptureComplete || res28.BytesRead != 28 || res28.WorktreeFingerprint == "" {
+		t.Fatalf("28-byte exact budget: err=%v res=%+v", err28, res28)
+	}
+}
