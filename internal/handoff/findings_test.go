@@ -2,11 +2,13 @@ package handoff
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agent-workbench/agent-workbench/internal/project"
 )
@@ -122,5 +124,109 @@ func TestDefaultPreviewUsesLatestCheckpointEvidence(t *testing.T) {
 	}
 	if !strings.Contains(h.MarkdownPreview, "carried forward") {
 		t.Fatalf("markdown must identify carried-forward notes:\n%s", h.MarkdownPreview)
+	}
+}
+
+func TestRecoveryInheritsConcurrentRaiseAtPublication(t *testing.T) {
+	svc, _, proj, _ := newFindingsEnv(t, project.ScopeWork, "internal")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ready, resume := make(chan struct{}), make(chan struct{})
+	slow := *svc
+	slow.now = func() time.Time {
+		close(ready)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+		return svc.now()
+	}
+	done := make(chan error, 1)
+	go func() {
+		h, err := slow.RecoverHandoff(ctx, RecoverHandoffInput{ProjectID: proj.ID, TaskRef: "T", SourceAgent: "codex-cli", TargetAgent: "kiro-cli"})
+		if err == nil && (h.Classification != "sensitive" || !strings.Contains(h.MarkdownPreview, "`sensitive`")) {
+			err = errors.New("recovery did not inherit published floor in JSON and Markdown")
+		}
+		done <- err
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("recovery stopped early: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, err := svc.GenerateHandoffPreview(ctx, HandoffPreviewInput{ProjectID: proj.ID, TaskRef: "T", SourceAgent: "codex-cli", TargetAgent: "kiro-cli", Classification: "sensitive"})
+	close(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpgradeKeepsLegacyCheckpointAndHistoricalFloor(t *testing.T) {
+	svc, _, proj, base := newFindingsEnv(t, project.ScopeWork, "internal")
+	ctx := context.Background()
+	input := CreateCheckpointInput{ProjectID: proj.ID, TaskRef: "T"}
+	old, err := svc.CreateCheckpoint(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := HandoffPreviewInput{ProjectID: proj.ID, TaskRef: "T", SourceAgent: "codex-cli", TargetAgent: "kiro-cli", Classification: "sensitive"}
+	if _, err := svc.GenerateHandoffPreview(ctx, preview); err != nil {
+		t.Fatal(err)
+	}
+	scopeDir := filepath.Join(base, "state", "work")
+	// Recreate the schema-v1 shape written before capture identity and durable task floors.
+	checkpointFile := filepath.Join(scopeDir, "checkpoints", proj.ID, old.TaskID, old.ID+".json")
+	var record map[string]json.RawMessage
+	readFixtureJSON(t, checkpointFile, &record)
+	for _, key := range []string{"repo_path", "git_common_dir", "registration_revision"} {
+		delete(record, key)
+	}
+	writeFixtureJSON(t, checkpointFile, record)
+	tasksFile := filepath.Join(scopeDir, "registry", "tasks.json")
+	var tasks project.TaskStore
+	readFixtureJSON(t, tasksFile, &tasks)
+	tasks.Tasks[0].Classification = ""
+	tasks.Tasks[0].ClassificationHistoryChecked = false
+	writeFixtureJSON(t, tasksFile, tasks)
+	fresh, err := svc.CreateCheckpoint(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview.SourceCheckpointID = fresh.ID
+	preview.Classification = ""
+	h, err := svc.GenerateHandoffPreview(ctx, preview)
+	if err != nil || h.Classification != "sensitive" || h.MachineVerified.RepoPath != proj.RepoPath {
+		t.Fatalf("new checkpoint after upgrade: %v, class=%s repo=%s", err, h.Classification, h.MachineVerified.RepoPath)
+	}
+	preview.SourceCheckpointID = old.ID
+	h, err = svc.GenerateHandoffPreview(ctx, preview)
+	if err != nil || h.MachineVerified.CaptureComplete || h.MachineVerified.RepoPath != "" || !strings.Contains(h.MarkdownPreview, "repository identity unknown") {
+		t.Fatalf("legacy identity: err=%v, machine=%+v", err, h.MachineVerified)
+	}
+}
+
+func readFixtureJSON(t *testing.T, path string, dst any) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		t.Fatal(err)
+	}
+}
+func writeFixtureJSON(t *testing.T, path string, value any) {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
 	}
 }

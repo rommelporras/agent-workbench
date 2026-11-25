@@ -250,6 +250,10 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     const notesPayload = JSON.stringify({
       objective: "#### Deep Heading\n\n#tag #123 #\n\n<script>window.__xss=1</script><img src=x onerror=\"window.__xss=2\">",
+      requirements: { list_state: "provided", items: [
+        { text: "Retain this requirement", provenance: "document" },
+        { text: "Edit this requirement", provenance: "agent" },
+      ] },
       next_steps: ["verify inert markdown"],
     });
     const chkRaw = execFileSync(
@@ -403,7 +407,36 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     // 1. Successful edit: 1 -> 2, persisted across reload.
     await page.getByLabel("Objective", { exact: true }).fill("Edited via SPA form");
+    await page.getByLabel("Requirements item 2 (agent)").fill("Edited requirement");
+    const steps = page.getByLabel("Next steps (one per line)");
+    await steps.fill("first step");
+    await steps.press("End");
+    await steps.press("Enter");
+    await steps.pressSequentially("second step");
+
+    // Keep the response pending so selection, edits and reload cannot race the save.
+    let releaseResponse!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseResponse = resolve; });
+    const notesURL = `**/checkpoints/${m3CheckpointID}/notes`;
+    await page.route(notesURL, async (route) => {
+      await gate;
+      await route.continue();
+    }, { times: 1 });
+    const pending = page.waitForRequest((req) => req.method() === "PUT" && req.url().endsWith("/notes"));
     await page.getByRole("button", { name: "Save notes" }).click();
+    const request = await pending;
+    try {
+      expect(request.postDataJSON().advisory_notes.requirements.items).toEqual([
+        { text: "Retain this requirement", provenance: "document" },
+        { text: "Edited requirement", provenance: "user" },
+      ]);
+      expect(request.postDataJSON().advisory_notes.next_steps).toEqual(["first step", "second step"]);
+      await expect(page.getByLabel("Checkpoint", { exact: true })).toBeDisabled();
+      await expect(page.getByLabel("Objective", { exact: true })).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Reload" })).toBeDisabled();
+    } finally {
+      releaseResponse();
+    }
     await expect(page.getByTestId("notes-save-status")).toContainText("notes_revision 2");
     await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("2");
     await page.reload({ waitUntil: "networkidle" });

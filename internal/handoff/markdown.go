@@ -130,7 +130,11 @@ func formatHandoffBody(h Handoff, drop map[string]bool) string {
 	}
 
 	b.WriteString("\n## Machine-Verified State\n\n")
-	fmt.Fprintf(&b, "- **Repository:** `%s` (registration_revision=%d)\n", escapePlainTextLine(h.MachineVerified.RepoPath), h.MachineVerified.RegistrationRevision)
+	if h.MachineVerified.RepoPath == "" {
+		b.WriteString("- **Repository:** unknown\n")
+	} else {
+		fmt.Fprintf(&b, "- **Repository:** `%s` (registration_revision=%d)\n", escapePlainTextLine(h.MachineVerified.RepoPath), h.MachineVerified.RegistrationRevision)
+	}
 	fmt.Fprintf(&b, "- **Branch / HEAD:** `%s` / `%s` (`%s`)\n", escapePlainTextLine(h.MachineVerified.GitState.Branch), h.MachineVerified.GitState.Head, h.MachineVerified.GitState.HeadState)
 	if h.MachineVerified.GitState.HasUpstream {
 		fmt.Fprintf(&b, "- **Upstream:** `%s` (ahead=%d, behind=%d)\n", escapePlainTextLine(h.MachineVerified.GitState.Upstream), h.MachineVerified.GitState.Ahead, h.MachineVerified.GitState.Behind)

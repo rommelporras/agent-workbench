@@ -286,7 +286,7 @@ func (s *Service) ListCheckpoints(projectID string, allowedScopes ...project.Sco
 
 // GenerateHandoffPreview creates a private normal handoff from a checkpoint (latest for project+task if omitted).
 func (s *Service) GenerateHandoffPreview(ctx context.Context, input HandoffPreviewInput, allowedScopes ...project.Scope) (Handoff, error) {
-	proj, taskMap, effectiveClass, byteLimit, mode, err := s.validateHandoffPolicy(
+	proj, taskMap, byteLimit, mode, err := s.validateHandoffPolicy(
 		input.ProjectID, input.TaskRef, input.SourceAgent, input.TargetAgent, input.Mode, input.Classification, allowedScopes...,
 	)
 	if err != nil {
@@ -331,13 +331,13 @@ func (s *Service) GenerateHandoffPreview(ctx context.Context, input HandoffPrevi
 		}
 	}
 
-	return s.persistHandoff(proj, taskMap, HandoffKindNormal, srcChk, notesChk, "", effectiveClass, input.SourceAgent, input.TargetAgent, mode, byteLimit)
+	return s.persistHandoff(proj, taskMap, HandoffKindNormal, srcChk, notesChk, "", input.Classification, input.SourceAgent, input.TargetAgent, mode, byteLimit)
 }
 
 // RecoverHandoff reconstructs a recovery handoff using a fresh live checkpoint,
 // even when no prior normal handoff or checkpoint exists (marking missing reasoning "unknown").
 func (s *Service) RecoverHandoff(ctx context.Context, input RecoverHandoffInput, allowedScopes ...project.Scope) (Handoff, error) {
-	proj, taskMap, effectiveClass, byteLimit, mode, err := s.validateHandoffPolicy(
+	proj, taskMap, byteLimit, mode, err := s.validateHandoffPolicy(
 		input.ProjectID, input.TaskRef, input.SourceAgent, input.TargetAgent, input.Mode, input.Classification, allowedScopes...,
 	)
 	if err != nil {
@@ -370,7 +370,7 @@ func (s *Service) RecoverHandoff(ctx context.Context, input RecoverHandoffInput,
 		return Handoff{}, err
 	}
 
-	return s.persistHandoff(proj, taskMap, HandoffKindRecovery, liveChk, priorChk, liveChk.ID, effectiveClass, input.SourceAgent, input.TargetAgent, mode, byteLimit)
+	return s.persistHandoff(proj, taskMap, HandoffKindRecovery, liveChk, priorChk, liveChk.ID, input.Classification, input.SourceAgent, input.TargetAgent, mode, byteLimit)
 }
 
 // ListHandoffs returns private handoffs for an optional projectID across allowed scopes (side-effect-free).
@@ -409,7 +409,7 @@ func (s *Service) ListHandoffs(projectID string, allowedScopes ...project.Scope)
 }
 
 func (s *Service) validateHandoffPolicy(projectID, taskRef, sourceAgent, targetAgent, rawMode, requestedClass string, allowedScopes ...project.Scope) (
-	proj project.Project, taskMap project.TaskMapping, effectiveClass string, byteLimit int, mode string, err error,
+	proj project.Project, taskMap project.TaskMapping, byteLimit int, mode string, err error,
 ) {
 	if !project.IsValidProjectID(projectID) {
 		err = fmt.Errorf("%w: invalid project_id %q", ErrInvalidInput, projectID)
@@ -467,16 +467,8 @@ func (s *Service) validateHandoffPolicy(projectID, taskRef, sourceAgent, targetA
 			floor = taskMap.Classification
 		}
 	}
-	effectiveClass, err = EffectiveClassification(proj.Scope, floor, requestedClass)
-	if err != nil {
-		return
-	}
-	taskMap, err = s.store.RaiseTaskClassification(proj.Scope, taskMap.TaskID, effectiveClass)
-	if err != nil {
-		err = mapProjectErr(err)
-		return
-	}
-	return proj, taskMap, effectiveClass, byteLimit, mode, nil
+	_, err = EffectiveClassification(proj.Scope, floor, requestedClass)
+	return
 }
 
 func (s *Service) persistHandoff(
@@ -486,7 +478,7 @@ func (s *Service) persistHandoff(
 	mvChk Checkpoint,
 	notesChk Checkpoint,
 	liveChkID string,
-	classification string,
+	requestedClass string,
 	sourceAgent string,
 	targetAgent string,
 	mode string,
@@ -511,6 +503,10 @@ func (s *Service) persistHandoff(
 		warnings = append(warnings, "no prior checkpoint reasoning; advisory fields marked unknown")
 	}
 
+	if mvChk.RepoPath == "" {
+		warnings = append(warnings, "repository identity unknown: this checkpoint predates captured registration identity")
+		mvChk.CaptureComplete = false
+	}
 	observed := EvaluateObservedTestFreshness(
 		mvChk.ObservedTests,
 		mvChk.CaptureComplete,
@@ -540,7 +536,6 @@ func (s *Service) persistHandoff(
 		NotesCheckpointID:   notesSourceID,
 		LiveCheckpointID:    liveChkID,
 		Scope:               proj.Scope,
-		Classification:      classification,
 		PolicyRevision:      proj.PolicyRevision,
 		SourceAgent:         sourceAgent,
 		TargetAgent:         targetAgent,
@@ -566,22 +561,67 @@ func (s *Service) persistHandoff(
 		VerificationContract:   MinVerificationContract,
 	}
 
-	md, estTok, omitted := RenderMarkdownPreview(hof, byteLimit)
-	hof.MarkdownPreview = md
-	hof.EstimatedTokens = estTok
-	hof.OmittedSections = omitted
-
 	if err := s.store.WithScopeWriteLock(proj.Scope, func(scopeDir *os.File) error {
 		taskDir, closeAll, err := ensureTaskStorageDir(scopeDir, handoffsDirName, proj.ID, taskMap.TaskID)
 		if err != nil {
 			return err
 		}
 		defer closeAll()
+		floor := proj.DefaultClassification
+		if !taskMap.ClassificationHistoryChecked {
+			floor, err = historicalTaskFloor(taskDir, proj, taskMap.TaskID)
+			if err != nil {
+				return err
+			}
+		}
+		// Merge the requested raise before publication. A concurrent raise wins;
+		// explicit downgrades are rejected and an omitted request inherits the floor.
+		proposed := floor
+		if project.ClassificationRank(strings.TrimSpace(requestedClass)) > project.ClassificationRank(floor) {
+			proposed = strings.TrimSpace(requestedClass)
+		}
+		current, err := s.store.RaiseTaskClassificationLocked(scopeDir, proj.Scope, proj.ID, taskMap.TaskID, proposed)
+		if err != nil {
+			return mapProjectErr(err)
+		}
+		hof.Classification, err = EffectiveClassification(proj.Scope, current.Classification, requestedClass)
+		if err != nil {
+			return err
+		}
+		hof.MarkdownPreview, hof.EstimatedTokens, hof.OmittedSections = RenderMarkdownPreview(hof, byteLimit)
 		return project.WriteJSONAtomicAt(taskDir, hofID+".json", hof)
 	}); err != nil {
 		return Handoff{}, err
 	}
 	return hof, nil
+}
+
+// historicalTaskFloor reads only previously published records in this task's
+// validated directory, while the caller holds its scope lock.
+func historicalTaskFloor(dir *os.File, proj project.Project, taskID string) (string, error) {
+	names, err := listValidRecordFiles(dir, IsValidHandoffID)
+	if err != nil {
+		return "", err
+	}
+	floor := proj.DefaultClassification
+	for _, name := range names {
+		h, err := project.ReadJSONFileAt(dir, name, Handoff{}, func(h Handoff) error {
+			return validateHandoffRecord(h, proj.Scope, proj.ID, taskID, strings.TrimSuffix(name, ".json"))
+		})
+		if err != nil {
+			return "", err
+		}
+		if project.ClassificationRank(h.Classification) == 0 {
+			return "", fmt.Errorf("%w: missing or invalid historical handoff classification", ErrUnsupportedSchema)
+		}
+		if _, err := project.ValidateClassification(proj.Scope, h.Classification); err != nil {
+			return "", err
+		}
+		if project.ClassificationRank(h.Classification) > project.ClassificationRank(floor) {
+			floor = h.Classification
+		}
+	}
+	return floor, nil
 }
 
 func ensureTaskStorageDir(scopeDir *os.File, topName, projectID, taskID string) (*os.File, func(), error) {
@@ -784,7 +824,11 @@ func validateCheckpointRecord(c Checkpoint, scope project.Scope, expectedProject
 		return fmt.Errorf("%w: checkpoint record (%s, %s, %s) does not match path (%s, %s, %s)",
 			ErrCrossScopeConflict, c.ID, c.ProjectID, c.TaskID, expectedID, expectedProjectID, expectedTaskID)
 	}
-	if c.RepoPath == "" || c.RegistrationRevision < 1 {
+	// Earlier schema-v1 checkpoints omitted all three identity fields.
+	if c.RepoPath == "" && c.GitCommonDir == "" && c.RegistrationRevision == 0 {
+		return nil
+	}
+	if c.RepoPath == "" || c.GitCommonDir == "" || c.RegistrationRevision < 1 {
 		return fmt.Errorf("%w: checkpoint %s missing captured repository identity", ErrUnsupportedSchema, c.ID)
 	}
 	return nil

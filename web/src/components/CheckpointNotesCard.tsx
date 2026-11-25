@@ -34,12 +34,6 @@ function emptyNotes(): AdvisoryNotesPayload {
   };
 }
 
-const toLines = (v: string): string[] =>
-  v
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l !== "");
-
 function StructuredField(props: {
   id: string;
   label: string;
@@ -65,18 +59,32 @@ function StructuredField(props: {
           </option>
         ))}
       </select>
-      <label htmlFor={`${id}-items`} className="block text-xs text-zinc-400">
-        {label} items (one per line)
-      </label>
-      <textarea
-        id={`${id}-items`}
-        rows={2}
-        className={FIELD}
-        value={value.items.map((i) => i.text).join("\n")}
-        onChange={(e) =>
-          onChange({ ...value, items: toLines(e.target.value).map((text) => ({ text, provenance: "user" })) })
-        }
-      />
+      {value.items.map((item, index) => (
+        <div key={index} className="space-y-1">
+          <label htmlFor={`${id}-${index}`} className="block text-xs text-zinc-400">
+            {label} item {index + 1} ({item.provenance})
+          </label>
+          <textarea
+            id={`${id}-${index}`}
+            rows={2}
+            className={FIELD}
+            value={item.text}
+            onChange={(e) => onChange({
+              ...value,
+              items: value.items.map((entry, i) =>
+                i === index ? { text: e.target.value, provenance: "user" } : entry),
+            })}
+          />
+          <Button type="button" variant="secondary" aria-label={`Remove ${label} item ${index + 1}`}
+            onClick={() => onChange({ ...value, items: value.items.filter((_, i) => i !== index) })}>
+            Remove
+          </Button>
+        </div>
+      ))}
+      <Button type="button" variant="secondary" aria-label={`Add ${label} item`}
+        onClick={() => onChange({ list_state: "provided", items: [...value.items, { text: "", provenance: "user" }] })}>
+        Add item
+      </Button>
     </fieldset>
   );
 }
@@ -92,7 +100,7 @@ function LinesField(props: { id: string; label: string; value: string[]; onChang
         rows={2}
         className={FIELD}
         value={props.value.join("\n")}
-        onChange={(e) => props.onChange(toLines(e.target.value))}
+        onChange={(e) => props.onChange(e.target.value.split("\n"))}
       />
     </div>
   );
@@ -106,11 +114,13 @@ export function CheckpointNotesCard() {
   const [status, setStatus] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [loading, setLoading] = useState(true);
 
   const selected = checkpoints.find((c) => c.id === selectedID) ?? null;
   const revision = selected?.notes?.notes_revision ?? 0;
 
   const load = useCallback(async (keepID?: string) => {
+    setLoading(true);
     try {
       const projects = await fetchProjects();
       const all: CheckpointSummary[] = [];
@@ -126,6 +136,8 @@ export function CheckpointNotesCard() {
       setNotes(next?.notes?.advisory_notes ?? emptyNotes());
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load checkpoints");
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -148,7 +160,12 @@ export function CheckpointNotesCard() {
     setStatus(null);
     setSaveError(null);
     try {
-      const updated = await updateCheckpointNotes(selected.id, revision, notes);
+      const updated = await updateCheckpointNotes(selected.id, revision, {
+        ...notes,
+        next_steps: notes.next_steps.filter((line) => line.trim() !== ""),
+        decisions: notes.decisions.filter((line) => line.trim() !== ""),
+        known_issues: notes.known_issues.filter((line) => line.trim() !== ""),
+      });
       setCheckpoints((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       setNotes(updated.notes?.advisory_notes ?? notes);
       setStatus(`Saved notes_revision ${updated.notes?.notes_revision ?? "?"}`);
@@ -190,59 +207,61 @@ export function CheckpointNotesCard() {
             No checkpoints yet. Create one with `agw checkpoint create`.
           </div>
         ) : (
-          <form onSubmit={(e) => void submit(e)} className="space-y-3">
-            <div className="space-y-1">
-              <label htmlFor="notes-checkpoint" className="block text-xs text-zinc-400">
-                Checkpoint
-              </label>
-              <select
-                id="notes-checkpoint"
-                className={FIELD}
-                value={selectedID}
-                onChange={(e) => selectCheckpoint(e.target.value)}
-              >
-                {checkpoints.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.id} · {c.task_ref}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="space-y-1">
-              <label htmlFor="notes-objective" className="block text-xs text-zinc-400">
-                Objective
-              </label>
-              <textarea
-                id="notes-objective"
-                rows={2}
-                className={FIELD}
-                value={notes.objective}
-                onChange={(e) => setNotes({ ...notes, objective: e.target.value })}
-              />
-            </div>
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-              <StructuredField id="notes-req" label="Requirements" value={notes.requirements} onChange={(v) => setNotes({ ...notes, requirements: v })} />
-              <StructuredField id="notes-acc" label="Acceptance criteria" value={notes.acceptance_criteria} onChange={(v) => setNotes({ ...notes, acceptance_criteria: v })} />
-              <StructuredField id="notes-con" label="Constraints" value={notes.constraints} onChange={(v) => setNotes({ ...notes, constraints: v })} />
-            </div>
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-              <LinesField id="notes-next" label="Next steps" value={notes.next_steps} onChange={(v) => setNotes({ ...notes, next_steps: v })} />
-              <LinesField id="notes-dec" label="Decisions" value={notes.decisions} onChange={(v) => setNotes({ ...notes, decisions: v })} />
-              <LinesField id="notes-issues" label="Known issues" value={notes.known_issues} onChange={(v) => setNotes({ ...notes, known_issues: v })} />
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <Button type="submit" disabled={saving || !selected}>
-                Save notes
-              </Button>
-              <Button type="button" variant="secondary" onClick={() => void load(selectedID)}>
-                Reload
-              </Button>
-              {status && (
-                <span role="status" data-testid="notes-save-status" className="text-xs text-emerald-300">
-                  {status}
-                </span>
-              )}
-            </div>
+          <form onSubmit={(e) => void submit(e)}>
+            <fieldset disabled={loading || saving} className="min-w-0 space-y-3">
+              <div className="space-y-1">
+                <label htmlFor="notes-checkpoint" className="block text-xs text-zinc-400">
+                  Checkpoint
+                </label>
+                <select
+                  id="notes-checkpoint"
+                  className={FIELD}
+                  value={selectedID}
+                  onChange={(e) => selectCheckpoint(e.target.value)}
+                >
+                  {checkpoints.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.id} · {c.task_ref}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="notes-objective" className="block text-xs text-zinc-400">
+                  Objective
+                </label>
+                <textarea
+                  id="notes-objective"
+                  rows={2}
+                  className={FIELD}
+                  value={notes.objective}
+                  onChange={(e) => setNotes({ ...notes, objective: e.target.value })}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+                <StructuredField id="notes-req" label="Requirements" value={notes.requirements} onChange={(v) => setNotes({ ...notes, requirements: v })} />
+                <StructuredField id="notes-acc" label="Acceptance criteria" value={notes.acceptance_criteria} onChange={(v) => setNotes({ ...notes, acceptance_criteria: v })} />
+                <StructuredField id="notes-con" label="Constraints" value={notes.constraints} onChange={(v) => setNotes({ ...notes, constraints: v })} />
+              </div>
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+                <LinesField id="notes-next" label="Next steps" value={notes.next_steps} onChange={(v) => setNotes({ ...notes, next_steps: v })} />
+                <LinesField id="notes-dec" label="Decisions" value={notes.decisions} onChange={(v) => setNotes({ ...notes, decisions: v })} />
+                <LinesField id="notes-issues" label="Known issues" value={notes.known_issues} onChange={(v) => setNotes({ ...notes, known_issues: v })} />
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <Button type="submit" disabled={saving || !selected}>
+                  Save notes
+                </Button>
+                <Button type="button" variant="secondary" onClick={() => void load(selectedID)}>
+                  Reload
+                </Button>
+                {status && (
+                  <span role="status" data-testid="notes-save-status" className="text-xs text-emerald-300">
+                    {status}
+                  </span>
+                )}
+              </div>
+            </fieldset>
             {saveError && (
               <div role="alert" data-testid="notes-save-error" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">
                 {saveError}

@@ -244,8 +244,9 @@ type TaskMapping struct {
 	ProjectID     string `json:"project_id"`
 	ExternalRef   string `json:"external_ref"`
 	// Classification is the persisted, monotonically non-decreasing task classification floor.
-	Classification string    `json:"classification,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
+	Classification               string    `json:"classification,omitempty"`
+	ClassificationHistoryChecked bool      `json:"classification_history_checked,omitempty"`
+	CreatedAt                    time.Time `json:"created_at"`
 }
 
 // TaskStore is the on-disk envelope for registry/tasks.json.
