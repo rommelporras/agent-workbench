@@ -694,8 +694,8 @@ func TestInspectScopeReadOnlyChecksStateDirAndRootHealth(t *testing.T) {
 		t.Fatalf("expected 1 unhealthy root after move, got %v", insp.UnhealthyRoots)
 	}
 
-	// Permissive stateDir (0755) and restrictive-non-0700 (0500) fail with ErrInsecurePermissions.
-	for _, badMode := range []os.FileMode{0o755, 0o500} {
+	// Permissive stateDir (0755), restrictive (0500), and special-bit (02700) fail with ErrInsecurePermissions.
+	for _, badMode := range []os.FileMode{0o755, 0o500, os.ModeSetgid | 0o700} {
 		if err := os.Chmod(stateDir, badMode); err != nil {
 			t.Fatal(err)
 		}

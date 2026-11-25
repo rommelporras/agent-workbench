@@ -152,6 +152,9 @@ func TestCLIProjectConfigAndDoctorWorkflow(t *testing.T) {
 	if !inspRes.CaptureComplete || !strings.HasPrefix(inspRes.WorktreeFingerprint, "sha256:") {
 		t.Fatalf("unexpected inspect result: %+v", inspRes)
 	}
+	if inspRes.CaptureFinishedAt.IsZero() || inspRes.ChildProcsUsed <= 0 {
+		t.Fatalf("expected non-zero provenance on inspect result, got %+v", inspRes)
+	}
 
 	// Human-readable output & invalid ID rejection.
 	code, out, errOut = runCLI("project", "inspect", "--id", proj.ID)
@@ -166,6 +169,27 @@ func TestCLIProjectConfigAndDoctorWorkflow(t *testing.T) {
 	code, out, errOut = runCLI("doctor")
 	if code != 0 || !strings.Contains(out, "personal=1 projects/1 configs/0 tasks") {
 		t.Fatalf("doctor failed (%d): out=%q err=%q", code, out, errOut)
+	}
+
+	// Replacement repo (linked worktree with different git_common_dir) at same path must fail identity drift BEFORE reading HEAD.
+	if err := os.RemoveAll(repo2); err != nil {
+		t.Fatal(err)
+	}
+	wtCmd := exec.Command("git", "worktree", "add", "-b", "alt-branch", repo2)
+	wtCmd.Dir = repo1
+	if wtOut, wtErr := wtCmd.CombinedOutput(); wtErr != nil {
+		t.Fatalf("git worktree add: %v\n%s", wtErr, wtOut)
+	}
+	code, out, _ = runCLI("project", "inspect", "--id", proj.ID, "--json")
+	if code != 1 {
+		t.Fatalf("expected exit 1 on replacement repo identity drift, got %d", code)
+	}
+	var driftRes gitops.InspectionResult
+	if err := json.Unmarshal([]byte(out), &driftRes); err != nil {
+		t.Fatalf("unmarshal drift result: %v (%s)", err, out)
+	}
+	if driftRes.CaptureComplete || driftRes.GitState.Head != "" {
+		t.Fatalf("expected empty GitState on identity drift, got %+v", driftRes)
 	}
 
 	// 7. Missing/moved registered checkout causes doctor to exit 1.

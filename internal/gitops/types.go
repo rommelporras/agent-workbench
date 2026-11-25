@@ -19,9 +19,17 @@ var (
 	ErrLimitExceeded = errors.New("git inspection limit exceeded")
 	// ErrIncompleteCapture indicates missing objects (e.g. partial clone) or unreadable entries.
 	ErrIncompleteCapture = errors.New("incomplete git capture")
-	// ErrChangedDuringCapture indicates HEAD or working-tree status changed while hashing files.
+	// ErrChangedDuringCapture indicates HEAD, index, status, or hashed files changed during capture.
 	ErrChangedDuringCapture = errors.New("repository changed during capture")
+	// ErrIdentityDrift indicates the repository root or git_common_dir does not match expected registration.
+	ErrIdentityDrift = errors.New("repository identity drifted")
 )
+
+// InspectOptions constrains inspection against expected registered repository identity.
+type InspectOptions struct {
+	ExpectedRepoPath     string
+	ExpectedGitCommonDir string
+}
 
 // Limits bounds read-only Git inspection resources.
 type Limits struct {
@@ -37,7 +45,7 @@ type Limits struct {
 func DefaultLimits() Limits {
 	return Limits{
 		MaxElapsed:            5 * time.Second,
-		MaxChildProcs:         12,
+		MaxChildProcs:         16,
 		MaxCommandOutputBytes: 2 << 20,  // 2 MiB
 		MaxFileReadBytes:      4 << 20,  // 4 MiB
 		MaxTotalReadBytes:     32 << 20, // 32 MiB

@@ -348,13 +348,10 @@ func runProjectInspect(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	res, inspErr := gitops.Inspect(context.Background(), proj.RepoPath, gitops.DefaultLimits())
-	if inspErr == nil && (res.RepoPath != proj.RepoPath || res.GitCommonDir != proj.GitCommonDir) {
-		inspErr = fmt.Errorf("registered repository identity drifted for %s", proj.ID)
-		res.CaptureComplete = false
-		res.WorktreeFingerprint = ""
-		res.Warnings = append(res.Warnings, inspErr.Error())
-	}
+	res, inspErr := gitops.InspectWithOptions(context.Background(), proj.RepoPath, gitops.DefaultLimits(), gitops.InspectOptions{
+		ExpectedRepoPath:     proj.RepoPath,
+		ExpectedGitCommonDir: proj.GitCommonDir,
+	})
 	if *jsonOut {
 		_ = json.NewEncoder(stdout).Encode(res)
 		if inspErr != nil {

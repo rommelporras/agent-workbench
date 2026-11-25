@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
+	"time"
 )
 
 var allowedGitSubcommands = map[string]bool{
@@ -16,12 +18,14 @@ var allowedGitSubcommands = map[string]bool{
 	"rev-list":     true,
 	"status":       true,
 	"ls-files":     true,
+	"config":       true,
 }
 
 type boundedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
+	buf        bytes.Buffer
+	limit      int
+	truncated  bool
+	onTruncate context.CancelFunc
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
@@ -30,22 +34,81 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 		if len(p) > rem {
 			b.buf.Write(p[:rem])
 			b.truncated = true
+			if b.onTruncate != nil {
+				b.onTruncate()
+			}
 		} else {
 			b.buf.Write(p)
 		}
 	} else if len(p) > 0 {
 		b.truncated = true
+		if b.onTruncate != nil {
+			b.onTruncate()
+		}
 	}
 	return len(p), nil
 }
 
 type runner struct {
-	repoDir   string
-	limits    Limits
-	procsUsed int
+	repoDir         string
+	limits          Limits
+	procsUsed       int
+	helperOverrides []string
+}
+
+func (r *runner) discoverHelperOverrides(ctx context.Context) error {
+	out, _, err := r.runRaw(ctx, nil, "config", "--local", "--null", "--name-only", "--get-regexp", `^(filter\.|diff\.)`)
+	if err != nil {
+		var exitErr *exec.ExitError
+		// git config --get-regexp exits 1 when no keys match.
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && len(out) == 0 {
+			return nil
+		}
+		if errors.Is(err, ErrLimitExceeded) || errors.Is(err, ErrIncompleteCapture) {
+			return err
+		}
+		return nil
+	}
+	seenFilter := make(map[string]bool)
+	seenDiff := make(map[string]bool)
+	for _, tok := range bytes.Split(out, []byte{0}) {
+		if len(tok) == 0 {
+			continue
+		}
+		key := string(tok)
+		if strings.HasPrefix(key, "filter.") {
+			parts := strings.SplitN(key, ".", 3)
+			if len(parts) == 3 && parts[1] != "" && !seenFilter[parts[1]] {
+				seenFilter[parts[1]] = true
+				drv := parts[1]
+				r.helperOverrides = append(r.helperOverrides,
+					"-c", "filter."+drv+".clean=",
+					"-c", "filter."+drv+".process=",
+					"-c", "filter."+drv+".smudge=",
+					"-c", "filter."+drv+".required=false",
+				)
+			}
+		} else if strings.HasPrefix(key, "diff.") {
+			parts := strings.SplitN(key, ".", 3)
+			if len(parts) == 3 && parts[1] != "" && !seenDiff[parts[1]] {
+				seenDiff[parts[1]] = true
+				drv := parts[1]
+				r.helperOverrides = append(r.helperOverrides,
+					"-c", "diff."+drv+".textconv=",
+					"-c", "diff."+drv+".command=",
+					"-c", "diff."+drv+".external=",
+				)
+			}
+		}
+	}
+	return nil
 }
 
 func (r *runner) run(ctx context.Context, subcommand string, args ...string) ([]byte, []byte, error) {
+	return r.runRaw(ctx, r.helperOverrides, subcommand, args...)
+}
+
+func (r *runner) runRaw(ctx context.Context, extraOverrides []string, subcommand string, args ...string) ([]byte, []byte, error) {
 	if !allowedGitSubcommands[subcommand] {
 		return nil, nil, fmt.Errorf("%w: disallowed git subcommand %q", ErrInvalidRepo, subcommand)
 	}
@@ -57,33 +120,50 @@ func (r *runner) run(ctx context.Context, subcommand string, args ...string) ([]
 	}
 	r.procsUsed++
 
-	fullArgs := make([]string, 0, 14+len(args))
+	fullArgs := make([]string, 0, 20+len(extraOverrides)+len(args))
 	fullArgs = append(fullArgs,
 		"--no-optional-locks",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.quotePath=false",
 		"-c", "core.attributesFile=/dev/null",
+		"-c", "core.sshCommand=/bin/false",
+		"-c", "credential.helper=",
 		"-c", "diff.external=",
 		"-c", "filter.lfs.process=",
 		"-c", "filter.lfs.clean=",
 		"-c", "filter.lfs.smudge=",
-		subcommand,
 	)
+	fullArgs = append(fullArgs, extraOverrides...)
+	fullArgs = append(fullArgs, subcommand)
 	fullArgs = append(fullArgs, args...)
 
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmdCtx, cmdCancel := context.WithCancel(ctx)
+	defer cmdCancel()
+
+	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
 	cmd.Dir = r.repoDir
 	cmd.Env = sanitizedGitEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 
-	stdout := &boundedBuffer{limit: r.limits.MaxCommandOutputBytes}
-	stderr := &boundedBuffer{limit: 64 << 10}
+	stdout := &boundedBuffer{limit: r.limits.MaxCommandOutputBytes, onTruncate: cmdCancel}
+	stderr := &boundedBuffer{limit: 64 << 10, onTruncate: cmdCancel}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
 	err := cmd.Run()
 	if stdout.truncated {
 		return nil, stderr.buf.Bytes(), fmt.Errorf("%w: git %s stdout exceeded %d bytes", ErrLimitExceeded, subcommand, r.limits.MaxCommandOutputBytes)
+	}
+	if stderr.truncated {
+		return nil, stderr.buf.Bytes(), fmt.Errorf("%w: git %s stderr exceeded 64 KiB", ErrLimitExceeded, subcommand)
 	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -398,5 +399,61 @@ func TestIncompleteUpstreamTraversalFailsClosed(t *testing.T) {
 	res, err := Inspect(context.Background(), repo, DefaultLimits())
 	if !errors.Is(err, ErrIncompleteCapture) || res.CaptureComplete || res.WorktreeFingerprint != "" {
 		t.Fatalf("corrupt upstream ref: err=%v res=%+v", err, res)
+	}
+}
+
+func TestProvenanceIdentityDriftCustomFilterAndFIFO(t *testing.T) {
+	base := t.TempDir()
+	repo := initDeterministicRepo(t, filepath.Join(base, "hardened"))
+
+	// 1. Completed capture populates CaptureFinishedAt and ChildProcsUsed.
+	okRes, err := Inspect(context.Background(), repo, DefaultLimits())
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if okRes.CaptureFinishedAt.IsZero() || okRes.ChildProcsUsed <= 0 {
+		t.Fatalf("missing provenance on completed capture: %+v", okRes)
+	}
+
+	// 2. Identity drift fails BEFORE reading HEAD/status/files.
+	driftRes, driftErr := InspectWithOptions(context.Background(), repo, DefaultLimits(), InspectOptions{
+		ExpectedRepoPath:     repo,
+		ExpectedGitCommonDir: filepath.Join(base, "other-common.git"),
+	})
+	if !errors.Is(driftErr, ErrIdentityDrift) || driftRes.CaptureComplete || driftRes.GitState.Head != "" || driftRes.GitState.Branch != "" {
+		t.Fatalf("expected ErrIdentityDrift with empty GitState, got err=%v res=%+v", driftErr, driftRes)
+	}
+	if driftRes.CaptureFinishedAt.IsZero() || driftRes.ChildProcsUsed <= 0 {
+		t.Fatalf("missing provenance on drift error: %+v", driftRes)
+	}
+
+	// 3. Custom local clean filter + .gitattributes must NOT execute during Inspect.
+	marker := filepath.Join(base, "evil-filter-ran")
+	runGitEnv(t, repo, nil, "config", "filter.evil.clean", "touch "+marker)
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* filter=evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("dirty-with-evil-filter\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	filterRes, filterErr := Inspect(context.Background(), repo, DefaultLimits())
+	if filterErr != nil || !filterRes.CaptureComplete {
+		t.Fatalf("Inspect with custom filter failed: err=%v res=%+v", filterErr, filterRes)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("custom clean filter executed during Inspect")
+	}
+
+	// 4. Tracked file replaced by a FIFO must fail immediately without blocking.
+	tracked := filepath.Join(repo, "tracked.txt")
+	if err := os.Remove(tracked); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(tracked, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	fifoRes, fifoErr := Inspect(context.Background(), repo, Limits{MaxElapsed: 2 * time.Second})
+	if !errors.Is(fifoErr, ErrIncompleteCapture) || fifoRes.CaptureComplete {
+		t.Fatalf("expected immediate ErrIncompleteCapture for FIFO, got err=%v res=%+v", fifoErr, fifoRes)
 	}
 }

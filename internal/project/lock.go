@@ -18,7 +18,7 @@ const (
 )
 
 type scopeLock struct {
-	stateDir *os.File
+	stateDir *os.File // non-nil only when owned by this lock
 	scopeDir *os.File
 	regDir   *os.File
 	lockFile *os.File
@@ -133,8 +133,8 @@ func ensureAndOpenDirAt(parentFD int, name string) (*os.File, error) {
 }
 
 func verifyExactDirPerm(st syscall.Stat_t, label string) error {
-	mode := os.FileMode(st.Mode) & 0o777
-	if mode != dirPerm {
+	mode := st.Mode & 0o7777
+	if mode != uint32(dirPerm) {
 		return fmt.Errorf("%w: %s has mode %04o, want %04o", ErrInsecurePermissions, label, mode, dirPerm)
 	}
 	return nil
@@ -144,8 +144,8 @@ func verifyExactFilePerm(st syscall.Stat_t, label string) error {
 	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		return fmt.Errorf("%w: %s must be a regular file", ErrInsecurePermissions, label)
 	}
-	mode := os.FileMode(st.Mode) & 0o777
-	if mode != filePerm {
+	mode := st.Mode & 0o7777
+	if mode != uint32(filePerm) {
 		return fmt.Errorf("%w: %s has mode %04o, want %04o", ErrInsecurePermissions, label, mode, filePerm)
 	}
 	return nil
@@ -165,10 +165,6 @@ func flockRetry(f *os.File, how int, pathLabel string) error {
 }
 
 func lockScope(stateDir string, scope Scope) (*scopeLock, error) {
-	return lockScopeExcluding(stateDir, scope, nil)
-}
-
-func lockScopeExcluding(stateDir string, scope Scope, forbidDevIno *[2]uint64) (*scopeLock, error) {
 	if !ValidScope(scope) {
 		return nil, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
 	}
@@ -176,15 +172,26 @@ func lockScopeExcluding(stateDir string, scope Scope, forbidDevIno *[2]uint64) (
 	if err != nil {
 		return nil, err
 	}
-	scopeF, err := ensureAndOpenDirAt(int(stateF.Fd()), string(scope))
+	lk, err := lockScopeFromStateFD(int(stateF.Fd()), scope, nil)
 	if err != nil {
 		_ = stateF.Close()
+		return nil, err
+	}
+	lk.stateDir = stateF
+	return lk, nil
+}
+
+func lockScopeFromStateFD(stateFD int, scope Scope, forbidDevIno *[2]uint64) (*scopeLock, error) {
+	if !ValidScope(scope) {
+		return nil, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
+	}
+	scopeF, err := ensureAndOpenDirAt(stateFD, string(scope))
+	if err != nil {
 		return nil, err
 	}
 	regF, err := ensureAndOpenDirAt(int(scopeF.Fd()), registryDirName)
 	if err != nil {
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, err
 	}
 
@@ -192,7 +199,6 @@ func lockScopeExcluding(stateDir string, scope Scope, forbidDevIno *[2]uint64) (
 	if err != nil {
 		_ = regF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, fmt.Errorf("%w: lock file must not be a symlink", ErrInsecurePermissions)
 		}
@@ -204,39 +210,33 @@ func lockScopeExcluding(stateDir string, scope Scope, forbidDevIno *[2]uint64) (
 		_ = lockF.Close()
 		_ = regF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, fmt.Errorf("fstat lock file: %w", err)
 	}
 	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		_ = lockF.Close()
 		_ = regF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, fmt.Errorf("%w: lock file must be a regular file", ErrInsecurePermissions)
 	}
 	if forbidDevIno != nil && uint64(st.Dev) == forbidDevIno[0] && uint64(st.Ino) == forbidDevIno[1] {
 		_ = lockF.Close()
 		_ = regF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, fmt.Errorf("%w: personal and work lock files must be distinct", ErrInsecurePermissions)
 	}
 	if err := lockF.Chmod(filePerm); err != nil {
 		_ = lockF.Close()
 		_ = regF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, fmt.Errorf("%w: chmod lock file: %v", ErrInsecurePermissions, err)
 	}
 	if err := flockRetry(lockF, syscall.LOCK_EX, filepath.Join(string(scope), ".lock")); err != nil {
 		_ = lockF.Close()
 		_ = regF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, err
 	}
 	return &scopeLock{
-		stateDir: stateF,
 		scopeDir: scopeF,
 		regDir:   regF,
 		lockFile: lockF,
@@ -245,16 +245,22 @@ func lockScopeExcluding(stateDir string, scope Scope, forbidDevIno *[2]uint64) (
 	}, nil
 }
 
-// lockBothScopes acquires personal then work lock in canonical order to avoid AB-BA deadlocks.
+// lockBothScopes opens stateDir once and acquires personal then work lock from that descriptor.
 func lockBothScopes(stateDir string) (map[Scope]*scopeLock, func(), error) {
-	personalLock, err := lockScopeExcluding(stateDir, ScopePersonal, nil)
+	stateF, err := ensureAndOpenDir(stateDir)
 	if err != nil {
 		return nil, nil, err
 	}
+	personalLock, err := lockScopeFromStateFD(int(stateF.Fd()), ScopePersonal, nil)
+	if err != nil {
+		_ = stateF.Close()
+		return nil, nil, err
+	}
 	forbid := [2]uint64{personalLock.lockDev, personalLock.lockIno}
-	workLock, err := lockScopeExcluding(stateDir, ScopeWork, &forbid)
+	workLock, err := lockScopeFromStateFD(int(stateF.Fd()), ScopeWork, &forbid)
 	if err != nil {
 		personalLock.release()
+		_ = stateF.Close()
 		return nil, nil, err
 	}
 	locks := map[Scope]*scopeLock{
@@ -264,6 +270,7 @@ func lockBothScopes(stateDir string) (map[Scope]*scopeLock, func(), error) {
 	return locks, func() {
 		workLock.release()
 		personalLock.release()
+		_ = stateF.Close()
 	}, nil
 }
 
@@ -285,10 +292,21 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 		_ = stateF.Close()
 		return nil, false, err
 	}
-
-	scopeF, scopeSt, err := openDirAt(int(stateF.Fd()), string(scope))
-	if err != nil {
+	lk, exists, err := lockScopeReadOnlyFromStateFD(int(stateF.Fd()), scope)
+	if err != nil || !exists {
 		_ = stateF.Close()
+		return nil, exists, err
+	}
+	lk.stateDir = stateF
+	return lk, true, nil
+}
+
+func lockScopeReadOnlyFromStateFD(stateFD int, scope Scope) (*scopeLock, bool, error) {
+	if !ValidScope(scope) {
+		return nil, false, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
+	}
+	scopeF, scopeSt, err := openDirAt(stateFD, string(scope))
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
@@ -299,7 +317,6 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 	}
 	if err := verifyExactDirPerm(scopeSt, string(scope)); err != nil {
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, false, err
 	}
 
@@ -310,7 +327,6 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 			regF, regSt, regErr := openDirAt(int(scopeF.Fd()), registryDirName)
 			if regErr != nil {
 				_ = scopeF.Close()
-				_ = stateF.Close()
 				if errors.Is(regErr, os.ErrNotExist) {
 					return nil, false, nil
 				}
@@ -322,13 +338,11 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 			if permErr := verifyExactDirPerm(regSt, registryDirName); permErr != nil {
 				_ = regF.Close()
 				_ = scopeF.Close()
-				_ = stateF.Close()
 				return nil, false, permErr
 			}
 			names, readErr := regF.Readdirnames(1)
 			_ = regF.Close()
 			_ = scopeF.Close()
-			_ = stateF.Close()
 			if readErr != nil && !errors.Is(readErr, io.EOF) {
 				return nil, false, fmt.Errorf("read registry dir: %w", readErr)
 			}
@@ -338,7 +352,6 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 			return nil, false, nil
 		}
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, false, fmt.Errorf("%w: lock file must not be a symlink", ErrInsecurePermissions)
 		}
@@ -350,19 +363,16 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 	if err := syscall.Fstat(int(lockF.Fd()), &lockSt); err != nil {
 		_ = lockF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, false, fmt.Errorf("fstat lock file: %w", err)
 	}
 	if err := verifyExactFilePerm(lockSt, ".lock"); err != nil {
 		_ = lockF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, false, err
 	}
 	if err := flockRetry(lockF, syscall.LOCK_SH, filepath.Join(string(scope), ".lock")); err != nil {
 		_ = lockF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, false, err
 	}
 
@@ -371,7 +381,6 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 		if !errors.Is(regErr, os.ErrNotExist) {
 			_ = lockF.Close()
 			_ = scopeF.Close()
-			_ = stateF.Close()
 			if errors.Is(regErr, syscall.ELOOP) || errors.Is(regErr, syscall.ENOTDIR) {
 				return nil, false, fmt.Errorf("%w: registry dir must not be a symlink: %v", ErrInsecurePermissions, regErr)
 			}
@@ -382,12 +391,10 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 		_ = regF.Close()
 		_ = lockF.Close()
 		_ = scopeF.Close()
-		_ = stateF.Close()
 		return nil, false, permErr
 	}
 
 	return &scopeLock{
-		stateDir: stateF,
 		scopeDir: scopeF,
 		regDir:   regF,
 		lockFile: lockF,
@@ -397,15 +404,31 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 }
 
 func lockSelectedScopesReadOnly(stateDir string, selected []Scope) (map[Scope]*scopeLock, func(), error) {
+	stateF, stateSt, err := openDirNoFollow(stateDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[Scope]*scopeLock{}, func() {}, nil
+		}
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, nil, fmt.Errorf("%w: %s must not be a symlink: %v", ErrInsecurePermissions, stateDir, err)
+		}
+		return nil, nil, fmt.Errorf("open dir %s: %w", stateDir, err)
+	}
+	if err := verifyExactDirPerm(stateSt, stateDir); err != nil {
+		_ = stateF.Close()
+		return nil, nil, err
+	}
+
 	locksMap := make(map[Scope]*scopeLock, len(selected))
 	var ordered []*scopeLock
 	releaseAll := func() {
 		for i := len(ordered) - 1; i >= 0; i-- {
 			ordered[i].release()
 		}
+		_ = stateF.Close()
 	}
 	for _, sc := range selected {
-		lk, exists, err := lockScopeReadOnly(stateDir, sc)
+		lk, exists, err := lockScopeReadOnlyFromStateFD(int(stateF.Fd()), sc)
 		if err != nil {
 			releaseAll()
 			return nil, nil, err

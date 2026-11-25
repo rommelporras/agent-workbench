@@ -113,8 +113,14 @@ func normalizeLimits(in Limits) Limits {
 
 // Inspect performs bounded, offline, read-only Git inspection and computes worktree_fingerprint v1.
 func Inspect(ctx context.Context, repoPath string, limits Limits) (InspectionResult, error) {
+	return InspectWithOptions(ctx, repoPath, limits, InspectOptions{})
+}
+
+// InspectWithOptions performs bounded, offline, read-only Git inspection while verifying
+// any expected repository identity before reading HEAD, index, status, or file contents.
+func InspectWithOptions(ctx context.Context, repoPath string, limits Limits, opts InspectOptions) (res InspectionResult, err error) {
 	started := time.Now().UTC()
-	res := InspectionResult{
+	res = InspectionResult{
 		CaptureStartedAt:   started,
 		FingerprintVersion: FingerprintVersion,
 		Warnings:           []string{},
@@ -127,20 +133,20 @@ func Inspect(ctx context.Context, repoPath string, limits Limits) (InspectionRes
 	ctx, cancel := context.WithTimeout(ctx, limits.MaxElapsed)
 	defer cancel()
 
-	canonicalRoot, err := validateRepoDir(repoPath)
-	if err != nil {
-		res.CaptureFinishedAt = time.Now().UTC()
-		res.Warnings = append(res.Warnings, err.Error())
-		return res, err
-	}
-
-	r := &runner{repoDir: canonicalRoot, limits: limits}
+	r := &runner{limits: limits}
 	defer func() {
 		res.ChildProcsUsed = r.procsUsed
 		res.CaptureFinishedAt = time.Now().UTC()
 	}()
 
-	// 1. Verify exact repo root and git common dir.
+	canonicalRoot, err := validateRepoDir(repoPath)
+	if err != nil {
+		res.Warnings = append(res.Warnings, err.Error())
+		return res, err
+	}
+	r.repoDir = canonicalRoot
+
+	// 1. Verify exact repo root, git common dir, and expected identity BEFORE inspecting contents.
 	revOut, revErr, err := r.run(ctx, "rev-parse", "--show-toplevel", "--git-common-dir")
 	if err != nil {
 		msg := strings.TrimSpace(string(revErr))
@@ -177,6 +183,23 @@ func Inspect(ctx context.Context, repoPath string, limits Limits) (InspectionRes
 	}
 	res.RepoPath = topLevel
 	res.GitCommonDir = commonDir
+
+	if opts.ExpectedRepoPath != "" && topLevel != opts.ExpectedRepoPath {
+		err = fmt.Errorf("%w: repo_path %s does not match registered %s", ErrIdentityDrift, topLevel, opts.ExpectedRepoPath)
+		res.Warnings = append(res.Warnings, err.Error())
+		return res, err
+	}
+	if opts.ExpectedGitCommonDir != "" && commonDir != opts.ExpectedGitCommonDir {
+		err = fmt.Errorf("%w: git_common_dir %s does not match registered %s", ErrIdentityDrift, commonDir, opts.ExpectedGitCommonDir)
+		res.Warnings = append(res.Warnings, err.Error())
+		return res, err
+	}
+
+	// Discover any locally configured filter/diff drivers so we can disable them explicitly.
+	if err := r.discoverHelperOverrides(ctx); err != nil {
+		res.Warnings = append(res.Warnings, err.Error())
+		return res, err
+	}
 
 	// 2. Inspect HEAD (unborn, detached, or branch).
 	headOID, branch, headState, err := r.inspectHead(ctx)
@@ -268,7 +291,7 @@ func Inspect(ctx context.Context, repoPath string, limits Limits) (InspectionRes
 	res.GitState.UntrackedCount = len(parsedStatus.untrackedPaths)
 
 	// 6. Hash working-tree modified/unmerged/deleted entries (symlinks hashed as links).
-	wtEntries, bytesRead, wtErr := hashWorkingTreeEntries(ctx, canonicalRoot, parsedStatus.wtPaths, limits)
+	wtEntries, hashedFiles, bytesRead, wtErr := hashWorkingTreeEntries(ctx, canonicalRoot, parsedStatus.wtPaths, limits)
 	res.BytesRead = bytesRead
 	if wtErr != nil {
 		if errors.Is(wtErr, ErrChangedDuringCapture) {
@@ -278,9 +301,23 @@ func Inspect(ctx context.Context, repoPath string, limits Limits) (InspectionRes
 		return res, wtErr
 	}
 
-	// 7. Re-check HEAD + status to detect concurrent modifications during capture.
-	postHead, _, _, err := r.inspectHead(ctx)
+	// 7. Re-check HEAD (OID + branch/state), index entries, status, and hashed files.
+	postHead, postBranch, postHeadState, err := r.inspectHead(ctx)
 	if err != nil {
+		res.Warnings = append(res.Warnings, err.Error())
+		return res, err
+	}
+	postLsOut, postLsErr, err := r.run(ctx, "ls-files", "--stage", "-z")
+	if err != nil {
+		if errors.Is(err, ErrLimitExceeded) || errors.Is(err, ErrIncompleteCapture) {
+			res.Warnings = append(res.Warnings, err.Error())
+			return res, err
+		}
+		msg := strings.TrimSpace(string(postLsErr))
+		if msg == "" {
+			msg = err.Error()
+		}
+		err = fmt.Errorf("%w: %s", ErrIncompleteCapture, msg)
 		res.Warnings = append(res.Warnings, err.Error())
 		return res, err
 	}
@@ -298,11 +335,20 @@ func Inspect(ctx context.Context, repoPath string, limits Limits) (InspectionRes
 		res.Warnings = append(res.Warnings, err.Error())
 		return res, err
 	}
-	if postHead != headOID || !bytes.Equal(postStOut, stOut) {
+	if postHead != headOID || postBranch != branch || postHeadState != headState ||
+		!bytes.Equal(postLsOut, lsOut) || !bytes.Equal(postStOut, stOut) {
 		res.ChangedDuringCapture = true
 		res.CaptureComplete = false
 		res.Warnings = append(res.Warnings, ErrChangedDuringCapture.Error())
 		return res, ErrChangedDuringCapture
+	}
+	if err := verifyHashedFilesUnchanged(ctx, canonicalRoot, hashedFiles, limits); err != nil {
+		if errors.Is(err, ErrChangedDuringCapture) {
+			res.ChangedDuringCapture = true
+		}
+		res.CaptureComplete = false
+		res.Warnings = append(res.Warnings, err.Error())
+		return res, err
 	}
 
 	res.WorktreeFingerprint = ComputeFingerprintV1(headOID, indexEntries, wtEntries, parsedStatus.untrackedPaths)
@@ -519,25 +565,61 @@ func readlinkAt(dirFD int, name string) (string, error) {
 	}
 }
 
-func hashWorkingTreeEntries(ctx context.Context, repoRoot string, wtPaths [][]byte, limits Limits) ([]WorkingTreeEntry, int64, error) {
+type hashedFileMeta struct {
+	rawPath   []byte
+	dev       uint64
+	ino       uint64
+	size      int64
+	mtim      syscall.Timespec
+	ctim      syscall.Timespec
+	digestHex string
+}
+
+func readBoundedWithContext(ctx context.Context, f *os.File, maxBytes int64) (string, int64, error) {
+	h := sha256.New()
+	buf := make([]byte, 32*1024)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", total, fmt.Errorf("%w: %v", ErrLimitExceeded, err)
+		}
+		n, err := f.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			if total > maxBytes {
+				return "", total, fmt.Errorf("%w: file read exceeded %d bytes", ErrLimitExceeded, maxBytes)
+			}
+			_, _ = h.Write(buf[:n])
+		}
+		if err == io.EOF {
+			return hex.EncodeToString(h.Sum(nil)), total, nil
+		}
+		if err != nil {
+			return "", total, err
+		}
+	}
+}
+
+func hashWorkingTreeEntries(ctx context.Context, repoRoot string, wtPaths [][]byte, limits Limits) ([]WorkingTreeEntry, []hashedFileMeta, int64, error) {
 	if len(wtPaths) == 0 {
-		return nil, 0, nil
+		return nil, nil, 0, nil
 	}
 	repoFD, err := syscall.Open(repoRoot, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: open repo root: %v", ErrIncompleteCapture, err)
+		return nil, nil, 0, fmt.Errorf("%w: open repo root: %v", ErrIncompleteCapture, err)
 	}
 	defer syscall.Close(repoFD)
 
 	var totalRead int64
 	out := make([]WorkingTreeEntry, 0, len(wtPaths))
+	var metas []hashedFileMeta
 	for _, rawPath := range wtPaths {
 		if err := ctx.Err(); err != nil {
-			return nil, totalRead, fmt.Errorf("%w: %v", ErrLimitExceeded, err)
+			return nil, nil, totalRead, fmt.Errorf("%w: %v", ErrLimitExceeded, err)
 		}
 		parentFD, leaf, missingParent, err := openParentNoFollow(repoFD, rawPath)
 		if err != nil {
-			return nil, totalRead, err
+			return nil, nil, totalRead, err
 		}
 		if missingParent {
 			out = append(out, WorkingTreeEntry{Kind: "D", Path: rawPath})
@@ -564,11 +646,11 @@ func hashWorkingTreeEntries(ctx context.Context, repoRoot string, wtPaths [][]by
 				out = append(out, WorkingTreeEntry{Kind: "D", Path: rawPath})
 				continue
 			}
-			return nil, totalRead, fmt.Errorf("%w: readlinkat %s: %v", ErrIncompleteCapture, string(rawPath), rlErr)
+			return nil, nil, totalRead, fmt.Errorf("%w: readlinkat %s: %v", ErrIncompleteCapture, string(rawPath), rlErr)
 		}
 
-		// 2. Not a symlink: open leaf with O_NOFOLLOW.
-		fd, openErr := syscall.Openat(parentFD, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		// 2. Not a symlink: open leaf with O_NONBLOCK|O_NOFOLLOW so FIFOs/special files never block before Fstat.
+		fd, openErr := syscall.Openat(parentFD, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 		if parentFD != repoFD {
 			_ = syscall.Close(parentFD)
 		}
@@ -581,14 +663,14 @@ func hashWorkingTreeEntries(ctx context.Context, repoRoot string, wtPaths [][]by
 				out = append(out, WorkingTreeEntry{Kind: "T", Path: rawPath})
 				continue
 			}
-			return nil, totalRead, fmt.Errorf("%w: open %s: %v", ErrIncompleteCapture, string(rawPath), openErr)
+			return nil, nil, totalRead, fmt.Errorf("%w: open %s: %v", ErrIncompleteCapture, string(rawPath), openErr)
 		}
 
 		f := os.NewFile(uintptr(fd), leaf)
 		var st syscall.Stat_t
 		if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
 			_ = f.Close()
-			return nil, totalRead, fmt.Errorf("%w: fstat %s: %v", ErrIncompleteCapture, string(rawPath), err)
+			return nil, nil, totalRead, fmt.Errorf("%w: fstat %s: %v", ErrIncompleteCapture, string(rawPath), err)
 		}
 		if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
 			_ = f.Close()
@@ -597,45 +679,107 @@ func hashWorkingTreeEntries(ctx context.Context, repoRoot string, wtPaths [][]by
 		}
 		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			_ = f.Close()
-			return nil, totalRead, fmt.Errorf("%w: unsupported file type at %s", ErrIncompleteCapture, string(rawPath))
+			return nil, nil, totalRead, fmt.Errorf("%w: unsupported file type at %s", ErrIncompleteCapture, string(rawPath))
 		}
 
 		if st.Size > limits.MaxFileReadBytes {
 			_ = f.Close()
-			return nil, totalRead, fmt.Errorf("%w: file %s (%d bytes) exceeds MaxFileReadBytes (%d)", ErrLimitExceeded, string(rawPath), st.Size, limits.MaxFileReadBytes)
+			return nil, nil, totalRead, fmt.Errorf("%w: file %s (%d bytes) exceeds MaxFileReadBytes (%d)", ErrLimitExceeded, string(rawPath), st.Size, limits.MaxFileReadBytes)
 		}
 		remTotal := limits.MaxTotalReadBytes - totalRead
 		if st.Size > remTotal {
 			_ = f.Close()
-			return nil, totalRead, fmt.Errorf("%w: total bytes read exceeds MaxTotalReadBytes (%d)", ErrLimitExceeded, limits.MaxTotalReadBytes)
+			return nil, nil, totalRead, fmt.Errorf("%w: total bytes read exceeds MaxTotalReadBytes (%d)", ErrLimitExceeded, limits.MaxTotalReadBytes)
 		}
 
 		maxAllowed := limits.MaxFileReadBytes
 		if remTotal < maxAllowed {
 			maxAllowed = remTotal
 		}
-		h := sha256.New()
-		n, copyErr := io.Copy(h, io.LimitReader(f, maxAllowed+1))
+		digestHex, n, readErr := readBoundedWithContext(ctx, f, maxAllowed)
+		var postSt syscall.Stat_t
+		postStatErr := syscall.Fstat(int(f.Fd()), &postSt)
 		_ = f.Close()
-		if copyErr != nil {
-			return nil, totalRead, fmt.Errorf("%w: read %s: %v", ErrIncompleteCapture, string(rawPath), copyErr)
+		if readErr != nil {
+			if errors.Is(readErr, ErrLimitExceeded) {
+				return nil, nil, totalRead + n, readErr
+			}
+			return nil, nil, totalRead + n, fmt.Errorf("%w: read %s: %v", ErrIncompleteCapture, string(rawPath), readErr)
 		}
 		totalRead += n
-		if n > limits.MaxFileReadBytes {
-			return nil, totalRead, fmt.Errorf("%w: file %s exceeded MaxFileReadBytes (%d)", ErrLimitExceeded, string(rawPath), limits.MaxFileReadBytes)
-		}
-		if totalRead > limits.MaxTotalReadBytes {
-			return nil, totalRead, fmt.Errorf("%w: total bytes read exceeded MaxTotalReadBytes (%d)", ErrLimitExceeded, limits.MaxTotalReadBytes)
-		}
-		if n != st.Size {
-			return nil, totalRead, fmt.Errorf("%w: file %s size changed during capture", ErrChangedDuringCapture, string(rawPath))
+		if postStatErr != nil || n != st.Size || postSt.Size != st.Size || postSt.Mtim != st.Mtim || postSt.Ctim != st.Ctim {
+			return nil, nil, totalRead, fmt.Errorf("%w: file %s changed during capture", ErrChangedDuringCapture, string(rawPath))
 		}
 		out = append(out, WorkingTreeEntry{
 			Kind:      "F",
 			Mode:      fmt.Sprintf("%04o", os.FileMode(st.Mode)&0o777),
-			DigestHex: hex.EncodeToString(h.Sum(nil)),
+			DigestHex: digestHex,
 			Path:      rawPath,
 		})
+		metas = append(metas, hashedFileMeta{
+			rawPath:   rawPath,
+			dev:       uint64(st.Dev),
+			ino:       uint64(st.Ino),
+			size:      st.Size,
+			mtim:      st.Mtim,
+			ctim:      st.Ctim,
+			digestHex: digestHex,
+		})
 	}
-	return out, totalRead, nil
+	return out, metas, totalRead, nil
+}
+
+func verifyHashedFilesUnchanged(ctx context.Context, repoRoot string, metas []hashedFileMeta, limits Limits) error {
+	if len(metas) == 0 {
+		return nil
+	}
+	repoFD, err := syscall.Open(repoRoot, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("%w: reopen repo root: %v", ErrIncompleteCapture, err)
+	}
+	defer syscall.Close(repoFD)
+
+	for _, m := range metas {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %v", ErrLimitExceeded, err)
+		}
+		parentFD, leaf, missingParent, err := openParentNoFollow(repoFD, m.rawPath)
+		if err != nil {
+			return err
+		}
+		if missingParent {
+			return fmt.Errorf("%w: %s parent changed during capture", ErrChangedDuringCapture, string(m.rawPath))
+		}
+		fd, openErr := syscall.Openat(parentFD, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if parentFD != repoFD {
+			_ = syscall.Close(parentFD)
+		}
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrNotExist) || errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, syscall.EISDIR) {
+				return fmt.Errorf("%w: %s changed during capture", ErrChangedDuringCapture, string(m.rawPath))
+			}
+			return fmt.Errorf("%w: reopen %s: %v", ErrIncompleteCapture, string(m.rawPath), openErr)
+		}
+		f := os.NewFile(uintptr(fd), leaf)
+		var st syscall.Stat_t
+		if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("%w: fstat %s: %v", ErrIncompleteCapture, string(m.rawPath), err)
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG ||
+			uint64(st.Dev) != m.dev || uint64(st.Ino) != m.ino ||
+			st.Size != m.size || st.Mtim != m.mtim || st.Ctim != m.ctim {
+			_ = f.Close()
+			return fmt.Errorf("%w: %s metadata changed during capture", ErrChangedDuringCapture, string(m.rawPath))
+		}
+		digestHex, n, readErr := readBoundedWithContext(ctx, f, limits.MaxFileReadBytes)
+		_ = f.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if n != m.size || digestHex != m.digestHex {
+			return fmt.Errorf("%w: %s content changed during capture", ErrChangedDuringCapture, string(m.rawPath))
+		}
+	}
+	return nil
 }
