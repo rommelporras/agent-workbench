@@ -154,13 +154,15 @@ func TestCLIProjectConfigAndDoctorWorkflow(t *testing.T) {
 		t.Fatalf("expected doctor exit 1 on missing checkout, got code=%d out=%q", code, out)
 	}
 
-	// 8. Permissive stateDir (0755) causes doctor to exit 1.
-	if err := os.Chmod(stateDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	code, _, _ = runCLI("doctor")
-	if code != 1 {
-		t.Fatalf("expected doctor exit 1 on permissive stateDir, got %d", code)
+	// 8. Permissive (0755) or non-0700 (0500) stateDir causes doctor to exit 1.
+	for _, badMode := range []os.FileMode{0o755, 0o500} {
+		if err := os.Chmod(stateDir, badMode); err != nil {
+			t.Fatal(err)
+		}
+		code, _, _ = runCLI("doctor")
+		if code != 1 {
+			t.Fatalf("expected doctor exit 1 on %04o stateDir, got %d", badMode, code)
+		}
 	}
 
 	// 9. Corrupt schema_version causes doctor to exit 1.

@@ -67,7 +67,8 @@ export default function App() {
   }
 
   const enabledScopes = health?.enabled_read_scopes ?? [];
-  const hasEnabledReads = enabledScopes.length > 0;
+  const hasEnabledReads = health !== null && enabledScopes.length > 0;
+  const scopeUnknown = health === null;
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col lg:flex-row">
@@ -80,10 +81,10 @@ export default function App() {
               <div className="text-xs text-zinc-400 font-mono">agw · loopback</div>
             </div>
             <Badge
-              variant={hasEnabledReads ? "outline" : "success"}
+              variant={scopeUnknown ? "secondary" : hasEnabledReads ? "outline" : "success"}
               className={hasEnabledReads ? "border-amber-500/40 bg-amber-500/15 text-amber-300" : undefined}
             >
-              {hasEnabledReads ? "M1" : "M0"}
+              {scopeUnknown ? (loadingHealth ? "..." : "ERR") : hasEnabledReads ? "M1" : "M0"}
             </Badge>
           </div>
 
@@ -126,15 +127,25 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="hidden lg:block rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs text-zinc-400 space-y-1.5">
+        <div className="block rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs text-zinc-400 space-y-1.5">
           <div className="flex items-center gap-1.5 font-medium text-zinc-200">
-            <Lock className={`h-3.5 w-3.5 ${hasEnabledReads ? "text-amber-400" : "text-emerald-400"}`} />
-            {hasEnabledReads ? `Opt-In HTTP Reads (${enabledScopes.join(", ")})` : "Zero-Login M0 Ceiling"}
+            <Lock
+              className={`h-3.5 w-3.5 ${
+                scopeUnknown ? "text-zinc-400" : hasEnabledReads ? "text-amber-400" : "text-emerald-400"
+              }`}
+            />
+            {scopeUnknown
+              ? "HTTP Read Scope: Unknown"
+              : hasEnabledReads
+                ? `Opt-In HTTP Reads (${enabledScopes.join(", ")})`
+                : "Zero-Login M0 Ceiling"}
           </div>
           <p className="leading-relaxed">
-            {hasEnabledReads
-              ? `Read-only registry HTTP GET enabled for ${enabledScopes.join(", ")}. Loopback TCP carries no user identity; any reachable local caller can read enabled scopes. Registration, export & restore stay CLI-only.`
-              : "Real repositories and native agent configs are disconnected. High-impact export & restore stay CLI-only."}
+            {scopeUnknown
+              ? "Unable to confirm active HTTP read scopes until /api/v1/health responds."
+              : hasEnabledReads
+                ? `Read-only registry HTTP GET enabled for ${enabledScopes.join(", ")}. Loopback TCP carries no user identity; any reachable local caller can read enabled scopes. Registration, export & restore stay CLI-only.`
+                : "Real repositories and native agent configs are disconnected. High-impact export & restore stay CLI-only."}
           </p>
         </div>
       </aside>

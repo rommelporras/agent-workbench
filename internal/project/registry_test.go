@@ -225,6 +225,9 @@ func TestUnsupportedSchemaAndInsecureStateFailClosed(t *testing.T) {
 	}
 
 	// Top-level unknown schema_version fails closed.
+	if err := os.WriteFile(filepath.Join(stateDir, "personal", ".lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	projFile := filepath.Join(regDir, "projects.json")
 	if err := os.WriteFile(projFile, []byte(`{"schema_version":99,"projects":[]}`), 0o600); err != nil {
 		t.Fatalf("write bad schema: %v", err)
@@ -691,11 +694,116 @@ func TestInspectScopeReadOnlyChecksStateDirAndRootHealth(t *testing.T) {
 		t.Fatalf("expected 1 unhealthy root after move, got %v", insp.UnhealthyRoots)
 	}
 
-	// Permissive stateDir (0755) fails with ErrInsecurePermissions.
-	if err := os.Chmod(stateDir, 0o755); err != nil {
+	// Permissive stateDir (0755) and restrictive-non-0700 (0500) fail with ErrInsecurePermissions.
+	for _, badMode := range []os.FileMode{0o755, 0o500} {
+		if err := os.Chmod(stateDir, badMode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.InspectScopeReadOnly(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("expected ErrInsecurePermissions for %04o stateDir, got %v", badMode, err)
+		}
+		if _, err := store.ListProjects(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("expected ErrInsecurePermissions on ListProjects for %04o stateDir, got %v", badMode, err)
+		}
+	}
+	if err := os.Chmod(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+
+	// Populated scope missing .lock must fail closed on read-only operations.
+	lockPath := filepath.Join(stateDir, "personal", ".lock")
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ListProjects(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("populated scope missing .lock ListProjects = %v, want ErrInsecurePermissions", err)
+	}
+	if _, err := store.ListConfigRoots(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("populated scope missing .lock ListConfigRoots = %v, want ErrInsecurePermissions", err)
+	}
 	if _, err := store.InspectScopeReadOnly(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
-		t.Fatalf("expected ErrInsecurePermissions for 0755 stateDir, got %v", err)
+		t.Fatalf("populated scope missing .lock InspectScopeReadOnly = %v, want ErrInsecurePermissions", err)
+	}
+}
+
+func TestHardlinkedLocksAndConfigDriftDoctorChecks(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Registered directory replaced by regular file at same path flags UnhealthyRoots.
+	cfgDir := filepath.Join(base, "dir-to-file")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddConfigRoot(AddConfigRootInput{
+		Scope:   ScopePersonal,
+		Tool:    "codex-cli",
+		Surface: SurfaceWSLCLI,
+		Path:    cfgDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(cfgDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgDir, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Present optional symlink changing target flags UnhealthyRoots.
+	optTarget1 := filepath.Join(base, "opt-target-1")
+	optTarget2 := filepath.Join(base, "opt-target-2")
+	if err := os.MkdirAll(optTarget1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(optTarget2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	optSym := filepath.Join(base, "opt-sym")
+	if err := os.Symlink(optTarget1, optSym); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddConfigRoot(AddConfigRootInput{
+		Scope:    ScopePersonal,
+		Tool:     "kiro-cli",
+		Surface:  SurfaceWSLCLI,
+		Path:     optSym,
+		Optional: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(optSym); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(optTarget2, optSym); err != nil {
+		t.Fatal(err)
+	}
+
+	insp, err := store.InspectScopeReadOnly(ScopePersonal)
+	if err != nil {
+		t.Fatalf("InspectScopeReadOnly: %v", err)
+	}
+	if len(insp.UnhealthyRoots) != 2 {
+		t.Fatalf("expected 2 unhealthy roots (kind drift + optional symlink drift), got %d: %v", len(insp.UnhealthyRoots), insp.UnhealthyRoots)
+	}
+
+	// 3. Hardlinked personal/.lock and work/.lock must be rejected.
+	workLock := filepath.Join(stateDir, "work", ".lock")
+	_ = os.Remove(workLock)
+	if err := os.Link(filepath.Join(stateDir, "personal", ".lock"), workLock); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := initGitRepo(t, filepath.Join(base, "hardlink-repo"))
+	if _, err := store.AddProject(AddProjectInput{
+		Scope:         ScopeWork,
+		Name:          "hardlink-proj",
+		RepoPath:      repoDir,
+		AllowedAgents: []string{"codex-cli"},
+	}); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("hardlinked locks error = %v, want ErrInsecurePermissions", err)
 	}
 }

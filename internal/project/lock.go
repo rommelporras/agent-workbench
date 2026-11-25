@@ -1,6 +1,8 @@
 package project
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,98 +18,137 @@ const (
 )
 
 type scopeLock struct {
-	file *os.File
+	stateDir *os.File
+	scopeDir *os.File
+	regDir   *os.File
+	lockFile *os.File
+	lockDev  uint64
+	lockIno  uint64
 }
 
 func (l *scopeLock) release() {
-	if l == nil || l.file == nil {
+	if l == nil {
 		return
 	}
-	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
-	_ = l.file.Close()
-	l.file = nil
+	if l.lockFile != nil {
+		_ = syscall.Flock(int(l.lockFile.Fd()), syscall.LOCK_UN)
+		_ = l.lockFile.Close()
+		l.lockFile = nil
+	}
+	if l.regDir != nil {
+		_ = l.regDir.Close()
+		l.regDir = nil
+	}
+	if l.scopeDir != nil {
+		_ = l.scopeDir.Close()
+		l.scopeDir = nil
+	}
+	if l.stateDir != nil {
+		_ = l.stateDir.Close()
+		l.stateDir = nil
+	}
 }
 
-func openDirNoFollow(dir string) (*os.File, os.FileInfo, error) {
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+func openDirNoFollow(dir string) (*os.File, syscall.Stat_t, error) {
+	var st syscall.Stat_t
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, nil, err
+		return nil, st, err
 	}
-	info, err := f.Stat()
-	if err != nil {
+	f := os.NewFile(uintptr(fd), dir)
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
 		_ = f.Close()
-		return nil, nil, err
+		return nil, st, err
 	}
-	if !info.IsDir() {
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("%w: %s is not a directory", ErrInsecurePermissions, dir)
+		return nil, st, fmt.Errorf("%w: %s is not a directory", ErrInsecurePermissions, dir)
 	}
-	return f, info, nil
+	return f, st, nil
 }
 
-func ensurePrivateDir(dir string) error {
+func openDirAt(parentFD int, name string) (*os.File, syscall.Stat_t, error) {
+	var st syscall.Stat_t
+	fd, err := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, st, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		_ = f.Close()
+		return nil, st, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		_ = f.Close()
+		return nil, st, fmt.Errorf("%w: %s is not a directory", ErrInsecurePermissions, name)
+	}
+	return f, st, nil
+}
+
+func ensureAndOpenDir(dir string) (*os.File, error) {
 	f, _, err := openDirNoFollow(dir)
 	if err == nil {
-		defer f.Close()
 		if err := f.Chmod(dirPerm); err != nil {
-			return fmt.Errorf("%w: chmod %s: %v", ErrInsecurePermissions, dir, err)
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: chmod %s: %v", ErrInsecurePermissions, dir, err)
 		}
-		return nil
+		return f, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
-			return fmt.Errorf("%w: directory %s must not be a symlink: %v", ErrInsecurePermissions, dir, err)
+			return nil, fmt.Errorf("%w: directory %s must not be a symlink: %v", ErrInsecurePermissions, dir, err)
 		}
-		return fmt.Errorf("open dir %s: %w", dir, err)
+		return nil, fmt.Errorf("open dir %s: %w", dir, err)
 	}
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
-		return fmt.Errorf("create dir %s: %w", dir, err)
+		return nil, fmt.Errorf("create dir %s: %w", dir, err)
 	}
 	f, _, err = openDirNoFollow(dir)
 	if err != nil {
-		return fmt.Errorf("%w: reopen dir %s: %v", ErrInsecurePermissions, dir, err)
+		return nil, fmt.Errorf("%w: reopen dir %s: %v", ErrInsecurePermissions, dir, err)
 	}
-	defer f.Close()
 	if err := f.Chmod(dirPerm); err != nil {
-		return fmt.Errorf("%w: chmod %s: %v", ErrInsecurePermissions, dir, err)
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: chmod %s: %v", ErrInsecurePermissions, dir, err)
+	}
+	return f, nil
+}
+
+func ensureAndOpenDirAt(parentFD int, name string) (*os.File, error) {
+	if err := syscall.Mkdirat(parentFD, name, uint32(dirPerm)); err != nil && !errors.Is(err, os.ErrExist) && !errors.Is(err, syscall.EEXIST) {
+		return nil, fmt.Errorf("mkdirat %s: %w", name, err)
+	}
+	f, _, err := openDirAt(parentFD, name)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, fmt.Errorf("%w: directory %s must not be a symlink: %v", ErrInsecurePermissions, name, err)
+		}
+		return nil, fmt.Errorf("openat dir %s: %w", name, err)
+	}
+	if err := f.Chmod(dirPerm); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: chmod %s: %v", ErrInsecurePermissions, name, err)
+	}
+	return f, nil
+}
+
+func verifyExactDirPerm(st syscall.Stat_t, label string) error {
+	mode := os.FileMode(st.Mode) & 0o777
+	if mode != dirPerm {
+		return fmt.Errorf("%w: %s has mode %04o, want %04o", ErrInsecurePermissions, label, mode, dirPerm)
 	}
 	return nil
 }
 
-func verifyPrivateDirReadOnly(dir string) (bool, error) {
-	f, info, err := openDirNoFollow(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
-			return false, fmt.Errorf("%w: %s must not be a symlink: %v", ErrInsecurePermissions, dir, err)
-		}
-		return false, fmt.Errorf("open dir %s: %w", dir, err)
+func verifyExactFilePerm(st syscall.Stat_t, label string) error {
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return fmt.Errorf("%w: %s must be a regular file", ErrInsecurePermissions, label)
 	}
-	_ = f.Close()
-	if info.Mode().Perm()&0o077 != 0 {
-		return false, fmt.Errorf("%w: %s has mode %o", ErrInsecurePermissions, dir, info.Mode().Perm())
+	mode := os.FileMode(st.Mode) & 0o777
+	if mode != filePerm {
+		return fmt.Errorf("%w: %s has mode %04o, want %04o", ErrInsecurePermissions, label, mode, filePerm)
 	}
-	return true, nil
-}
-
-func ensureScopeDirs(stateDir string, scope Scope) (string, string, error) {
-	if !ValidScope(scope) {
-		return "", "", fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
-	}
-	if err := ensurePrivateDir(stateDir); err != nil {
-		return "", "", err
-	}
-	scopeDir := filepath.Join(stateDir, string(scope))
-	if err := ensurePrivateDir(scopeDir); err != nil {
-		return "", "", err
-	}
-	registryDir := filepath.Join(scopeDir, registryDirName)
-	if err := ensurePrivateDir(registryDir); err != nil {
-		return "", "", err
-	}
-	return scopeDir, registryDir, nil
+	return nil
 }
 
 func flockRetry(f *os.File, how int, pathLabel string) error {
@@ -124,52 +165,103 @@ func flockRetry(f *os.File, how int, pathLabel string) error {
 }
 
 func lockScope(stateDir string, scope Scope) (*scopeLock, error) {
-	scopeDir, _, err := ensureScopeDirs(stateDir, scope)
+	return lockScopeExcluding(stateDir, scope, nil)
+}
+
+func lockScopeExcluding(stateDir string, scope Scope, forbidDevIno *[2]uint64) (*scopeLock, error) {
+	if !ValidScope(scope) {
+		return nil, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
+	}
+	stateF, err := ensureAndOpenDir(stateDir)
 	if err != nil {
 		return nil, err
 	}
-	root, err := os.OpenRoot(scopeDir)
+	scopeF, err := ensureAndOpenDirAt(int(stateF.Fd()), string(scope))
 	if err != nil {
-		return nil, fmt.Errorf("open scope root %s: %w", scopeDir, err)
+		_ = stateF.Close()
+		return nil, err
 	}
-	defer root.Close()
+	regF, err := ensureAndOpenDirAt(int(scopeF.Fd()), registryDirName)
+	if err != nil {
+		_ = scopeF.Close()
+		_ = stateF.Close()
+		return nil, err
+	}
 
-	f, err := root.OpenFile(".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, filePerm)
+	fd, err := syscall.Openat(int(scopeF.Fd()), ".lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, uint32(filePerm))
 	if err != nil {
-		return nil, fmt.Errorf("open lock file %s/.lock: %w", scopeDir, err)
+		_ = regF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%w: lock file must not be a symlink", ErrInsecurePermissions)
+		}
+		return nil, fmt.Errorf("open lock file %s/.lock: %w", scope, err)
 	}
-	st, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("stat lock file: %w", err)
+	lockF := os.NewFile(uintptr(fd), ".lock")
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(lockF.Fd()), &st); err != nil {
+		_ = lockF.Close()
+		_ = regF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
+		return nil, fmt.Errorf("fstat lock file: %w", err)
 	}
-	if !st.Mode().IsRegular() {
-		_ = f.Close()
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = lockF.Close()
+		_ = regF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
 		return nil, fmt.Errorf("%w: lock file must be a regular file", ErrInsecurePermissions)
 	}
-	if err := f.Chmod(filePerm); err != nil {
-		_ = f.Close()
+	if forbidDevIno != nil && uint64(st.Dev) == forbidDevIno[0] && uint64(st.Ino) == forbidDevIno[1] {
+		_ = lockF.Close()
+		_ = regF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
+		return nil, fmt.Errorf("%w: personal and work lock files must be distinct", ErrInsecurePermissions)
+	}
+	if err := lockF.Chmod(filePerm); err != nil {
+		_ = lockF.Close()
+		_ = regF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
 		return nil, fmt.Errorf("%w: chmod lock file: %v", ErrInsecurePermissions, err)
 	}
-	if err := flockRetry(f, syscall.LOCK_EX, filepath.Join(scopeDir, ".lock")); err != nil {
-		_ = f.Close()
+	if err := flockRetry(lockF, syscall.LOCK_EX, filepath.Join(string(scope), ".lock")); err != nil {
+		_ = lockF.Close()
+		_ = regF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
 		return nil, err
 	}
-	return &scopeLock{file: f}, nil
+	return &scopeLock{
+		stateDir: stateF,
+		scopeDir: scopeF,
+		regDir:   regF,
+		lockFile: lockF,
+		lockDev:  uint64(st.Dev),
+		lockIno:  uint64(st.Ino),
+	}, nil
 }
 
 // lockBothScopes acquires personal then work lock in canonical order to avoid AB-BA deadlocks.
-func lockBothScopes(stateDir string) (func(), error) {
-	personalLock, err := lockScope(stateDir, ScopePersonal)
+func lockBothScopes(stateDir string) (map[Scope]*scopeLock, func(), error) {
+	personalLock, err := lockScopeExcluding(stateDir, ScopePersonal, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	workLock, err := lockScope(stateDir, ScopeWork)
+	forbid := [2]uint64{personalLock.lockDev, personalLock.lockIno}
+	workLock, err := lockScopeExcluding(stateDir, ScopeWork, &forbid)
 	if err != nil {
 		personalLock.release()
-		return nil, err
+		return nil, nil, err
 	}
-	return func() {
+	locks := map[Scope]*scopeLock{
+		ScopePersonal: personalLock,
+		ScopeWork:     workLock,
+	}
+	return locks, func() {
 		workLock.release()
 		personalLock.release()
 	}, nil
@@ -179,53 +271,137 @@ func lockScopeReadOnly(stateDir string, scope Scope) (*scopeLock, bool, error) {
 	if !ValidScope(scope) {
 		return nil, false, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
 	}
-	stateExists, err := verifyPrivateDirReadOnly(stateDir)
-	if err != nil || !stateExists {
-		return nil, false, err
-	}
-	scopeDir := filepath.Join(stateDir, string(scope))
-	scopeExists, err := verifyPrivateDirReadOnly(scopeDir)
-	if err != nil || !scopeExists {
-		return nil, false, err
-	}
-	root, err := os.OpenRoot(scopeDir)
-	if err != nil {
-		return nil, false, fmt.Errorf("open scope root %s: %w", scopeDir, err)
-	}
-	defer root.Close()
-
-	f, err := root.OpenFile(".lock", os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	stateF, stateSt, err := openDirNoFollow(stateDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, true, nil
+			return nil, false, nil
 		}
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, false, fmt.Errorf("%w: %s must not be a symlink: %v", ErrInsecurePermissions, stateDir, err)
+		}
+		return nil, false, fmt.Errorf("open dir %s: %w", stateDir, err)
+	}
+	if err := verifyExactDirPerm(stateSt, stateDir); err != nil {
+		_ = stateF.Close()
+		return nil, false, err
+	}
+
+	scopeF, scopeSt, err := openDirAt(int(stateF.Fd()), string(scope))
+	if err != nil {
+		_ = stateF.Close()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, false, fmt.Errorf("%w: scope %s must not be a symlink: %v", ErrInsecurePermissions, scope, err)
+		}
+		return nil, false, fmt.Errorf("open scope %s: %w", scope, err)
+	}
+	if err := verifyExactDirPerm(scopeSt, string(scope)); err != nil {
+		_ = scopeF.Close()
+		_ = stateF.Close()
+		return nil, false, err
+	}
+
+	fd, err := syscall.Openat(int(scopeF.Fd()), ".lock", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// Treat an uninitialized/empty scope as empty; fail closed if registry already has files.
+			regF, regSt, regErr := openDirAt(int(scopeF.Fd()), registryDirName)
+			if regErr != nil {
+				_ = scopeF.Close()
+				_ = stateF.Close()
+				if errors.Is(regErr, os.ErrNotExist) {
+					return nil, false, nil
+				}
+				if errors.Is(regErr, syscall.ELOOP) || errors.Is(regErr, syscall.ENOTDIR) {
+					return nil, false, fmt.Errorf("%w: registry dir must not be a symlink: %v", ErrInsecurePermissions, regErr)
+				}
+				return nil, false, fmt.Errorf("open registry dir: %w", regErr)
+			}
+			if permErr := verifyExactDirPerm(regSt, registryDirName); permErr != nil {
+				_ = regF.Close()
+				_ = scopeF.Close()
+				_ = stateF.Close()
+				return nil, false, permErr
+			}
+			names, readErr := regF.Readdirnames(1)
+			_ = regF.Close()
+			_ = scopeF.Close()
+			_ = stateF.Close()
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return nil, false, fmt.Errorf("read registry dir: %w", readErr)
+			}
+			if len(names) > 0 {
+				return nil, false, fmt.Errorf("%w: populated %s scope is missing .lock file", ErrInsecurePermissions, scope)
+			}
+			return nil, false, nil
+		}
+		_ = scopeF.Close()
+		_ = stateF.Close()
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, false, fmt.Errorf("%w: lock file must not be a symlink", ErrInsecurePermissions)
 		}
 		return nil, false, fmt.Errorf("open lock file: %w", err)
 	}
-	st, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, false, fmt.Errorf("stat lock file: %w", err)
+
+	lockF := os.NewFile(uintptr(fd), ".lock")
+	var lockSt syscall.Stat_t
+	if err := syscall.Fstat(int(lockF.Fd()), &lockSt); err != nil {
+		_ = lockF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
+		return nil, false, fmt.Errorf("fstat lock file: %w", err)
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 {
-		_ = f.Close()
-		return nil, false, fmt.Errorf("%w: lock file has insecure type or mode %o", ErrInsecurePermissions, st.Mode().Perm())
-	}
-	if err := flockRetry(f, syscall.LOCK_SH, filepath.Join(scopeDir, ".lock")); err != nil {
-		_ = f.Close()
+	if err := verifyExactFilePerm(lockSt, ".lock"); err != nil {
+		_ = lockF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
 		return nil, false, err
 	}
-	return &scopeLock{file: f}, true, nil
+	if err := flockRetry(lockF, syscall.LOCK_SH, filepath.Join(string(scope), ".lock")); err != nil {
+		_ = lockF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
+		return nil, false, err
+	}
+
+	regF, regSt, regErr := openDirAt(int(scopeF.Fd()), registryDirName)
+	if regErr != nil {
+		if !errors.Is(regErr, os.ErrNotExist) {
+			_ = lockF.Close()
+			_ = scopeF.Close()
+			_ = stateF.Close()
+			if errors.Is(regErr, syscall.ELOOP) || errors.Is(regErr, syscall.ENOTDIR) {
+				return nil, false, fmt.Errorf("%w: registry dir must not be a symlink: %v", ErrInsecurePermissions, regErr)
+			}
+			return nil, false, fmt.Errorf("open registry dir: %w", regErr)
+		}
+		regF = nil
+	} else if permErr := verifyExactDirPerm(regSt, registryDirName); permErr != nil {
+		_ = regF.Close()
+		_ = lockF.Close()
+		_ = scopeF.Close()
+		_ = stateF.Close()
+		return nil, false, permErr
+	}
+
+	return &scopeLock{
+		stateDir: stateF,
+		scopeDir: scopeF,
+		regDir:   regF,
+		lockFile: lockF,
+		lockDev:  uint64(lockSt.Dev),
+		lockIno:  uint64(lockSt.Ino),
+	}, true, nil
 }
 
-func lockSelectedScopesReadOnly(stateDir string, selected []Scope) (func(), map[Scope]bool, error) {
-	existsMap := make(map[Scope]bool, len(selected))
-	var locks []*scopeLock
+func lockSelectedScopesReadOnly(stateDir string, selected []Scope) (map[Scope]*scopeLock, func(), error) {
+	locksMap := make(map[Scope]*scopeLock, len(selected))
+	var ordered []*scopeLock
 	releaseAll := func() {
-		for i := len(locks) - 1; i >= 0; i-- {
-			locks[i].release()
+		for i := len(ordered) - 1; i >= 0; i-- {
+			ordered[i].release()
 		}
 	}
 	for _, sc := range selected {
@@ -234,78 +410,70 @@ func lockSelectedScopesReadOnly(stateDir string, selected []Scope) (func(), map[
 			releaseAll()
 			return nil, nil, err
 		}
-		existsMap[sc] = exists
-		if lk != nil {
-			locks = append(locks, lk)
+		if exists && lk != nil {
+			locksMap[sc] = lk
+			ordered = append(ordered, lk)
 		}
 	}
-	return releaseAll, existsMap, nil
+	if pLk, pOK := locksMap[ScopePersonal]; pOK {
+		if wLk, wOK := locksMap[ScopeWork]; wOK {
+			if pLk.lockDev == wLk.lockDev && pLk.lockIno == wLk.lockIno {
+				releaseAll()
+				return nil, nil, fmt.Errorf("%w: personal and work lock files must be distinct", ErrInsecurePermissions)
+			}
+		}
+	}
+	return locksMap, releaseAll, nil
 }
 
 type schemaHeader struct {
 	SchemaVersion int `json:"schema_version"`
 }
 
-func readJSONFile[T any](path string, defaultVal T, validateRecords func(T) error) (T, error) {
-	dir := filepath.Dir(path)
-	base := filepath.Base(path)
-
-	dirExists, err := verifyPrivateDirReadOnly(dir)
-	if err != nil {
-		return defaultVal, err
-	}
-	if !dirExists {
+func readJSONFileAt[T any](regDir *os.File, fileName string, defaultVal T, validateRecords func(T) error) (T, error) {
+	if regDir == nil {
 		return defaultVal, nil
 	}
-
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return defaultVal, fmt.Errorf("open dir %s: %w", dir, err)
-	}
-	defer root.Close()
-
-	f, err := root.OpenFile(base, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Openat(int(regDir.Fd()), fileName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return defaultVal, nil
 		}
 		if errors.Is(err, syscall.ELOOP) {
-			return defaultVal, fmt.Errorf("%w: store file %s must not be a symlink", ErrInsecurePermissions, base)
+			return defaultVal, fmt.Errorf("%w: store file %s must not be a symlink", ErrInsecurePermissions, fileName)
 		}
-		return defaultVal, fmt.Errorf("open %s: %w", base, err)
+		return defaultVal, fmt.Errorf("open %s: %w", fileName, err)
 	}
+	f := os.NewFile(uintptr(fd), fileName)
 	defer f.Close()
 
-	info, err := f.Stat()
-	if err != nil {
-		return defaultVal, fmt.Errorf("stat %s: %w", base, err)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		return defaultVal, fmt.Errorf("fstat %s: %w", fileName, err)
 	}
-	if !info.Mode().IsRegular() {
-		return defaultVal, fmt.Errorf("%w: store file %s must be a regular file", ErrInsecurePermissions, base)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return defaultVal, fmt.Errorf("%w: store file %s has permissive mode %o", ErrInsecurePermissions, base, info.Mode().Perm())
+	if err := verifyExactFilePerm(st, fileName); err != nil {
+		return defaultVal, err
 	}
 
 	data, err := io.ReadAll(f)
 	if err != nil {
-		return defaultVal, fmt.Errorf("read %s: %w", base, err)
+		return defaultVal, fmt.Errorf("read %s: %w", fileName, err)
 	}
 	if len(data) == 0 {
-		return defaultVal, fmt.Errorf("%w: empty store file %s", ErrUnsupportedSchema, base)
+		return defaultVal, fmt.Errorf("%w: empty store file %s", ErrUnsupportedSchema, fileName)
 	}
 
 	var hdr schemaHeader
 	if err := json.Unmarshal(data, &hdr); err != nil {
-		return defaultVal, fmt.Errorf("%w: decode schema header in %s: %v", ErrUnsupportedSchema, base, err)
+		return defaultVal, fmt.Errorf("%w: decode schema header in %s: %v", ErrUnsupportedSchema, fileName, err)
 	}
 	if hdr.SchemaVersion != SchemaVersion {
-		return defaultVal, fmt.Errorf("%w: got schema_version=%d in %s, want %d", ErrUnsupportedSchema, hdr.SchemaVersion, base, SchemaVersion)
+		return defaultVal, fmt.Errorf("%w: got schema_version=%d in %s, want %d", ErrUnsupportedSchema, hdr.SchemaVersion, fileName, SchemaVersion)
 	}
 
 	var out T
 	if err := json.Unmarshal(data, &out); err != nil {
-		return defaultVal, fmt.Errorf("decode %s: %w", base, err)
+		return defaultVal, fmt.Errorf("decode %s: %w", fileName, err)
 	}
 	if validateRecords != nil {
 		if err := validateRecords(out); err != nil {
@@ -315,26 +483,32 @@ func readJSONFile[T any](path string, defaultVal T, validateRecords func(T) erro
 	return out, nil
 }
 
-func writeJSONAtomic(path string, v any) error {
-	dir := filepath.Dir(path)
-	if err := ensurePrivateDir(dir); err != nil {
-		return err
+func writeJSONAtomicAt(regDir *os.File, fileName string, v any) error {
+	if regDir == nil {
+		return fmt.Errorf("registry directory descriptor is nil")
 	}
 	payload, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal %s: %w", filepath.Base(path), err)
+		return fmt.Errorf("marshal %s: %w", fileName, err)
 	}
 	payload = append(payload, '\n')
 
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
+	var randBytes [8]byte
+	if _, err := rand.Read(randBytes[:]); err != nil {
+		return fmt.Errorf("generate temp name: %w", err)
 	}
-	tmpName := tmp.Name()
+	tmpName := ".tmp-" + hex.EncodeToString(randBytes[:])
+	regFD := int(regDir.Fd())
+
+	fd, err := syscall.Openat(regFD, tmpName, syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, uint32(filePerm))
+	if err != nil {
+		return fmt.Errorf("create temp file %s: %w", tmpName, err)
+	}
+	tmp := os.NewFile(uintptr(fd), tmpName)
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpName)
+			_ = syscall.Unlinkat(regFD, tmpName)
 		}
 	}()
 
@@ -353,21 +527,13 @@ func writeJSONAtomic(path string, v any) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename %s: %w", filepath.Base(path), err)
+	if err := syscall.Renameat(regFD, tmpName, regFD, fileName); err != nil {
+		return fmt.Errorf("rename %s: %w", fileName, err)
 	}
 	cleanup = false
 
-	d, _, err := openDirNoFollow(dir)
-	if err != nil {
-		return fmt.Errorf("%w: %s renamed, inspect revision before retrying: %v", ErrDurabilityUncertain, filepath.Base(path), err)
-	}
-	if err := d.Sync(); err != nil {
-		_ = d.Close()
-		return fmt.Errorf("%w: %s renamed, inspect revision before retrying: %v", ErrDurabilityUncertain, filepath.Base(path), err)
-	}
-	if err := d.Close(); err != nil {
-		return fmt.Errorf("%w: %s renamed, inspect revision before retrying: %v", ErrDurabilityUncertain, filepath.Base(path), err)
+	if err := regDir.Sync(); err != nil {
+		return fmt.Errorf("%w: %s renamed, inspect revision before retrying: %v", ErrDurabilityUncertain, fileName, err)
 	}
 	return nil
 }

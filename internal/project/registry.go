@@ -201,21 +201,24 @@ func (s *Store) AddProject(input AddProjectInput) (Project, error) {
 		return Project{}, err
 	}
 
-	unlock, err := lockBothScopes(s.stateDir)
+	locks, unlock, err := lockBothScopes(s.stateDir)
 	if err != nil {
 		return Project{}, err
 	}
 	defer unlock()
 
-	targetStore, err := s.readProjectsUnlocked(input.Scope)
+	targetReg := locks[input.Scope].regDir
+	otherReg := locks[OtherScope(input.Scope)].regDir
+
+	targetStore, err := s.readProjectsAt(targetReg, input.Scope)
 	if err != nil {
 		return Project{}, err
 	}
-	otherProjects, err := s.readProjectsUnlocked(OtherScope(input.Scope))
+	otherProjects, err := s.readProjectsAt(otherReg, OtherScope(input.Scope))
 	if err != nil {
 		return Project{}, err
 	}
-	otherConfigs, err := s.readConfigRootsUnlocked(OtherScope(input.Scope))
+	otherConfigs, err := s.readConfigRootsAt(otherReg, OtherScope(input.Scope))
 	if err != nil {
 		return Project{}, err
 	}
@@ -229,7 +232,7 @@ func (s *Store) AddProject(input AddProjectInput) (Project, error) {
 		}
 	}
 
-	configIDs, err := s.validateConfigRootIDsUnlocked(input.Scope, input.ConfigRootIDs)
+	configIDs, err := s.validateConfigRootIDsAt(targetReg, input.Scope, input.ConfigRootIDs)
 	if err != nil {
 		return Project{}, err
 	}
@@ -255,7 +258,7 @@ func (s *Store) AddProject(input AddProjectInput) (Project, error) {
 		UpdatedAt:             now,
 	}
 	targetStore.Projects = append(targetStore.Projects, proj)
-	if err := writeJSONAtomic(s.storePath(input.Scope, projectsFileName), targetStore); err != nil {
+	if err := writeJSONAtomicAt(targetReg, projectsFileName, targetStore); err != nil {
 		return Project{}, err
 	}
 	return proj, nil
@@ -267,7 +270,7 @@ func (s *Store) ListProjects(scopes ...Scope) ([]Project, error) {
 	if err != nil {
 		return nil, err
 	}
-	unlock, existsMap, err := lockSelectedScopesReadOnly(s.stateDir, selected)
+	locks, unlock, err := lockSelectedScopesReadOnly(s.stateDir, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -275,10 +278,11 @@ func (s *Store) ListProjects(scopes ...Scope) ([]Project, error) {
 
 	var out []Project
 	for _, sc := range selected {
-		if !existsMap[sc] {
+		lk := locks[sc]
+		if lk == nil {
 			continue
 		}
-		st, err := s.readProjectsUnlocked(sc)
+		st, err := s.readProjectsAt(lk.regDir, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -302,17 +306,18 @@ func (s *Store) GetProject(id string, scopes ...Scope) (Project, error) {
 	if err != nil {
 		return Project{}, err
 	}
-	unlock, existsMap, err := lockSelectedScopesReadOnly(s.stateDir, selected)
+	locks, unlock, err := lockSelectedScopesReadOnly(s.stateDir, selected)
 	if err != nil {
 		return Project{}, err
 	}
 	defer unlock()
 
 	for _, sc := range selected {
-		if !existsMap[sc] {
+		lk := locks[sc]
+		if lk == nil {
 			continue
 		}
-		st, err := s.readProjectsUnlocked(sc)
+		st, err := s.readProjectsAt(lk.regDir, sc)
 		if err != nil {
 			return Project{}, err
 		}
@@ -341,14 +346,17 @@ func (s *Store) RebindProject(input RebindProjectInput) (Project, error) {
 		return Project{}, err
 	}
 
-	unlock, err := lockBothScopes(s.stateDir)
+	locks, unlock, err := lockBothScopes(s.stateDir)
 	if err != nil {
 		return Project{}, err
 	}
 	defer unlock()
 
 	for _, sc := range AllScopes() {
-		targetStore, err := s.readProjectsUnlocked(sc)
+		targetReg := locks[sc].regDir
+		otherReg := locks[OtherScope(sc)].regDir
+
+		targetStore, err := s.readProjectsAt(targetReg, sc)
 		if err != nil {
 			return Project{}, err
 		}
@@ -368,11 +376,11 @@ func (s *Store) RebindProject(input RebindProjectInput) (Project, error) {
 			return Project{}, fmt.Errorf("%w: expected revision %d, actual %d", ErrConflict, input.ExpectedRevision, proj.RegistrationRevision)
 		}
 
-		otherProjects, err := s.readProjectsUnlocked(OtherScope(sc))
+		otherProjects, err := s.readProjectsAt(otherReg, OtherScope(sc))
 		if err != nil {
 			return Project{}, err
 		}
-		otherConfigs, err := s.readConfigRootsUnlocked(OtherScope(sc))
+		otherConfigs, err := s.readConfigRootsAt(otherReg, OtherScope(sc))
 		if err != nil {
 			return Project{}, err
 		}
@@ -390,7 +398,7 @@ func (s *Store) RebindProject(input RebindProjectInput) (Project, error) {
 		proj.RegistrationRevision++
 		proj.UpdatedAt = s.now()
 		targetStore.Projects[idx] = proj
-		if err := writeJSONAtomic(s.storePath(sc, projectsFileName), targetStore); err != nil {
+		if err := writeJSONAtomicAt(targetReg, projectsFileName, targetStore); err != nil {
 			return Project{}, err
 		}
 		return proj, nil
@@ -423,21 +431,24 @@ func (s *Store) AddConfigRoot(input AddConfigRootInput) (ConfigRoot, error) {
 		return ConfigRoot{}, err
 	}
 
-	unlock, err := lockBothScopes(s.stateDir)
+	locks, unlock, err := lockBothScopes(s.stateDir)
 	if err != nil {
 		return ConfigRoot{}, err
 	}
 	defer unlock()
 
-	targetStore, err := s.readConfigRootsUnlocked(input.Scope)
+	targetReg := locks[input.Scope].regDir
+	otherReg := locks[OtherScope(input.Scope)].regDir
+
+	targetStore, err := s.readConfigRootsAt(targetReg, input.Scope)
 	if err != nil {
 		return ConfigRoot{}, err
 	}
-	otherConfigs, err := s.readConfigRootsUnlocked(OtherScope(input.Scope))
+	otherConfigs, err := s.readConfigRootsAt(otherReg, OtherScope(input.Scope))
 	if err != nil {
 		return ConfigRoot{}, err
 	}
-	otherProjects, err := s.readProjectsUnlocked(OtherScope(input.Scope))
+	otherProjects, err := s.readProjectsAt(otherReg, OtherScope(input.Scope))
 	if err != nil {
 		return ConfigRoot{}, err
 	}
@@ -486,7 +497,7 @@ func (s *Store) AddConfigRoot(input AddConfigRootInput) (ConfigRoot, error) {
 		UpdatedAt:            now,
 	}
 	targetStore.ConfigRoots = append(targetStore.ConfigRoots, root)
-	if err := writeJSONAtomic(s.storePath(input.Scope, configRootsFileName), targetStore); err != nil {
+	if err := writeJSONAtomicAt(targetReg, configRootsFileName, targetStore); err != nil {
 		return ConfigRoot{}, err
 	}
 	return root, nil
@@ -498,7 +509,7 @@ func (s *Store) ListConfigRoots(scopes ...Scope) ([]ConfigRoot, error) {
 	if err != nil {
 		return nil, err
 	}
-	unlock, existsMap, err := lockSelectedScopesReadOnly(s.stateDir, selected)
+	locks, unlock, err := lockSelectedScopesReadOnly(s.stateDir, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -506,10 +517,11 @@ func (s *Store) ListConfigRoots(scopes ...Scope) ([]ConfigRoot, error) {
 
 	var out []ConfigRoot
 	for _, sc := range selected {
-		if !existsMap[sc] {
+		lk := locks[sc]
+		if lk == nil {
 			continue
 		}
-		st, err := s.readConfigRootsUnlocked(sc)
+		st, err := s.readConfigRootsAt(lk.regDir, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -543,7 +555,7 @@ func (s *Store) ResolveTaskID(scope Scope, projectID, externalRef string) (TaskM
 	}
 	defer lk.release()
 
-	projStore, err := s.readProjectsUnlocked(scope)
+	projStore, err := s.readProjectsAt(lk.regDir, scope)
 	if err != nil {
 		return TaskMapping{}, err
 	}
@@ -558,7 +570,7 @@ func (s *Store) ResolveTaskID(scope Scope, projectID, externalRef string) (TaskM
 		return TaskMapping{}, fmt.Errorf("%w: project %s in scope %s", ErrNotFound, projectID, scope)
 	}
 
-	taskStore, err := s.readTasksUnlocked(scope)
+	taskStore, err := s.readTasksAt(lk.regDir)
 	if err != nil {
 		return TaskMapping{}, err
 	}
@@ -580,7 +592,7 @@ func (s *Store) ResolveTaskID(scope Scope, projectID, externalRef string) (TaskM
 		CreatedAt:     s.now(),
 	}
 	taskStore.Tasks = append(taskStore.Tasks, mapping)
-	if err := writeJSONAtomic(s.storePath(scope, tasksFileName), taskStore); err != nil {
+	if err := writeJSONAtomicAt(lk.regDir, tasksFileName, taskStore); err != nil {
 		return TaskMapping{}, err
 	}
 	return mapping, nil
@@ -598,24 +610,17 @@ func (s *Store) InspectScopeReadOnly(scope Scope) (ScopeInspection, error) {
 	if !exists {
 		return ScopeInspection{Scope: scope, Exists: false}, nil
 	}
-	if lk != nil {
-		defer lk.release()
-	}
+	defer lk.release()
 
-	regDir := filepath.Join(s.stateDir, string(scope), registryDirName)
-	if _, err := verifyPrivateDirReadOnly(regDir); err != nil {
-		return ScopeInspection{}, err
-	}
-
-	projs, err := s.readProjectsUnlocked(scope)
+	projs, err := s.readProjectsAt(lk.regDir, scope)
 	if err != nil {
 		return ScopeInspection{}, err
 	}
-	cfgs, err := s.readConfigRootsUnlocked(scope)
+	cfgs, err := s.readConfigRootsAt(lk.regDir, scope)
 	if err != nil {
 		return ScopeInspection{}, err
 	}
-	tasks, err := s.readTasksUnlocked(scope)
+	tasks, err := s.readTasksAt(lk.regDir)
 	if err != nil {
 		return ScopeInspection{}, err
 	}
@@ -633,11 +638,17 @@ func (s *Store) InspectScopeReadOnly(scope Scope) (ScopeInspection, error) {
 	}
 	for _, c := range cfgs.ConfigRoots {
 		if c.Optional {
-			continue
+			if _, lerr := os.Lstat(c.LogicalPath); errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
 		}
-		_, resolved, _, _, err := resolveConfigRootPaths(c.LogicalPath, false)
+		_, resolved, _, observedKind, err := resolveConfigRootPaths(c.LogicalPath, false)
 		if err != nil {
 			unhealthy = append(unhealthy, fmt.Sprintf("config_root %s (%s): %v", c.ID, c.LogicalPath, err))
+			continue
+		}
+		if observedKind != c.ExpectedKind {
+			unhealthy = append(unhealthy, fmt.Sprintf("config_root %s (%s): kind drifted (expected %s, got %s)", c.ID, c.LogicalPath, c.ExpectedKind, observedKind))
 			continue
 		}
 		if resolved != c.ExpectedResolvedPath {
@@ -655,8 +666,8 @@ func (s *Store) InspectScopeReadOnly(scope Scope) (ScopeInspection, error) {
 	}, nil
 }
 
-func (s *Store) readProjectsUnlocked(scope Scope) (ProjectStore, error) {
-	return readJSONFile(s.storePath(scope, projectsFileName), ProjectStore{
+func (s *Store) readProjectsAt(regDir *os.File, scope Scope) (ProjectStore, error) {
+	return readJSONFileAt(regDir, projectsFileName, ProjectStore{
 		SchemaVersion: SchemaVersion,
 		Projects:      []Project{},
 	}, func(st ProjectStore) error {
@@ -672,8 +683,8 @@ func (s *Store) readProjectsUnlocked(scope Scope) (ProjectStore, error) {
 	})
 }
 
-func (s *Store) readConfigRootsUnlocked(scope Scope) (ConfigRootStore, error) {
-	return readJSONFile(s.storePath(scope, configRootsFileName), ConfigRootStore{
+func (s *Store) readConfigRootsAt(regDir *os.File, scope Scope) (ConfigRootStore, error) {
+	return readJSONFileAt(regDir, configRootsFileName, ConfigRootStore{
 		SchemaVersion: SchemaVersion,
 		ConfigRoots:   []ConfigRoot{},
 	}, func(st ConfigRootStore) error {
@@ -689,8 +700,8 @@ func (s *Store) readConfigRootsUnlocked(scope Scope) (ConfigRootStore, error) {
 	})
 }
 
-func (s *Store) readTasksUnlocked(scope Scope) (TaskStore, error) {
-	return readJSONFile(s.storePath(scope, tasksFileName), TaskStore{
+func (s *Store) readTasksAt(regDir *os.File) (TaskStore, error) {
+	return readJSONFileAt(regDir, tasksFileName, TaskStore{
 		SchemaVersion: SchemaVersion,
 		Tasks:         []TaskMapping{},
 	}, func(st TaskStore) error {
@@ -703,11 +714,11 @@ func (s *Store) readTasksUnlocked(scope Scope) (TaskStore, error) {
 	})
 }
 
-func (s *Store) validateConfigRootIDsUnlocked(scope Scope, ids []string) ([]string, error) {
+func (s *Store) validateConfigRootIDsAt(regDir *os.File, scope Scope, ids []string) ([]string, error) {
 	if len(ids) == 0 {
 		return []string{}, nil
 	}
-	cfgStore, err := s.readConfigRootsUnlocked(scope)
+	cfgStore, err := s.readConfigRootsAt(regDir, scope)
 	if err != nil {
 		return nil, err
 	}
