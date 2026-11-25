@@ -295,7 +295,7 @@ func TestBoundsAndIncompleteCaptureFailClosed(t *testing.T) {
 		t.Fatalf("expired ctx: err=%v res=%+v", err, res)
 	}
 
-	// 5. MaxTotalReadBytes exceeded (with partial Limits preserving tighter MaxTotalReadBytes).
+	// 5. MaxTotalReadBytes exceeded across first pass (2 files * 1024 bytes > 1500).
 	if err := os.WriteFile(filepath.Join(repo, "second.txt"), []byte(strings.Repeat("y", 1024)), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +305,17 @@ func TestBoundsAndIncompleteCaptureFailClosed(t *testing.T) {
 	}
 	res, err = Inspect(context.Background(), repo, Limits{MaxTotalReadBytes: 1500})
 	if !errors.Is(err, ErrLimitExceeded) || res.CaptureComplete || res.WorktreeFingerprint != "" {
-		t.Fatalf("MaxTotalReadBytes: err=%v res=%+v", err, res)
+		t.Fatalf("MaxTotalReadBytes first pass: err=%v res=%+v", err, res)
+	}
+
+	// 5b. Shared total byte budget across first + second verification pass (2048 * 2 = 4096 bytes).
+	res, err = Inspect(context.Background(), repo, Limits{MaxFileReadBytes: 4096, MaxTotalReadBytes: 3000})
+	if !errors.Is(err, ErrLimitExceeded) || res.CaptureComplete || res.WorktreeFingerprint != "" {
+		t.Fatalf("MaxTotalReadBytes second verification pass: err=%v res=%+v", err, res)
+	}
+	resOK, errOK := Inspect(context.Background(), repo, Limits{MaxFileReadBytes: 4096, MaxTotalReadBytes: 4096})
+	if errOK != nil || !resOK.CaptureComplete || resOK.BytesRead != 4096 {
+		t.Fatalf("shared byte budget exact pass: err=%v res=%+v", errOK, resOK)
 	}
 
 	// 6. MaxTrackedFiles exceeded.
@@ -455,5 +465,90 @@ func TestProvenanceIdentityDriftCustomFilterAndFIFO(t *testing.T) {
 	fifoRes, fifoErr := Inspect(context.Background(), repo, Limits{MaxElapsed: 2 * time.Second})
 	if !errors.Is(fifoErr, ErrIncompleteCapture) || fifoRes.CaptureComplete {
 		t.Fatalf("expected immediate ErrIncompleteCapture for FIFO, got err=%v res=%+v", fifoErr, fifoRes)
+	}
+}
+
+func TestEffectiveHelperDiscoveryAndSymlinkRevalidation(t *testing.T) {
+	base := t.TempDir()
+	repo := initDeterministicRepo(t, filepath.Join(base, "effective-cfg"))
+
+	// 1. Included config file with dotted driver name.
+	incMarker := filepath.Join(base, "inc-filter-ran")
+	incCfg := filepath.Join(repo, ".git", "extra.gitconfig")
+	if err := os.WriteFile(incCfg, []byte("[filter \"inc.dotted.drv\"]\n\tclean = touch "+incMarker+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitEnv(t, repo, nil, "config", "include.path", "extra.gitconfig")
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* filter=inc.dotted.drv\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("dirty-included\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resInc, errInc := Inspect(context.Background(), repo, DefaultLimits())
+	if errInc != nil || !resInc.CaptureComplete {
+		t.Fatalf("Inspect with included dotted filter failed: err=%v res=%+v", errInc, resInc)
+	}
+	if _, err := os.Stat(incMarker); !os.IsNotExist(err) {
+		t.Fatalf("included dotted clean filter executed during Inspect")
+	}
+
+	// 2. Worktree-specific config with dotted driver name.
+	wtDir := filepath.Join(base, "wt-cfg")
+	runGitEnv(t, repo, nil, "worktree", "add", "-b", "wt-branch", wtDir)
+	runGitEnv(t, repo, nil, "config", "extensions.worktreeConfig", "true")
+	wtMarker := filepath.Join(base, "wt-filter-ran")
+	runGitEnv(t, wtDir, nil, "config", "--worktree", "filter.wt.dotted.drv.clean", "touch "+wtMarker)
+	if err := os.WriteFile(filepath.Join(wtDir, ".gitattributes"), []byte("* filter=wt.dotted.drv\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "tracked.txt"), []byte("dirty-wt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resWt, errWt := Inspect(context.Background(), wtDir, DefaultLimits())
+	if errWt != nil || !resWt.CaptureComplete {
+		t.Fatalf("Inspect with worktree dotted filter failed: err=%v res=%+v", errWt, resWt)
+	}
+	if _, err := os.Stat(wtMarker); !os.IsNotExist(err) {
+		t.Fatalf("worktree dotted clean filter executed during Inspect")
+	}
+
+	// 3. Symlink post-capture revalidation catches target change and type replacement.
+	symName := "sym-recheck"
+	symPath := filepath.Join(repo, symName)
+	if err := os.Symlink("target-1", symPath); err != nil {
+		t.Fatal(err)
+	}
+	var sharedRead int64
+	_, metas, err := hashWorkingTreeEntries(context.Background(), repo, [][]byte{[]byte(symName)}, DefaultLimits(), &sharedRead)
+	if err != nil || len(metas) != 1 || metas[0].kind != "L" {
+		t.Fatalf("hashWorkingTreeEntries symlink: err=%v metas=%+v", err, metas)
+	}
+	if err := os.Remove(symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target-2", symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyHashedEntriesUnchanged(context.Background(), repo, metas, DefaultLimits(), &sharedRead); !errors.Is(err, ErrChangedDuringCapture) {
+		t.Fatalf("expected ErrChangedDuringCapture on symlink retarget, got %v", err)
+	}
+	if err := os.Remove(symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(symPath, []byte("now-regular"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyHashedEntriesUnchanged(context.Background(), repo, metas, DefaultLimits(), &sharedRead); !errors.Is(err, ErrChangedDuringCapture) {
+		t.Fatalf("expected ErrChangedDuringCapture on symlink->file replacement, got %v", err)
+	}
+
+	// 4. Malformed config causes discoverHelperOverrides to fail closed (ErrIncompleteCapture).
+	if err := os.WriteFile(incCfg, []byte("[broken\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	discRunner := &runner{repoDir: repo, limits: DefaultLimits()}
+	if discErr := discRunner.discoverHelperOverrides(context.Background()); !errors.Is(discErr, ErrIncompleteCapture) {
+		t.Fatalf("expected ErrIncompleteCapture on malformed config in discoverHelperOverrides, got %v", discErr)
 	}
 }

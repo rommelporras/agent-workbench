@@ -57,17 +57,21 @@ type runner struct {
 }
 
 func (r *runner) discoverHelperOverrides(ctx context.Context) error {
-	out, _, err := r.runRaw(ctx, nil, "config", "--local", "--null", "--name-only", "--get-regexp", `^(filter\.|diff\.)`)
+	out, stderr, err := r.runRaw(ctx, nil, "config", "--includes", "--null", "--name-only", "--get-regexp", `^(filter\.|diff\.)`)
 	if err != nil {
-		var exitErr *exec.ExitError
-		// git config --get-regexp exits 1 when no keys match.
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && len(out) == 0 {
-			return nil
-		}
 		if errors.Is(err, ErrLimitExceeded) || errors.Is(err, ErrIncompleteCapture) {
 			return err
 		}
-		return nil
+		var exitErr *exec.ExitError
+		// git config --get-regexp exits 1 with empty output/stderr when no keys match.
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && len(out) == 0 && len(stderr) == 0 {
+			return nil
+		}
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("%w: git config helper discovery failed: %s", ErrIncompleteCapture, msg)
 	}
 	seenFilter := make(map[string]bool)
 	seenDiff := make(map[string]bool)
@@ -76,11 +80,15 @@ func (r *runner) discoverHelperOverrides(ctx context.Context) error {
 			continue
 		}
 		key := string(tok)
+		firstDot := strings.IndexByte(key, '.')
+		lastDot := strings.LastIndexByte(key, '.')
+		if firstDot <= 0 || lastDot <= firstDot+1 {
+			continue
+		}
+		drv := key[firstDot+1 : lastDot]
 		if strings.HasPrefix(key, "filter.") {
-			parts := strings.SplitN(key, ".", 3)
-			if len(parts) == 3 && parts[1] != "" && !seenFilter[parts[1]] {
-				seenFilter[parts[1]] = true
-				drv := parts[1]
+			if !seenFilter[drv] {
+				seenFilter[drv] = true
 				r.helperOverrides = append(r.helperOverrides,
 					"-c", "filter."+drv+".clean=",
 					"-c", "filter."+drv+".process=",
@@ -89,10 +97,8 @@ func (r *runner) discoverHelperOverrides(ctx context.Context) error {
 				)
 			}
 		} else if strings.HasPrefix(key, "diff.") {
-			parts := strings.SplitN(key, ".", 3)
-			if len(parts) == 3 && parts[1] != "" && !seenDiff[parts[1]] {
-				seenDiff[parts[1]] = true
-				drv := parts[1]
+			if !seenDiff[drv] {
+				seenDiff[drv] = true
 				r.helperOverrides = append(r.helperOverrides,
 					"-c", "diff."+drv+".textconv=",
 					"-c", "diff."+drv+".command=",
