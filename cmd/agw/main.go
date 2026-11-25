@@ -19,12 +19,13 @@ import (
 	"time"
 
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
 )
 
-var version = "0.1.0-m2"
+var version = "0.1.0-m3"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -43,6 +44,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runProject(args[1:], stdout, stderr)
 	case "config":
 		return runConfig(args[1:], stdout, stderr)
+	case "checkpoint":
+		return runCheckpoint(args[1:], stdout, stderr)
+	case "handoff":
+		return runHandoff(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "agw %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -59,11 +64,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 2")
+	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 3")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
 	fmt.Fprintln(w, "  agw config <list|add> [flags]")
+	fmt.Fprintln(w, "  agw checkpoint <create|notes> [flags]")
+	fmt.Fprintln(w, "  agw handoff <preview|recover> [flags]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
 	fmt.Fprintln(w, "  agw version")
 }
@@ -96,8 +103,8 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	port := fs.Int("port", security.DefaultPort, "loopback port to bind (127.0.0.1:<port>)")
-	enablePersonal := fs.Bool("enable-personal-reads", false, "enable read-only HTTP GET for personal scope (WARNING: loopback TCP has no user identity; any reachable local process can read personal metadata)")
-	enableWork := fs.Bool("enable-work-reads", false, "enable read-only HTTP GET for work scope (WARNING: loopback TCP has no user identity; any reachable local process can read work metadata)")
+	enablePersonal := fs.Bool("enable-personal-reads", false, "enable HTTP access (reads + checkpoints/handoffs) for personal scope (WARNING: loopback TCP has no user identity; any reachable local process can access enabled personal scope)")
+	enableWork := fs.Bool("enable-work-reads", false, "enable HTTP access (reads + checkpoints/handoffs) for work scope (WARNING: loopback TCP has no user identity; any reachable local process can access enabled work scope)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -541,7 +548,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "agw doctor (Milestone 2)\n")
+	fmt.Fprintf(stdout, "agw doctor (Milestone 3)\n")
 	fmt.Fprintf(stdout, "  version          : %s\n", version)
 	fmt.Fprintf(stdout, "  go runtime       : %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(stdout, "  git runtime      : %s\n", gitStatus)
@@ -551,4 +558,279 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  registry         : %s\n", registryStatus)
 	fmt.Fprintf(stdout, "  http_reads       : disabled by default (opt-in via --enable-personal-reads / --enable-work-reads)\n")
 	return exitCode
+}
+
+func loadAdvisoryNotesFlag(notesFile, notesJSON string) (*handoff.AdvisoryNotes, error) {
+	if notesFile != "" && notesJSON != "" {
+		return nil, fmt.Errorf("pass only one of --notes-file or --notes-json")
+	}
+	if notesFile == "" && notesJSON == "" {
+		return nil, nil
+	}
+	var raw []byte
+	if notesFile != "" {
+		data, err := os.ReadFile(notesFile)
+		if err != nil {
+			return nil, fmt.Errorf("read notes-file: %w", err)
+		}
+		raw = data
+	} else if notesJSON == "-" {
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, 128<<10))
+		if err != nil {
+			return nil, fmt.Errorf("read stdin notes-json: %w", err)
+		}
+		raw = data
+	} else {
+		raw = []byte(notesJSON)
+	}
+
+	var notes handoff.AdvisoryNotes
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&notes); err != nil {
+		return nil, fmt.Errorf("invalid advisory notes JSON: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("trailing data in advisory notes JSON")
+	}
+	if err := notes.Validate(); err != nil {
+		return nil, err
+	}
+	return &notes, nil
+}
+
+func runCheckpoint(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: agw checkpoint <create|notes> [flags]")
+		return 2
+	}
+	switch args[0] {
+	case "create":
+		return runCheckpointCreate(args[1:], stdout, stderr)
+	case "notes":
+		return runCheckpointNotes(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown checkpoint subcommand %q\n", args[0])
+		return 2
+	}
+}
+
+func runCheckpointCreate(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("checkpoint create", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	projID := fs.String("project", "", "registered project id (proj_...)")
+	taskRef := fs.String("task", "", "external task reference (e.g. PROJ-123)")
+	notesFile := fs.String("notes-file", "", "path to JSON file with advisory notes")
+	notesJSON := fs.String("notes-json", "", "advisory notes JSON (or - for stdin)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	notes, err := loadAdvisoryNotesFlag(*notesFile, *notesJSON)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	svc, err := handoff.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	chk, err := svc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID:     *projID,
+		TaskRef:       *taskRef,
+		AdvisoryNotes: notes,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(chk)
+		return 0
+	}
+	fmt.Fprintf(stdout, "checkpoint %s (project=%s, task=%s, complete=%t, head=%s)\n",
+		chk.ID, chk.ProjectID, chk.TaskID, chk.CaptureComplete, chk.GitState.Head)
+	return 0
+}
+
+func runCheckpointNotes(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("checkpoint notes", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	chkID := fs.String("id", "", "checkpoint id (chk_...)")
+	expectedRev := fs.Int("expected-revision", 0, "expected current notes_revision")
+	notesFile := fs.String("notes-file", "", "path to JSON file with advisory notes")
+	notesJSON := fs.String("notes-json", "", "advisory notes JSON (or - for stdin)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	notes, err := loadAdvisoryNotesFlag(*notesFile, *notesJSON)
+	if err != nil || notes == nil {
+		if err == nil {
+			err = fmt.Errorf("--notes-file or --notes-json is required")
+		}
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	svc, err := handoff.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	chk, err := svc.UpdateCheckpointNotes(handoff.UpdateNotesInput{
+		CheckpointID:          *chkID,
+		ExpectedNotesRevision: *expectedRev,
+		AdvisoryNotes:         *notes,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(chk)
+		return 0
+	}
+	rev := 0
+	if chk.Notes != nil {
+		rev = chk.Notes.NotesRevision
+	}
+	fmt.Fprintf(stdout, "updated notes on %s (notes_revision=%d)\n", chk.ID, rev)
+	return 0
+}
+
+func runHandoff(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: agw handoff <preview|recover> [flags]")
+		return 2
+	}
+	switch args[0] {
+	case "preview":
+		return runHandoffPreview(args[1:], stdout, stderr)
+	case "recover":
+		return runHandoffRecover(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown handoff subcommand %q\n", args[0])
+		return 2
+	}
+}
+
+func runHandoffPreview(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("handoff preview", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	projID := fs.String("project", "", "registered project id (proj_...)")
+	taskRef := fs.String("task", "", "external task reference")
+	srcChkID := fs.String("checkpoint", "", "source checkpoint id (optional; defaults to latest)")
+	srcAgent := fs.String("source-agent", "", "source agent id")
+	dstAgent := fs.String("target-agent", "", "target agent id")
+	mode := fs.String("mode", handoff.ModeStandard, "handoff mode (quick|standard|detailed)")
+	classification := fs.String("classification", "", "requested classification override (cannot downgrade)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	svc, err := handoff.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	hof, err := svc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID:          *projID,
+		TaskRef:            *taskRef,
+		SourceCheckpointID: *srcChkID,
+		SourceAgent:        *srcAgent,
+		TargetAgent:        *dstAgent,
+		Mode:               *mode,
+		Classification:     *classification,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(hof)
+		return 0
+	}
+	fmt.Fprintf(stdout, "handoff %s (kind=%s, scope=%s, classification=%s, tokens~%d)\n\n%s",
+		hof.ID, hof.HandoffKind, hof.Scope, hof.Classification, hof.EstimatedTokens, hof.MarkdownPreview)
+	return 0
+}
+
+func runHandoffRecover(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("handoff recover", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	projID := fs.String("project", "", "registered project id (proj_...)")
+	taskRef := fs.String("task", "", "external task reference")
+	srcAgent := fs.String("source-agent", "", "source agent id")
+	dstAgent := fs.String("target-agent", "", "target agent id")
+	mode := fs.String("mode", handoff.ModeStandard, "handoff mode (quick|standard|detailed)")
+	classification := fs.String("classification", "", "requested classification override (cannot downgrade)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	svc, err := handoff.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	hof, err := svc.RecoverHandoff(context.Background(), handoff.RecoverHandoffInput{
+		ProjectID:      *projID,
+		TaskRef:        *taskRef,
+		SourceAgent:    *srcAgent,
+		TargetAgent:    *dstAgent,
+		Mode:           *mode,
+		Classification: *classification,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(hof)
+		return 0
+	}
+	fmt.Fprintf(stdout, "recovery handoff %s (live_checkpoint=%s, scope=%s, classification=%s, tokens~%d)\n\n%s",
+		hof.ID, hof.LiveCheckpointID, hof.Scope, hof.Classification, hof.EstimatedTokens, hof.MarkdownPreview)
+	return 0
 }

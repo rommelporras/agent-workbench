@@ -289,6 +289,7 @@ func InspectWithOptions(ctx context.Context, repoPath string, limits Limits, opt
 	res.GitState.UnstagedCount = parsedStatus.unstagedCount
 	res.GitState.UnmergedCount = parsedStatus.unmergedCount
 	res.GitState.UntrackedCount = len(parsedStatus.untrackedPaths)
+	res.ChangedFiles = parsedStatus.changedFiles
 
 	// 6. Hash working-tree modified/unmerged/deleted entries (symlinks hashed as links).
 	wtEntries, hashedEntries, wtErr := hashWorkingTreeEntries(ctx, canonicalRoot, parsedStatus.wtPaths, limits, &res.BytesRead)
@@ -298,6 +299,27 @@ func InspectWithOptions(ctx context.Context, repoPath string, limits Limits, opt
 		}
 		res.Warnings = append(res.Warnings, wtErr.Error())
 		return res, wtErr
+	}
+
+	// Optional bounded diff --shortstat summary.
+	if headState == "unborn" {
+		res.DiffStat = fmt.Sprintf("%d file(s) changed (unborn HEAD)", len(res.ChangedFiles))
+	} else {
+		diffOut, diffErrBuf, diffErr := r.run(ctx, "diff", "--shortstat", "HEAD")
+		if diffErr != nil {
+			if errors.Is(diffErr, ErrLimitExceeded) || errors.Is(diffErr, ErrIncompleteCapture) {
+				res.Warnings = append(res.Warnings, diffErr.Error())
+				return res, diffErr
+			}
+			msg := strings.TrimSpace(string(diffErrBuf))
+			if msg == "" {
+				msg = diffErr.Error()
+			}
+			err = fmt.Errorf("%w: diff --shortstat: %s", ErrIncompleteCapture, msg)
+			res.Warnings = append(res.Warnings, err.Error())
+			return res, err
+		}
+		res.DiffStat = strings.TrimSpace(string(diffOut))
 	}
 
 	// 7. Re-check HEAD (OID + branch/state), index entries, status, and hashed files/symlinks.
@@ -445,10 +467,13 @@ type statusSummary struct {
 	unmergedCount  int
 	wtPaths        [][]byte
 	untrackedPaths [][]byte
+	changedFiles   []ChangedFile
 }
 
+const maxReportedChangedFiles = 200
+
 func parseStatusPorcelainZ(raw []byte) (statusSummary, error) {
-	var sum statusSummary
+	sum := statusSummary{changedFiles: []ChangedFile{}}
 	if len(raw) == 0 {
 		return sum, nil
 	}
@@ -469,6 +494,16 @@ func parseStatusPorcelainZ(raw []byte) (statusSummary, error) {
 		// Renames and copies in porcelain -z emit an extra NUL-terminated source path.
 		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
 			i++
+		}
+
+		if len(sum.changedFiles) < maxReportedChangedFiles {
+			disp, rawHex := SafeJSONPath(pathBytes)
+			sum.changedFiles = append(sum.changedFiles, ChangedFile{
+				Path:           disp,
+				PathHex:        rawHex,
+				IndexStatus:    string(x),
+				WorktreeStatus: string(y),
+			})
 		}
 
 		if x == '?' && y == '?' {

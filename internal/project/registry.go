@@ -65,6 +65,29 @@ func (s *Store) StateDir() string {
 	return s.stateDir
 }
 
+// WithScopeWriteLock acquires an exclusive write lock for scope and invokes fn with the validated scope directory fd.
+func (s *Store) WithScopeWriteLock(scope Scope, fn func(scopeDir *os.File) error) error {
+	lk, err := lockScope(s.stateDir, scope)
+	if err != nil {
+		return err
+	}
+	defer lk.release()
+	return fn(lk.scopeDir)
+}
+
+// WithScopeReadLock acquires a non-mutating shared read lock for scope and invokes fn with the validated scope directory fd.
+func (s *Store) WithScopeReadLock(scope Scope, fn func(scopeDir *os.File, exists bool) error) error {
+	lk, exists, err := lockScopeReadOnly(s.stateDir, scope)
+	if err != nil {
+		return err
+	}
+	if !exists || lk == nil {
+		return fn(nil, false)
+	}
+	defer lk.release()
+	return fn(lk.scopeDir, true)
+}
+
 func (s *Store) storePath(scope Scope, fileName string) string {
 	return filepath.Join(s.stateDir, string(scope), registryDirName, fileName)
 }

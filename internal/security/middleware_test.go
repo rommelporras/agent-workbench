@@ -399,9 +399,10 @@ func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 	routes := map[string][]string{
-		"/api/v1/projects":      {http.MethodGet, http.MethodHead},
-		"/api/v1/projects/{id}": {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots":  {http.MethodGet, http.MethodHead},
+		"/api/v1/projects":             {http.MethodGet, http.MethodHead},
+		"/api/v1/projects/{id}":        {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots":         {http.MethodGet, http.MethodHead},
+		"/api/v1/checkpoints/{id}/notes": {http.MethodPut},
 	}
 	handler := security.Wrap(auth, routes, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -417,6 +418,9 @@ func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
 		{"literal template {id} rejected", http.MethodGet, "/api/v1/projects/{id}", http.StatusNotFound},
 		{"invalid project id", http.MethodGet, "/api/v1/projects/bad-id", http.StatusNotFound},
 		{"nested path under project id", http.MethodGet, "/api/v1/projects/proj_0123456789abcdef/extra", http.StatusNotFound},
+		{"valid checkpoint notes id", http.MethodPut, "/api/v1/checkpoints/chk_0123456789abcdef/notes", http.StatusOK},
+		{"literal template checkpoint {id} rejected", http.MethodPut, "/api/v1/checkpoints/{id}/notes", http.StatusNotFound},
+		{"invalid checkpoint id rejected", http.MethodPut, "/api/v1/checkpoints/bad-chk/notes", http.StatusNotFound},
 		{"POST projects disallowed", http.MethodPost, "/api/v1/projects", http.StatusMethodNotAllowed},
 		{"POST config-roots disallowed", http.MethodPost, "/api/v1/config-roots", http.StatusMethodNotAllowed},
 	}
@@ -427,7 +431,7 @@ func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
 			req.Host = auth.ExpectedHost
 			req.Header.Set("Sec-Fetch-Site", "same-origin")
 			req.Header.Set(security.RequestHeader, security.RequestHeaderValue)
-			if tc.method == http.MethodPost {
+			if tc.method == http.MethodPost || tc.method == http.MethodPut {
 				req.Header.Set("Origin", auth.CanonicalOrigin)
 				req.Header.Set("Content-Type", "application/json")
 			}

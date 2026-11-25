@@ -98,9 +98,9 @@ Both interfaces share the same Go internal services. Project and config-root reg
 |---|---|
 | `agw serve` | Start foreground WSL2 `127.0.0.1:<port>` server (default `47821`; opt-in `systemd --user` profile documented separately) |
 | `agw doctor` | Verify runtime tools, permissions, and registered root health |
-| `agw project list \| add \| rebind` | List, register (**CLI-only**), or rebind moved repo paths |
+| `agw project list \| add \| rebind \| inspect` | List, register (**CLI-only**), rebind moved repo paths, or run bounded Git inspection |
 | `agw config list \| add \| inspect \| snapshot \| restore` | Register (**CLI-only**), inspect, snapshot, or execute single-file restore (**CLI-by-default**) |
-| `agw checkpoint create` | Capture Git state & optional `--notes-file` / `--notes-json` |
+| `agw checkpoint create \| notes` | Capture Git state & update checkpoint-owned `--notes-file` / `--notes-json` |
 | `agw handoff preview \| export \| recover` | Generate, redact-preview, execute final export (**CLI-by-default**), or recover a handoff |
 
 ### Initial REST Endpoints (`/api/v1` + `/healthz`)

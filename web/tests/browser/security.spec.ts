@@ -1,7 +1,9 @@
 import { expect, test } from "@playwright/test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -210,6 +212,173 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
     const healthBody = (await healthResp.json()) as { smoke_count: number };
     expect(healthBody.smoke_count).toBe(1);
     await expect(page.getByTestId("smoke-count")).toHaveText("1");
+    await context.close();
+  });
+});
+
+test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering", () => {
+  let m3Port = 0;
+  let m3Proc: ChildProcess | null = null;
+  let tmpRoot = "";
+
+  test.beforeAll(async () => {
+    m3Port = await getFreePort();
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agw-m3-browser-"));
+    const stateDir = path.join(tmpRoot, "state");
+    const repoDir = path.join(tmpRoot, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# M3 Browser Test\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "initial commit"], { cwd: repoDir });
+
+    const binPath = path.resolve(currentDir, "../../../bin/agw");
+    const cliEnv = { ...process.env, AGW_STATE_DIR: stateDir };
+
+    const projRaw = execFileSync(
+      binPath,
+      ["project", "add", "--scope", "personal", "--name", "m3-demo", "--path", repoDir, "--agent", "codex-cli", "--agent", "claude-code", "--json"],
+      { env: cliEnv, encoding: "utf8" },
+    );
+    const proj = JSON.parse(projRaw) as { id: string };
+
+    const notesPayload = JSON.stringify({
+      objective: "#### Deep Heading\n\n#tag #123 #\n\n<script>window.__xss=1</script><img src=x onerror=\"window.__xss=2\">",
+      next_steps: ["verify inert markdown"],
+    });
+    execFileSync(
+      binPath,
+      ["checkpoint", "create", "--project", proj.id, "--task", "PROJ-99", "--notes-json", notesPayload, "--json"],
+      { env: cliEnv, encoding: "utf8" },
+    );
+    execFileSync(
+      binPath,
+      ["handoff", "preview", "--project", proj.id, "--task", "PROJ-99", "--source-agent", "codex-cli", "--target-agent", "claude-code", "--mode", "quick", "--json"],
+      { env: cliEnv, encoding: "utf8" },
+    );
+
+    const stderrChunks: string[] = [];
+    m3Proc = spawn(binPath, ["serve", "--port", String(m3Port), "--enable-personal-reads"], {
+      env: cliEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    m3Proc.stderr?.on("data", (chunk) => stderrChunks.push(String(chunk)));
+    await waitForHealthz(m3Port, m3Proc, stderrChunks);
+  });
+
+  test.afterAll(async () => {
+    if (m3Proc && m3Proc.exitCode === null) {
+      await new Promise<void>((resolve) => {
+        m3Proc!.once("exit", () => resolve());
+        m3Proc!.kill("SIGTERM");
+        setTimeout(() => {
+          if (m3Proc && m3Proc.exitCode === null) m3Proc.kill("SIGKILL");
+          resolve();
+        }, 3000);
+      });
+    }
+    if (tmpRoot) {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("renders opt-in M3 UI, inert hash/heading/XSS Markdown, with zero overflow at desktop and split viewports", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => {
+      errors.push(`pageerror:${err.message}`);
+    });
+
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+
+    await expect(page.locator("h1")).toHaveText("Local Control Plane — Milestone 3");
+    await expect(page.getByText("Opt-In HTTP Scope (personal)")).toBeVisible();
+    await expect(page.locator("aside")).toContainText("M3");
+
+    const preview = page.getByTestId("safe-markdown-preview");
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText("Deep Heading");
+    await expect(preview).toContainText("#tag #123 #");
+    await expect(preview).toContainText('&lt;script&gt;window.__xss=1&lt;/script&gt;&lt;img src=x onerror="window.__xss=2"&gt;');
+    await expect(preview.locator("script, img")).toHaveCount(0);
+
+    const xssVal = await page.evaluate(() => (window as { __xss?: unknown }).__xss);
+    expect(xssVal).toBeUndefined();
+
+    // Desktop 1440x900 horizontal overflow check
+    const desktopOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+    expect(desktopOverflow).toBe(false);
+
+    // Split-screen 768x900 horizontal overflow check
+    await page.setViewportSize({ width: 768, height: 900 });
+    const splitOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+    expect(splitOverflow).toBe(false);
+
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
+  test("SafeMarkdownPreview handles line-start hashes, empty headings, and raw HTML without hanging", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => {
+      errors.push(`pageerror:${err.message}`);
+    });
+
+    await page.route("**/api/v1/handoffs", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          handoffs: [
+            {
+              id: "hof_0011223344556677",
+              handoff_kind: "normal",
+              created_at: "2026-11-26T00:00:00Z",
+              project_id: "proj_0011223344556677",
+              task_id: "task_0011223344556677",
+              task_ref: "PROJ-100",
+              scope: "personal",
+              classification: "personal",
+              source_agent: "codex-cli",
+              target_agent: "claude-code",
+              mode: "quick",
+              estimated_tokens: 42,
+              markdown_preview:
+                "#### Deep Heading\n\n####\n#123\n#tag\n#\n\n<script>window.__xss=1</script><img src=x onerror=\"window.__xss=2\">\n",
+              omitted_sections: [],
+              capture_warnings: [],
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+
+    const preview = page.getByTestId("safe-markdown-preview");
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText("Deep Heading");
+    await expect(preview).toContainText("#### #123 #tag #");
+    await expect(preview).toContainText('<script>window.__xss=1</script><img src=x onerror="window.__xss=2">');
+    await expect(preview.locator("script, img")).toHaveCount(0);
+
+    const xssVal = await page.evaluate(() => (window as { __xss?: unknown }).__xss);
+    expect(xssVal).toBeUndefined();
+    expect(errors).toEqual([]);
     await context.close();
   });
 });

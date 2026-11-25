@@ -13,7 +13,15 @@ import {
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./components/ui/card";
-import { fetchHealth, runSmoke, type HealthResponse, type SmokeResponse } from "./lib/api";
+import { SafeMarkdownPreview } from "./components/SafeMarkdownPreview";
+import {
+  fetchHandoffs,
+  fetchHealth,
+  runSmoke,
+  type HandoffSummary,
+  type HealthResponse,
+  type SmokeResponse,
+} from "./lib/api";
 
 const UPCOMING_NAV = [
   { label: "Handoffs", badge: "v0.1", icon: ArrowRightLeft },
@@ -33,12 +41,26 @@ export default function App() {
   const [smokeError, setSmokeError] = useState<string | null>(null);
   const [runningSmoke, setRunningSmoke] = useState<boolean>(false);
 
+  const [handoffs, setHandoffs] = useState<HandoffSummary[]>([]);
+  const [handoffsError, setHandoffsError] = useState<string | null>(null);
+
   const loadHealth = useCallback(async () => {
     setLoadingHealth(true);
     setHealthError(null);
     try {
       const data = await fetchHealth();
       setHealth(data);
+      if ((data.enabled_read_scopes ?? []).length > 0) {
+        try {
+          const list = await fetchHandoffs();
+          setHandoffs(list);
+          setHandoffsError(null);
+        } catch (err) {
+          setHandoffsError(err instanceof Error ? err.message : "Failed to load handoffs");
+        }
+      } else {
+        setHandoffs([]);
+      }
     } catch (err) {
       setHealthError(err instanceof Error ? err.message : "Unknown error");
     } finally {
@@ -84,7 +106,7 @@ export default function App() {
               variant={scopeUnknown ? "secondary" : hasEnabledReads ? "outline" : "success"}
               className={hasEnabledReads ? "border-amber-500/40 bg-amber-500/15 text-amber-300" : undefined}
             >
-              {scopeUnknown ? (loadingHealth ? "..." : "ERR") : hasEnabledReads ? "M1" : "M0"}
+              {scopeUnknown ? (loadingHealth ? "..." : "ERR") : hasEnabledReads ? (health?.milestone ?? "m3").toUpperCase() : "M0"}
             </Badge>
           </div>
 
@@ -135,16 +157,16 @@ export default function App() {
               }`}
             />
             {scopeUnknown
-              ? "HTTP Read Scope: Unknown"
+              ? "HTTP Scope Access: Unknown"
               : hasEnabledReads
-                ? `Opt-In HTTP Reads (${enabledScopes.join(", ")})`
+                ? `Opt-In HTTP Scope (${enabledScopes.join(", ")})`
                 : "Zero-Login M0 Ceiling"}
           </div>
           <p className="leading-relaxed">
             {scopeUnknown
-              ? "Unable to confirm active HTTP read scopes until /api/v1/health responds."
+              ? "Unable to confirm active HTTP scopes until /api/v1/health responds."
               : hasEnabledReads
-                ? `Read-only registry HTTP GET enabled for ${enabledScopes.join(", ")}. Loopback TCP carries no user identity; any reachable local caller can read enabled scopes. Registration, export & restore stay CLI-only.`
+                ? `Registry reads and checkpoint/handoff operations enabled over HTTP for ${enabledScopes.join(", ")}. Loopback TCP carries no user identity; any reachable local caller can access enabled scopes. Registration, export & restore stay CLI-only.`
                 : "Real repositories and native agent configs are disconnected. High-impact export & restore stay CLI-only."}
           </p>
         </div>
@@ -155,7 +177,9 @@ export default function App() {
         <div className="mx-auto w-full max-w-6xl space-y-6">
           <header className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 pb-5">
             <div className="min-w-0">
-              <h1 className="text-xl font-semibold tracking-tight">Local Control Plane — Milestone 0</h1>
+              <h1 className="text-xl font-semibold tracking-tight">
+                Local Control Plane — {hasEnabledReads ? "Milestone 3" : "Milestone 0"}
+              </h1>
               <p className="text-sm text-zinc-400 mt-0.5">
                 Foreground WSL2 baseline with browser-isolation &amp; single-port authority checks.
               </p>
@@ -264,6 +288,58 @@ export default function App() {
               </CardContent>
             </Card>
           </div>
+
+          {/* Private Handoff Previews (only shown when HTTP read scopes are opted in) */}
+          {hasEnabledReads && (
+            <Card>
+              <CardHeader>
+                <div className="flex items-center justify-between gap-2">
+                  <CardTitle className="flex items-center gap-2">
+                    <ArrowRightLeft className="h-4 w-4 text-emerald-400 shrink-0" />
+                    Private Handoff Previews
+                  </CardTitle>
+                  <Badge variant="outline" className="border-zinc-700 text-zinc-300">
+                    {handoffs.length} stored
+                  </Badge>
+                </div>
+                <CardDescription>
+                  Untrusted repository and advisory Markdown rendered strictly as plain escaped blocks.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {handoffsError && (
+                  <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">
+                    {handoffsError}
+                  </div>
+                )}
+                {handoffs.length === 0 && !handoffsError ? (
+                  <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 text-xs text-zinc-400">
+                    No handoffs stored for enabled scopes yet. Create via `agw handoff preview` or `agw handoff recover`.
+                  </div>
+                ) : (
+                  handoffs.map((hof) => (
+                    <div key={hof.id} className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-mono text-zinc-200">{hof.id}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant="outline" className="border-zinc-700 text-zinc-300">
+                            {hof.handoff_kind}
+                          </Badge>
+                          <Badge variant="outline" className="border-zinc-700 text-zinc-300">
+                            {hof.classification}
+                          </Badge>
+                          <Badge variant="outline" className="border-zinc-700 text-zinc-300">
+                            {hof.source_agent} -&gt; {hof.target_agent}
+                          </Badge>
+                        </div>
+                      </div>
+                      <SafeMarkdownPreview markdown={hof.markdown_preview} />
+                    </div>
+                  ))
+                )}
+              </CardContent>
+            </Card>
+          )}
 
           {/* Roadmap Strip */}
           <Card>

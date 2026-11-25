@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 )
 
@@ -222,5 +223,113 @@ func TestCLIProjectConfigAndDoctorWorkflow(t *testing.T) {
 	code, _, _ = runCLI("doctor")
 	if code != 1 {
 		t.Fatalf("expected doctor exit 1 on corrupt schema, got %d", code)
+	}
+}
+
+func TestCLICheckpointAndHandoffWorkflow(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	t.Setenv("AGW_STATE_DIR", stateDir)
+
+	repo := initCLITestRepo(t, filepath.Join(base, "handoff-repo"))
+	code, out, errOut := runCLI(
+		"project", "add",
+		"--scope", "work",
+		"--name", "hof-proj",
+		"--path", repo,
+		"--agent", "codex-cli,kiro-cli",
+		"--classification", "sensitive",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("project add failed (%d): %s", code, errOut)
+	}
+	var proj project.Project
+	if err := json.Unmarshal([]byte(out), &proj); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Recovery BEFORE any checkpoint exists.
+	code, out, errOut = runCLI(
+		"handoff", "recover",
+		"--project", proj.ID,
+		"--task", "M3-TASK-1",
+		"--source-agent", "codex-cli",
+		"--target-agent", "kiro-cli",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("handoff recover failed (%d): out=%s err=%s", code, out, errOut)
+	}
+	var recHof handoff.Handoff
+	if err := json.Unmarshal([]byte(out), &recHof); err != nil {
+		t.Fatal(err)
+	}
+	if recHof.HandoffKind != handoff.HandoffKindRecovery || recHof.Classification != "sensitive" {
+		t.Fatalf("unexpected recovery handoff: %+v", recHof)
+	}
+
+	// 2. Create checkpoint and update notes.
+	code, out, errOut = runCLI("checkpoint", "create", "--project", proj.ID, "--task", "M3-TASK-1", "--json")
+	if code != 0 {
+		t.Fatalf("checkpoint create failed (%d): %s", code, errOut)
+	}
+	var chk handoff.Checkpoint
+	if err := json.Unmarshal([]byte(out), &chk); err != nil {
+		t.Fatal(err)
+	}
+
+	notesJSON := `{"objective":"Ship M3","requirements":{"list_state":"provided","items":[{"text":"Test CLI","provenance":"user"}]},"acceptance_criteria":{"list_state":"confirmed_empty"},"constraints":{"list_state":"unknown"}}`
+	code, out, errOut = runCLI(
+		"checkpoint", "notes",
+		"--id", chk.ID,
+		"--expected-revision", "0",
+		"--notes-json", notesJSON,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("checkpoint notes failed (%d): %s", code, errOut)
+	}
+	var updated handoff.Checkpoint
+	if err := json.Unmarshal([]byte(out), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Notes == nil || updated.Notes.NotesRevision != 1 {
+		t.Fatalf("unexpected notes revision: %+v", updated.Notes)
+	}
+
+	// 3. Normal handoff preview succeeds; classification downgrade rejected.
+	code, _, _ = runCLI(
+		"handoff", "preview",
+		"--project", proj.ID,
+		"--task", "M3-TASK-1",
+		"--checkpoint", chk.ID,
+		"--source-agent", "codex-cli",
+		"--target-agent", "kiro-cli",
+		"--classification", "internal",
+	)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on sensitive downgrade, got %d", code)
+	}
+
+	code, out, errOut = runCLI(
+		"handoff", "preview",
+		"--project", proj.ID,
+		"--task", "M3-TASK-1",
+		"--checkpoint", chk.ID,
+		"--source-agent", "codex-cli",
+		"--target-agent", "kiro-cli",
+		"--mode", "quick",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("handoff preview failed (%d): %s", code, errOut)
+	}
+	var normHof handoff.Handoff
+	if err := json.Unmarshal([]byte(out), &normHof); err != nil {
+		t.Fatal(err)
+	}
+	if normHof.HandoffKind != handoff.HandoffKindNormal || normHof.SourceNotesRevision != 1 {
+		t.Fatalf("unexpected normal handoff: %+v", normHof)
 	}
 }

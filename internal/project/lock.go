@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -112,6 +113,43 @@ func ensureAndOpenDir(dir string) (*os.File, error) {
 		return nil, fmt.Errorf("%w: chmod %s: %v", ErrInsecurePermissions, dir, err)
 	}
 	return f, nil
+}
+
+func validateSingleSegment(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("%w: unsafe directory or file segment %q", ErrInvalidInput, name)
+	}
+	return nil
+}
+
+// EnsurePrivateDirAt creates (if needed) and opens a 0700 subdirectory under parentFD without following symlinks.
+func EnsurePrivateDirAt(parentFD int, name string) (*os.File, error) {
+	if err := validateSingleSegment(name); err != nil {
+		return nil, err
+	}
+	return ensureAndOpenDirAt(parentFD, name)
+}
+
+// OpenDirAtReadOnly opens an existing 0700 subdirectory under parentFD without creating or mutating it.
+func OpenDirAtReadOnly(parentFD int, name string) (*os.File, bool, error) {
+	if err := validateSingleSegment(name); err != nil {
+		return nil, false, err
+	}
+	f, st, err := openDirAt(parentFD, name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, false, fmt.Errorf("%w: directory %s must not be a symlink: %v", ErrInsecurePermissions, name, err)
+		}
+		return nil, false, fmt.Errorf("open dir %s: %w", name, err)
+	}
+	if err := verifyExactDirPerm(st, name); err != nil {
+		_ = f.Close()
+		return nil, false, err
+	}
+	return f, true, nil
 }
 
 func ensureAndOpenDirAt(parentFD int, name string) (*os.File, error) {
@@ -323,32 +361,36 @@ func lockScopeReadOnlyFromStateFD(stateFD int, scope Scope) (*scopeLock, bool, e
 	fd, err := syscall.Openat(int(scopeF.Fd()), ".lock", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			// Treat an uninitialized/empty scope as empty; fail closed if registry already has files.
-			regF, regSt, regErr := openDirAt(int(scopeF.Fd()), registryDirName)
-			if regErr != nil {
-				_ = scopeF.Close()
-				if errors.Is(regErr, os.ErrNotExist) {
-					return nil, false, nil
+			// Treat an uninitialized/empty scope as empty; fail closed if any store partition has files.
+			for _, subDir := range []string{registryDirName, "checkpoints", "handoffs"} {
+				subF, subSt, subErr := openDirAt(int(scopeF.Fd()), subDir)
+				if subErr != nil {
+					if errors.Is(subErr, os.ErrNotExist) {
+						continue
+					}
+					_ = scopeF.Close()
+					if errors.Is(subErr, syscall.ELOOP) || errors.Is(subErr, syscall.ENOTDIR) {
+						return nil, false, fmt.Errorf("%w: %s dir must not be a symlink: %v", ErrInsecurePermissions, subDir, subErr)
+					}
+					return nil, false, fmt.Errorf("open %s dir: %w", subDir, subErr)
 				}
-				if errors.Is(regErr, syscall.ELOOP) || errors.Is(regErr, syscall.ENOTDIR) {
-					return nil, false, fmt.Errorf("%w: registry dir must not be a symlink: %v", ErrInsecurePermissions, regErr)
+				if permErr := verifyExactDirPerm(subSt, subDir); permErr != nil {
+					_ = subF.Close()
+					_ = scopeF.Close()
+					return nil, false, permErr
 				}
-				return nil, false, fmt.Errorf("open registry dir: %w", regErr)
+				names, readErr := subF.Readdirnames(1)
+				_ = subF.Close()
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					_ = scopeF.Close()
+					return nil, false, fmt.Errorf("read %s dir: %w", subDir, readErr)
+				}
+				if len(names) > 0 {
+					_ = scopeF.Close()
+					return nil, false, fmt.Errorf("%w: populated %s scope (%s) is missing .lock file", ErrInsecurePermissions, scope, subDir)
+				}
 			}
-			if permErr := verifyExactDirPerm(regSt, registryDirName); permErr != nil {
-				_ = regF.Close()
-				_ = scopeF.Close()
-				return nil, false, permErr
-			}
-			names, readErr := regF.Readdirnames(1)
-			_ = regF.Close()
 			_ = scopeF.Close()
-			if readErr != nil && !errors.Is(readErr, io.EOF) {
-				return nil, false, fmt.Errorf("read registry dir: %w", readErr)
-			}
-			if len(names) > 0 {
-				return nil, false, fmt.Errorf("%w: populated %s scope is missing .lock file", ErrInsecurePermissions, scope)
-			}
 			return nil, false, nil
 		}
 		_ = scopeF.Close()
@@ -453,6 +495,14 @@ type schemaHeader struct {
 	SchemaVersion int `json:"schema_version"`
 }
 
+// ReadJSONFileAt reads and validates a schema-versioned 0600 JSON file from an open 0700 directory fd.
+func ReadJSONFileAt[T any](regDir *os.File, fileName string, defaultVal T, validateRecords func(T) error) (T, error) {
+	if err := validateSingleSegment(fileName); err != nil {
+		return defaultVal, err
+	}
+	return readJSONFileAt(regDir, fileName, defaultVal, validateRecords)
+}
+
 func readJSONFileAt[T any](regDir *os.File, fileName string, defaultVal T, validateRecords func(T) error) (T, error) {
 	if regDir == nil {
 		return defaultVal, nil
@@ -504,6 +554,14 @@ func readJSONFileAt[T any](regDir *os.File, fileName string, defaultVal T, valid
 		}
 	}
 	return out, nil
+}
+
+// WriteJSONAtomicAt writes a 0600 JSON file atomically via Openat + Renameat + dir.Sync on regDir.
+func WriteJSONAtomicAt(regDir *os.File, fileName string, v any) error {
+	if err := validateSingleSegment(fileName); err != nil {
+		return err
+	}
+	return writeJSONAtomicAt(regDir, fileName, v)
 }
 
 func writeJSONAtomicAt(regDir *os.File, fileName string, v any) error {

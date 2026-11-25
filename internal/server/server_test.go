@@ -18,6 +18,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
@@ -519,5 +520,125 @@ func TestGatedRegistryReadAPIs(t *testing.T) {
 	mw := doReq(personalSrv, http.MethodGet, "/api/v1/projects")
 	if mw.Code != http.StatusInternalServerError {
 		t.Fatalf("misplaced work record GET = %d, want 500", mw.Code)
+	}
+}
+
+func TestGatedHandoffAndCheckpointHTTPFlow(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wRepo := initTestRepoForServer(t, filepath.Join(base, "w-repo"))
+	pRepo := initTestRepoForServer(t, filepath.Join(base, "p-repo"))
+
+	pProj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "p-app",
+		RepoPath:      pRepo,
+		AllowedAgents: []string{"codex-cli", "kiro-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wProj, err := store.AddProject(project.AddProjectInput{
+		Scope:                 project.ScopeWork,
+		Name:                  "w-app",
+		RepoPath:              wRepo,
+		AllowedAgents:         []string{"codex-cli", "kiro-cli"},
+		DefaultClassification: "sensitive",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auth, _ := (security.Config{Port: 47821}).Validate()
+	sendJSON := func(srv *server.Server, method, target, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://"+auth.ExpectedHost+target, strings.NewReader(body))
+		r.Host = auth.ExpectedHost
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set("X-AGW-Request", "1")
+		if method == http.MethodPost || method == http.MethodPut {
+			r.Header.Set("Origin", auth.CanonicalOrigin)
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		return w
+	}
+
+	// 1. Default zero-login server rejects M3 endpoints with 403.
+	defSrv, err := server.New(auth, "test", testStaticFS(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := sendJSON(defSrv, http.MethodGet, "/api/v1/handoffs", ""); w.Code != http.StatusForbidden {
+		t.Fatalf("default GET /api/v1/handoffs = %d, want 403", w.Code)
+	}
+	if w := sendJSON(defSrv, http.MethodPost, "/api/v1/checkpoints", `{"project_id":"`+wProj.ID+`","task_ref":"T-1"}`); w.Code != http.StatusForbidden {
+		t.Fatalf("default POST /api/v1/checkpoints = %d, want 403", w.Code)
+	}
+
+	// 2. Personal-only server blocks operations targeting work projects.
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	pSrv, err := server.NewWithOptions(auth, "test", testStaticFS(), logger, server.Options{
+		Store:               store,
+		EnablePersonalReads: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := sendJSON(pSrv, http.MethodPost, "/api/v1/checkpoints", `{"project_id":"`+wProj.ID+`","task_ref":"T-1"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("personal-only POST checkpoint for work project = %d, want 404", w.Code)
+	}
+
+	// 3. Personal checkpoint -> notes update (with 409 on stale) -> preview -> recover -> list handoffs.
+	cw := sendJSON(pSrv, http.MethodPost, "/api/v1/checkpoints", `{"project_id":"`+pProj.ID+`","task_ref":"T-HTTP"}`)
+	if cw.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/checkpoints = %d: %s", cw.Code, cw.Body.String())
+	}
+	var chkResp struct {
+		Checkpoint handoff.Checkpoint `json:"checkpoint"`
+	}
+	if err := json.Unmarshal(cw.Body.Bytes(), &chkResp); err != nil {
+		t.Fatal(err)
+	}
+
+	notesBody := `{"expected_notes_revision":0,"advisory_notes":{"objective":"HTTP notes","requirements":{"list_state":"confirmed_empty"},"acceptance_criteria":{"list_state":"confirmed_empty"},"constraints":{"list_state":"unknown"}}}`
+	nw := sendJSON(pSrv, http.MethodPut, "/api/v1/checkpoints/"+chkResp.Checkpoint.ID+"/notes", notesBody)
+	if nw.Code != http.StatusOK {
+		t.Fatalf("PUT notes = %d: %s", nw.Code, nw.Body.String())
+	}
+	if staleW := sendJSON(pSrv, http.MethodPut, "/api/v1/checkpoints/"+chkResp.Checkpoint.ID+"/notes", notesBody); staleW.Code != http.StatusConflict {
+		t.Fatalf("stale PUT notes = %d, want 409", staleW.Code)
+	}
+
+	pw := sendJSON(pSrv, http.MethodPost, "/api/v1/handoffs/preview", `{"project_id":"`+pProj.ID+`","task_ref":"T-HTTP","source_agent":"codex-cli","target_agent":"kiro-cli"}`)
+	if pw.Code != http.StatusCreated {
+		t.Fatalf("POST preview = %d: %s", pw.Code, pw.Body.String())
+	}
+	rw := sendJSON(pSrv, http.MethodPost, "/api/v1/handoffs/recover", `{"project_id":"`+pProj.ID+`","task_ref":"T-REC","source_agent":"codex-cli","target_agent":"kiro-cli"}`)
+	if rw.Code != http.StatusCreated {
+		t.Fatalf("POST recover = %d: %s", rw.Code, rw.Body.String())
+	}
+
+	lw := sendJSON(pSrv, http.MethodGet, "/api/v1/handoffs?project_id="+pProj.ID, "")
+	if lw.Code != http.StatusOK {
+		t.Fatalf("GET handoffs = %d", lw.Code)
+	}
+	var listResp struct {
+		Handoffs []handoff.Handoff `json:"handoffs"`
+	}
+	if err := json.Unmarshal(lw.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Handoffs) != 2 {
+		t.Fatalf("expected 2 handoffs, got %d", len(listResp.Handoffs))
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"/api/v1/checkpoints/{id}/notes"`) || strings.Contains(logs, chkResp.Checkpoint.ID) {
+		t.Fatalf("unsafe log output: %s", logs)
 	}
 }

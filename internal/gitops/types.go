@@ -68,20 +68,30 @@ type GitState struct {
 	UntrackedCount int    `json:"untracked_count"`
 }
 
+// ChangedFile records a bounded, UTF-8-safe repository file status entry.
+type ChangedFile struct {
+	Path           string `json:"path"`
+	PathHex        string `json:"path_hex,omitempty"`
+	IndexStatus    string `json:"index_status"`
+	WorktreeStatus string `json:"worktree_status"`
+}
+
 // InspectionResult holds the bounded inspection output and worktree_fingerprint.
 type InspectionResult struct {
-	RepoPath             string    `json:"repo_path"`
-	GitCommonDir         string    `json:"git_common_dir"`
-	CaptureStartedAt     time.Time `json:"capture_started_at"`
-	CaptureFinishedAt    time.Time `json:"capture_finished_at"`
-	CaptureComplete      bool      `json:"capture_complete"`
-	ChangedDuringCapture bool      `json:"changed_during_capture"`
-	FingerprintVersion   int       `json:"fingerprint_version"`
-	WorktreeFingerprint  string    `json:"worktree_fingerprint"`
-	GitState             GitState  `json:"git_state"`
-	Warnings             []string  `json:"warnings"`
-	ChildProcsUsed       int       `json:"child_procs_used"`
-	BytesRead            int64     `json:"bytes_read"`
+	RepoPath             string        `json:"repo_path"`
+	GitCommonDir         string        `json:"git_common_dir"`
+	CaptureStartedAt     time.Time     `json:"capture_started_at"`
+	CaptureFinishedAt    time.Time     `json:"capture_finished_at"`
+	CaptureComplete      bool          `json:"capture_complete"`
+	ChangedDuringCapture bool          `json:"changed_during_capture"`
+	FingerprintVersion   int           `json:"fingerprint_version"`
+	WorktreeFingerprint  string        `json:"worktree_fingerprint"`
+	GitState             GitState      `json:"git_state"`
+	ChangedFiles         []ChangedFile `json:"changed_files"`
+	DiffStat             string        `json:"diff_stat"`
+	Warnings             []string      `json:"warnings"`
+	ChildProcsUsed       int           `json:"child_procs_used"`
+	BytesRead            int64         `json:"bytes_read"`
 }
 
 // IndexEntry represents one entry from `git ls-files --stage -z`.

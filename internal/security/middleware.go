@@ -7,6 +7,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 )
 
@@ -244,11 +245,20 @@ func lookupAPIRoute(apiRoutes map[string][]string, reqPath string) ([]string, bo
 			return methods, true
 		}
 	}
-	const prefix = "/api/v1/projects/"
-	if strings.HasPrefix(reqPath, prefix) {
-		id := strings.TrimPrefix(reqPath, prefix)
+	const projPrefix = "/api/v1/projects/"
+	if strings.HasPrefix(reqPath, projPrefix) {
+		id := strings.TrimPrefix(reqPath, projPrefix)
 		if !strings.Contains(id, "/") && project.IsValidProjectID(id) {
 			methods, ok := apiRoutes["/api/v1/projects/{id}"]
+			return methods, ok
+		}
+	}
+	const chkPrefix = "/api/v1/checkpoints/"
+	const notesSuffix = "/notes"
+	if strings.HasPrefix(reqPath, chkPrefix) && strings.HasSuffix(reqPath, notesSuffix) {
+		id := strings.TrimSuffix(strings.TrimPrefix(reqPath, chkPrefix), notesSuffix)
+		if !strings.Contains(id, "/") && handoff.IsValidCheckpointID(id) {
+			methods, ok := apiRoutes["/api/v1/checkpoints/{id}/notes"]
 			return methods, ok
 		}
 	}

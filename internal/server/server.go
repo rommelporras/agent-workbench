@@ -15,13 +15,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 )
 
 const (
-	maxSmokeBodyBytes = 4 << 10 // 4 KiB
-	maxSmokeMsgLen    = 256
+	maxSmokeBodyBytes   = 4 << 10   // 4 KiB
+	maxSmokeMsgLen      = 256
+	maxHandoffBodyBytes = 128 << 10 // 128 KiB
 )
 
 // Options configures optional Milestone 1+ store access and read gates.
@@ -31,7 +33,7 @@ type Options struct {
 	EnableWorkReads     bool
 }
 
-// Server hosts the Milestone 0/1 embedded SPA and browser-isolated API.
+// Server hosts the Milestone 0-3 embedded SPA and browser-isolated API.
 type Server struct {
 	auth       security.Authority
 	version    string
@@ -40,6 +42,7 @@ type Server struct {
 	staticFS   fs.FS
 	logger     *slog.Logger
 	opts       Options
+	handoffs   *handoff.Service
 	handler    http.Handler
 }
 
@@ -64,6 +67,15 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		return nil, fmt.Errorf("embedded SPA index.html missing (run `make sync-static` or `make build`): %w", err)
 	}
 
+	var hSvc *handoff.Service
+	if opts.Store != nil {
+		var err error
+		hSvc, err = handoff.NewService(opts.Store)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	s := &Server{
 		auth:       auth,
 		version:    version,
@@ -71,6 +83,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		staticFS:   staticFS,
 		logger:     logger,
 		opts:       opts,
+		handoffs:   hSvc,
 	}
 
 	mux := http.NewServeMux()
@@ -80,14 +93,24 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 	mux.HandleFunc("/api/v1/projects", s.handleProjects)
 	mux.HandleFunc("/api/v1/projects/", s.handleProjectByID)
 	mux.HandleFunc("/api/v1/config-roots", s.handleConfigRoots)
+	mux.HandleFunc("/api/v1/checkpoints", s.handleCheckpoints)
+	mux.HandleFunc("/api/v1/checkpoints/", s.handleCheckpointNotes)
+	mux.HandleFunc("/api/v1/handoffs", s.handleHandoffs)
+	mux.HandleFunc("/api/v1/handoffs/preview", s.handleHandoffPreview)
+	mux.HandleFunc("/api/v1/handoffs/recover", s.handleHandoffRecover)
 	mux.HandleFunc("/", s.handleStatic)
 
 	apiRoutes := map[string][]string{
-		"/api/v1/health":        {http.MethodGet, http.MethodHead},
-		"/api/v1/smoke":         {http.MethodPost},
-		"/api/v1/projects":      {http.MethodGet, http.MethodHead},
-		"/api/v1/projects/{id}": {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots":  {http.MethodGet, http.MethodHead},
+		"/api/v1/health":               {http.MethodGet, http.MethodHead},
+		"/api/v1/smoke":                {http.MethodPost},
+		"/api/v1/projects":             {http.MethodGet, http.MethodHead},
+		"/api/v1/projects/{id}":        {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots":         {http.MethodGet, http.MethodHead},
+		"/api/v1/checkpoints":          {http.MethodPost},
+		"/api/v1/checkpoints/{id}/notes": {http.MethodPut},
+		"/api/v1/handoffs":             {http.MethodGet, http.MethodHead},
+		"/api/v1/handoffs/preview":     {http.MethodPost},
+		"/api/v1/handoffs/recover":     {http.MethodPost},
 	}
 
 	secured := security.Wrap(auth, apiRoutes, mux)
@@ -144,8 +167,8 @@ func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 		enabledScopes = []project.Scope{}
 	}
 	if len(enabledScopes) > 0 {
-		milestone = "m1"
-		ceiling = "gated-reads-m1"
+		milestone = "m3"
+		ceiling = "gated-m3"
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
 		"status":              "ok",
@@ -271,7 +294,18 @@ func (s *Server) handleProjectByID(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, r, err)
 		return
 	}
-	writeJSON(w, r, http.StatusOK, map[string]any{"project": proj})
+	chks, err := s.handoffs.ListCheckpoints(proj.ID, proj.Scope)
+	if err != nil {
+		writeHandoffError(w, r, err)
+		return
+	}
+	if chks == nil {
+		chks = []handoff.Checkpoint{}
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{
+		"project":     proj,
+		"checkpoints": chks,
+	})
 }
 
 func (s *Server) handleConfigRoots(w http.ResponseWriter, r *http.Request) {
@@ -288,6 +322,132 @@ func (s *Server) handleConfigRoots(w http.ResponseWriter, r *http.Request) {
 		roots = []project.ConfigRoot{}
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{"config_roots": roots})
+}
+
+func (s *Server) handleCheckpoints(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	var req handoff.CreateCheckpointInput
+	if !decodeStrictJSON(w, r, maxHandoffBodyBytes, &req) {
+		return
+	}
+	chk, err := s.handoffs.CreateCheckpoint(r.Context(), req, scopes...)
+	if err != nil {
+		writeHandoffError(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusCreated, map[string]any{"checkpoint": chk})
+}
+
+func (s *Server) handleCheckpointNotes(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/checkpoints/"), "/notes")
+	var req handoff.UpdateNotesInput
+	if !decodeStrictJSON(w, r, maxHandoffBodyBytes, &req) {
+		return
+	}
+	req.CheckpointID = id
+	chk, err := s.handoffs.UpdateCheckpointNotes(req, scopes...)
+	if err != nil {
+		writeHandoffError(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"checkpoint": chk})
+}
+
+func (s *Server) handleHandoffs(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	projID := strings.TrimSpace(r.URL.Query().Get("project_id"))
+	hofs, err := s.handoffs.ListHandoffs(projID, scopes...)
+	if err != nil {
+		writeHandoffError(w, r, err)
+		return
+	}
+	if hofs == nil {
+		hofs = []handoff.Handoff{}
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"handoffs": hofs})
+}
+
+func (s *Server) handleHandoffPreview(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	var req handoff.HandoffPreviewInput
+	if !decodeStrictJSON(w, r, maxHandoffBodyBytes, &req) {
+		return
+	}
+	hof, err := s.handoffs.GenerateHandoffPreview(r.Context(), req, scopes...)
+	if err != nil {
+		writeHandoffError(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusCreated, map[string]any{"handoff": hof})
+}
+
+func (s *Server) handleHandoffRecover(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	var req handoff.RecoverHandoffInput
+	if !decodeStrictJSON(w, r, maxHandoffBodyBytes, &req) {
+		return
+	}
+	hof, err := s.handoffs.RecoverHandoff(r.Context(), req, scopes...)
+	if err != nil {
+		writeHandoffError(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusCreated, map[string]any{"handoff": hof})
+}
+
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, r, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return false
+		}
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "unexpected trailing data"})
+		return false
+	}
+	return true
+}
+
+func writeHandoffError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, handoff.ErrInvalidInput):
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	case errors.Is(err, handoff.ErrNotFound):
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+	case errors.Is(err, handoff.ErrConflict):
+		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "conflict"})
+	case errors.Is(err, handoff.ErrPolicyDenied):
+		writeJSON(w, r, http.StatusForbidden, map[string]string{"error": "policy denied"})
+	case errors.Is(err, handoff.ErrUnsupportedSchema):
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "schema unsupported"})
+	case errors.Is(err, handoff.ErrCrossScopeConflict), errors.Is(err, project.ErrInsecurePermissions):
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "registry integrity error"})
+	default:
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+	}
 }
 
 func writeStoreError(w http.ResponseWriter, r *http.Request, err error) {
@@ -389,10 +549,14 @@ func safeLogMethod(m string) string {
 func safeLogRoute(p string) string {
 	switch {
 	case p == "/", p == "/healthz", p == "/api/v1/health", p == "/api/v1/smoke",
-		p == "/api/v1/projects", p == "/api/v1/config-roots":
+		p == "/api/v1/projects", p == "/api/v1/config-roots",
+		p == "/api/v1/checkpoints", p == "/api/v1/handoffs",
+		p == "/api/v1/handoffs/preview", p == "/api/v1/handoffs/recover":
 		return p
 	case strings.HasPrefix(p, "/api/v1/projects/"):
 		return "/api/v1/projects/{id}"
+	case strings.HasPrefix(p, "/api/v1/checkpoints/") && strings.HasSuffix(p, "/notes"):
+		return "/api/v1/checkpoints/{id}/notes"
 	case strings.HasPrefix(p, "/assets/"):
 		return "/assets/*"
 	default:

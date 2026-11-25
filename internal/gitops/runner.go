@@ -19,6 +19,7 @@ var allowedGitSubcommands = map[string]bool{
 	"status":       true,
 	"ls-files":     true,
 	"config":       true,
+	"diff":         true,
 }
 
 type boundedBuffer struct {
