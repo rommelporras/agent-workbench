@@ -2,6 +2,7 @@ package redaction
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -528,4 +529,95 @@ func TestCodexM4FindingsLegacyFloorPayloadAlignmentCarriedForwardApproveAndPEM(t
 	if reloaded.ApprovedByUser {
 		t.Fatalf("ApproveRedaction must not persist ApprovedByUser=true for stale report")
 	}
+}
+
+func TestLegacy93fc314HandoffRebindExportTreatsIdentityUnknown(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hofSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redSvc, err := NewService(store, hofSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repoA := initTestRepo(t, filepath.Join(base, "repo-a"))
+	repoB := initTestRepo(t, filepath.Join(base, "repo-b"))
+	proj, err := store.AddProject(project.AddProjectInput{
+		Scope: project.ScopeWork, Name: "legacy-rebind", RepoPath: repoA,
+		AllowedAgents: []string{"kiro-cli"}, DefaultClassification: "internal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chkA, err := hofSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: proj.ID, TaskRef: "LEG-1",
+		AdvisoryNotes: &handoff.AdvisoryNotes{
+			Objective:          "Legacy 93fc314 handoff",
+			Requirements:       handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+			AcceptanceCriteria: handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+			Constraints:        handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rebind project from A to B, then simulate a 93fc314-written handoff that paired repoB's path
+	// with repoA's HEAD, registration_revision=0, empty git_common_dir, and capture_complete=true.
+	if _, err := store.RebindProject(project.RebindProjectInput{
+		ID: proj.ID, NewRepoPath: repoB, ExpectedRevision: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacyHof, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "LEG-1", SourceCheckpointID: chkA.ID,
+		SourceAgent: "kiro-cli", TargetAgent: "kiro-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyHof.MachineVerified.RepoPath = repoB
+	legacyHof.MachineVerified.GitCommonDir = ""
+	legacyHof.MachineVerified.RegistrationRevision = 0
+	legacyHof.MachineVerified.CaptureComplete = true
+	hofPath := filepath.Join(stateDir, "work", "handoffs", proj.ID, legacyHof.TaskID, legacyHof.ID+".json")
+	if err := os.WriteFile(hofPath, mustMarshalJSON(t, legacyHof), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: legacyHof.ID, DeliveryChannel: ChannelFile})
+	if err != nil {
+		t.Fatalf("PreviewRedaction: %v", err)
+	}
+	res, err := redSvc.ExportHandoff(ExportInput{HandoffID: legacyHof.ID, ReportID: rep.ID, Approve: true})
+	if err != nil {
+		t.Fatalf("ExportHandoff: %v", err)
+	}
+	exported, err := os.ReadFile(res.ExportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := string(exported)
+	if strings.Contains(md, repoB) {
+		t.Fatalf("exported markdown leaked rebound repoB path:\n%s", md)
+	}
+	if !strings.Contains(md, "- **Repository:** unknown") || !strings.Contains(md, "- **Capture Complete:** `false`") {
+		t.Fatalf("exported markdown must mark repository unknown and capture_complete false:\n%s", md)
+	}
+}
+
+func mustMarshalJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(b, '\n')
 }

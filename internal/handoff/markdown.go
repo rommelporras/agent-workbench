@@ -130,7 +130,7 @@ func formatHandoffBody(h Handoff, drop map[string]bool) string {
 	}
 
 	b.WriteString("\n## Machine-Verified State\n\n")
-	if h.MachineVerified.RepoPath == "" {
+	if h.MachineVerified.RepoPath == "" || h.MachineVerified.GitCommonDir == "" || h.MachineVerified.RegistrationRevision < 1 {
 		b.WriteString("- **Repository:** unknown\n")
 	} else {
 		fmt.Fprintf(&b, "- **Repository:** `%s` (registration_revision=%d)\n", escapePlainTextLine(h.MachineVerified.RepoPath), h.MachineVerified.RegistrationRevision)

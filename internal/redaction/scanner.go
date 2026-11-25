@@ -85,6 +85,32 @@ func BuildExportPayload(h handoff.Handoff, effectiveClass, targetAgent string) (
 	if strings.TrimSpace(targetAgent) != "" {
 		exportHof.TargetAgent = strings.TrimSpace(targetAgent)
 	}
+	if exportHof.MachineVerified.RepoPath == "" || exportHof.MachineVerified.GitCommonDir == "" || exportHof.MachineVerified.RegistrationRevision < 1 {
+		exportHof.MachineVerified.RepoPath = ""
+		exportHof.MachineVerified.GitCommonDir = ""
+		exportHof.MachineVerified.RegistrationRevision = 0
+		exportHof.MachineVerified.CaptureComplete = false
+		exportHof.MachineVerified.ObservedTests = handoff.EvaluateObservedTestFreshness(
+			exportHof.MachineVerified.ObservedTests,
+			false,
+			exportHof.MachineVerified.ChangedDuringCapture,
+			exportHof.MachineVerified.WorktreeFingerprint,
+			exportHof.MachineVerified.GitState.UntrackedCount,
+		)
+		const unknownRepoWarn = "repository identity unknown: this handoff predates captured registration identity"
+		hasWarn := false
+		for _, w := range exportHof.CaptureWarnings {
+			if w == unknownRepoWarn {
+				hasWarn = true
+				break
+			}
+		}
+		if !hasWarn {
+			warns := make([]string, len(exportHof.CaptureWarnings), len(exportHof.CaptureWarnings)+1)
+			copy(warns, exportHof.CaptureWarnings)
+			exportHof.CaptureWarnings = append(warns, unknownRepoWarn)
+		}
+	}
 	byteLimit, err := handoff.ModeByteLimit(exportHof.Mode)
 	if err != nil {
 		byteLimit = handoff.StandardMaxBytes
