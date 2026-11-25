@@ -593,4 +593,21 @@ func TestSymlinkByteBudgetExactAndBelowLimit(t *testing.T) {
 	if err28 != nil || !res28.CaptureComplete || res28.BytesRead != 28 || res28.WorktreeFingerprint == "" {
 		t.Fatalf("28-byte exact budget: err=%v res=%+v", err28, res28)
 	}
+
+	// 4. Symlink target >256 bytes (300 bytes): single readlinkat per pass (exact 600 vs 599).
+	if err := os.Remove(symPath); err != nil {
+		t.Fatal(err)
+	}
+	target300 := strings.Repeat("a", 300)
+	if err := os.Symlink(target300, symPath); err != nil {
+		t.Fatal(err)
+	}
+	res599, err599 := Inspect(context.Background(), repo, Limits{MaxTotalReadBytes: 599})
+	if !errors.Is(err599, ErrLimitExceeded) || res599.CaptureComplete || res599.WorktreeFingerprint != "" {
+		t.Fatalf("599-byte budget for 300B target: err=%v res=%+v", err599, res599)
+	}
+	res600, err600 := Inspect(context.Background(), repo, Limits{MaxTotalReadBytes: 600})
+	if err600 != nil || !res600.CaptureComplete || res600.BytesRead != 600 || res600.WorktreeFingerprint == "" {
+		t.Fatalf("600-byte exact budget for 300B target: err=%v res=%+v", err600, res600)
+	}
 }

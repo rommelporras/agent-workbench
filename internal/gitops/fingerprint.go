@@ -547,11 +547,12 @@ func readlinkAtBounded(dirFD int, name string, maxBytes int64) (string, int64, e
 		maxBytes = 0
 	}
 	capLimit := maxBytes + 1
-	initSize := int64(256)
+	initSize := int64(4096)
 	if capLimit < initSize {
 		initSize = capLimit
 	}
 	buf := make([]byte, initSize)
+	var totalBytes int64
 	for {
 		n, _, errno := syscall.Syscall6(
 			syscall.SYS_READLINKAT,
@@ -563,17 +564,22 @@ func readlinkAtBounded(dirFD int, name string, maxBytes int64) (string, int64, e
 			0,
 		)
 		if errno != 0 {
-			return "", 0, errno
+			return "", totalBytes, errno
 		}
-		if int64(n) > maxBytes {
-			return "", int64(n), fmt.Errorf("%w: symlink target exceeded byte budget (%d)", ErrLimitExceeded, maxBytes)
+		totalBytes += int64(n)
+		if totalBytes > maxBytes {
+			return "", totalBytes, fmt.Errorf("%w: symlink target exceeded byte budget (%d)", ErrLimitExceeded, maxBytes)
 		}
 		if int(n) < len(buf) {
-			return string(buf[:n]), int64(n), nil
+			return string(buf[:n]), totalBytes, nil
+		}
+		remCap := (maxBytes - totalBytes) + 1
+		if remCap <= 0 {
+			return "", totalBytes, fmt.Errorf("%w: symlink target exceeded byte budget (%d)", ErrLimitExceeded, maxBytes)
 		}
 		nextSize := int64(len(buf)) * 2
-		if nextSize > capLimit {
-			nextSize = capLimit
+		if nextSize > remCap {
+			nextSize = remCap
 		}
 		buf = make([]byte, nextSize)
 	}
