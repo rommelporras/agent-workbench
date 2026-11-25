@@ -14,16 +14,13 @@ check_num_rule() {
   local f="$1"
   local rc=0
   if [ "$(basename "$f")" = "package-lock.json" ]; then
-    # Exclude only npm SHA integrity hash lines; still scan resolved URLs and all other fields.
-    local tmp_filtered
+    # Exclude only npm SHA integrity values; still scan resolved URLs and all other fields.
+    local tmp_filtered grc=0
     tmp_filtered="$(mktemp)"
-    if ! grep -v '"integrity":' -- "$f" > "$tmp_filtered"; then
-      local grc=$?
+    sed -E 's/"integrity"[[:space:]]*:[[:space:]]*"[^"]*"/"integrity": ""/g' -- "$f" > "$tmp_filtered" || grc=$?
+    if [ "$grc" -ne 0 ]; then
       rm -f "$tmp_filtered"
-      if [ "$grc" -gt 1 ]; then
-        return 2
-      fi
-      return 1
+      return 2
     fi
     grep -qP -e "$NUM_PAT" -- "$tmp_filtered" || rc=$?
     rm -f "$tmp_filtered"

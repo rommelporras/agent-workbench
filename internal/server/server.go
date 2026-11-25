@@ -139,19 +139,24 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 	milestone := "m0"
 	ceiling := "zero-login-m0"
-	if s.opts.EnablePersonalReads || s.opts.EnableWorkReads {
+	enabledScopes := s.allowedReadScopes()
+	if enabledScopes == nil {
+		enabledScopes = []project.Scope{}
+	}
+	if len(enabledScopes) > 0 {
 		milestone = "m1"
 		ceiling = "gated-reads-m1"
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
-		"status":      "ok",
-		"product":     "agent-workbench",
-		"version":     s.version,
-		"instance_id": s.instanceID,
-		"milestone":   milestone,
-		"listen_addr": s.auth.ListenAddr,
-		"ceiling":     ceiling,
-		"smoke_count": s.smokeCount.Load(),
+		"status":              "ok",
+		"product":             "agent-workbench",
+		"version":             s.version,
+		"instance_id":         s.instanceID,
+		"milestone":           milestone,
+		"listen_addr":         s.auth.ListenAddr,
+		"ceiling":             ceiling,
+		"enabled_read_scopes": enabledScopes,
+		"smoke_count":         s.smokeCount.Load(),
 	})
 }
 
@@ -293,6 +298,8 @@ func writeStoreError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid request"})
 	case errors.Is(err, project.ErrUnsupportedSchema):
 		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "registry schema unsupported"})
+	case errors.Is(err, project.ErrCrossScopeConflict), errors.Is(err, project.ErrInsecurePermissions):
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "registry integrity error"})
 	default:
 		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 	}

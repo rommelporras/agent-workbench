@@ -145,7 +145,28 @@ func TestCLIProjectConfigAndDoctorWorkflow(t *testing.T) {
 		t.Fatalf("doctor failed (%d): out=%q err=%q", code, out, errOut)
 	}
 
-	// 7. Corrupt schema_version causes doctor to exit 1.
+	// 7. Missing/moved registered checkout causes doctor to exit 1.
+	if err := os.RemoveAll(repo2); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ = runCLI("doctor")
+	if code != 1 || !strings.Contains(out, "unhealthy") {
+		t.Fatalf("expected doctor exit 1 on missing checkout, got code=%d out=%q", code, out)
+	}
+
+	// 8. Permissive stateDir (0755) causes doctor to exit 1.
+	if err := os.Chmod(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ = runCLI("doctor")
+	if code != 1 {
+		t.Fatalf("expected doctor exit 1 on permissive stateDir, got %d", code)
+	}
+
+	// 9. Corrupt schema_version causes doctor to exit 1.
+	if err := os.Chmod(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(stateDir, "personal", "registry", "projects.json"), []byte(`{"schema_version":99,"projects":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

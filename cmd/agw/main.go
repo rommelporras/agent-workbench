@@ -95,8 +95,8 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	port := fs.Int("port", security.DefaultPort, "loopback port to bind (127.0.0.1:<port>)")
-	enablePersonal := fs.Bool("enable-personal-reads", false, "enable read-only HTTP GET for personal scope")
-	enableWork := fs.Bool("enable-work-reads", false, "enable read-only HTTP GET for work scope")
+	enablePersonal := fs.Bool("enable-personal-reads", false, "enable read-only HTTP GET for personal scope (WARNING: loopback TCP has no user identity; any reachable local process can read personal metadata)")
+	enableWork := fs.Bool("enable-work-reads", false, "enable read-only HTTP GET for work scope (WARNING: loopback TCP has no user identity; any reachable local process can read work metadata)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -482,9 +482,15 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		} else if !pInsp.Exists && !wInsp.Exists {
 			registryStatus = "uninitialized (read-only check; zero files created)"
 		} else {
-			registryStatus = fmt.Sprintf("ok (personal=%d projects/%d configs/%d tasks, work=%d projects/%d configs/%d tasks)",
-				pInsp.Projects, pInsp.ConfigRoots, pInsp.Tasks,
-				wInsp.Projects, wInsp.ConfigRoots, wInsp.Tasks)
+			unhealthy := append(append([]string{}, pInsp.UnhealthyRoots...), wInsp.UnhealthyRoots...)
+			if len(unhealthy) > 0 {
+				registryStatus = fmt.Sprintf("unhealthy (%d broken roots: %s)", len(unhealthy), strings.Join(unhealthy, "; "))
+				exitCode = 1
+			} else {
+				registryStatus = fmt.Sprintf("ok (personal=%d projects/%d configs/%d tasks, work=%d projects/%d configs/%d tasks)",
+					pInsp.Projects, pInsp.ConfigRoots, pInsp.Tasks,
+					wInsp.Projects, wInsp.ConfigRoots, wInsp.Tasks)
+			}
 		}
 	}
 

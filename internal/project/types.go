@@ -51,6 +51,8 @@ var (
 	ErrStateInsideRepo = errors.New("state directory must not overlap repository or config root")
 	// ErrInsecurePermissions indicates an on-disk state directory or file has permissive permissions or is a symlink.
 	ErrInsecurePermissions = errors.New("insecure state directory or file permissions")
+	// ErrDurabilityUncertain indicates an atomic rename succeeded but parent directory fsync failed.
+	ErrDurabilityUncertain = errors.New("rename completed but directory sync failed")
 )
 
 var allowedAgents = []string{
@@ -271,9 +273,10 @@ type GitResolution struct {
 
 // ScopeInspection summarizes read-only doctor checks for one scope.
 type ScopeInspection struct {
-	Scope       Scope
-	Exists      bool
-	Projects    int
-	ConfigRoots int
-	Tasks       int
+	Scope          Scope
+	Exists         bool
+	Projects       int
+	ConfigRoots    int
+	Tasks          int
+	UnhealthyRoots []string
 }

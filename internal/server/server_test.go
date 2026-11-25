@@ -480,4 +480,44 @@ func TestGatedRegistryReadAPIs(t *testing.T) {
 	if strings.Contains(logs, pProj.ID) || strings.Contains(logs, wProj.ID) {
 		t.Fatalf("project ID leaked into logs: %s", logs)
 	}
+
+	// Health reports enabled_read_scopes.
+	hw := doReq(personalSrv, http.MethodGet, "/api/v1/health")
+	if hw.Code != http.StatusOK || !strings.Contains(hw.Body.String(), `"enabled_read_scopes":["personal"]`) {
+		t.Fatalf("expected enabled_read_scopes in /api/v1/health, got %d %s", hw.Code, hw.Body.String())
+	}
+
+	// Opted-in reads on fresh non-existent stateDir must not create directories/locks.
+	freshState := filepath.Join(base, "fresh-http-state")
+	freshStore, err := project.NewStore(freshState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshSrv, err := server.NewWithOptions(auth, "test", testStaticFS(), nil, server.Options{
+		Store:               freshStore,
+		EnablePersonalReads: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw := doReq(freshSrv, http.MethodGet, "/api/v1/projects")
+	if fw.Code != http.StatusOK || !strings.Contains(fw.Body.String(), `"projects":[]`) {
+		t.Fatalf("fresh GET /api/v1/projects = %d %s", fw.Code, fw.Body.String())
+	}
+	if _, err := os.Stat(freshState); !os.IsNotExist(err) {
+		t.Fatalf("HTTP GET created stateDir on disk: stat err=%v", err)
+	}
+
+	// Misplaced work record in personal store returns 500 rather than leaking via personal-only HTTP.
+	if err := os.WriteFile(
+		filepath.Join(base, "state", "personal", "registry", "projects.json"),
+		[]byte(`{"schema_version":1,"projects":[{"schema_version":1,"id":"proj_0123456789abcdef","scope":"work"}]}`),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	mw := doReq(personalSrv, http.MethodGet, "/api/v1/projects")
+	if mw.Code != http.StatusInternalServerError {
+		t.Fatalf("misplaced work record GET = %d, want 500", mw.Code)
+	}
 }

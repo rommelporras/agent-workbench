@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -564,5 +565,137 @@ func TestConfigRootsAndOpaqueTaskMapping(t *testing.T) {
 	}
 	if m1.TaskID != m2.TaskID {
 		t.Fatalf("task id not deterministic/idempotent: %s != %s", m1.TaskID, m2.TaskID)
+	}
+}
+
+func TestReadOnlyNonMutatingAndCrossScopeEdgeCases(t *testing.T) {
+	base := t.TempDir()
+	freshState := filepath.Join(base, "fresh-state")
+	freshStore, err := NewStore(freshState)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reads on non-existent stateDir must not create any directories or lock files.
+	if projs, err := freshStore.ListProjects(); err != nil || len(projs) != 0 {
+		t.Fatalf("ListProjects on fresh state = (%v, %v)", projs, err)
+	}
+	if cfgs, err := freshStore.ListConfigRoots(); err != nil || len(cfgs) != 0 {
+		t.Fatalf("ListConfigRoots on fresh state = (%v, %v)", cfgs, err)
+	}
+	if _, err := freshStore.GetProject("proj_0123456789abcdef"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetProject on fresh state = %v, want ErrNotFound", err)
+	}
+	if _, err := os.Stat(freshState); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read operations mutated freshState: stat err = %v", err)
+	}
+
+	// 2. GitCommonDir inside opposite scope's RepoPath must be rejected.
+	stateDir := filepath.Join(base, "state")
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outerRepo := initGitRepo(t, filepath.Join(base, "outer-repo"))
+	// Create a bare git common dir inside outerRepo's subdirectory and a detached worktree pointing to it.
+	innerCommon := filepath.Join(outerRepo, "embedded-common.git")
+	runGit(t, outerRepo, "init", "--bare", innerCommon)
+	// Register outerRepo in personal scope.
+	if _, err := store.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "outer",
+		RepoPath:      outerRepo,
+		AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Separate checkout outside outerRepo using --separate-git-dir inside outerRepo.
+	sepCheckout := filepath.Join(base, "sep-checkout")
+	if err := os.MkdirAll(sepCheckout, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, sepCheckout, "init", "--separate-git-dir", filepath.Join(outerRepo, "sep-gitdir"))
+	if _, err := store.AddProject(AddProjectInput{
+		Scope:         ScopeWork,
+		Name:          "sep-work",
+		RepoPath:      sepCheckout,
+		AllowedAgents: []string{"codex-cli"},
+	}); !errors.Is(err, ErrCrossScopeConflict) {
+		t.Fatalf("git_common_dir inside opposite RepoPath error = %v, want ErrCrossScopeConflict", err)
+	}
+
+	// 3. Symlinked ConfigRoot pointing to FIFO must be rejected.
+	fifoPath := filepath.Join(base, "test.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	symFifo := filepath.Join(base, "sym-fifo")
+	if err := os.Symlink(fifoPath, symFifo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddConfigRoot(AddConfigRootInput{
+		Scope:   ScopePersonal,
+		Tool:    "codex-cli",
+		Surface: SurfaceWSLCLI,
+		Path:    symFifo,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("symlink to FIFO error = %v, want ErrInvalidInput", err)
+	}
+
+	// 4. Misplaced work record inside personal projects.json or config-roots.json fails closed.
+	projFile := filepath.Join(stateDir, "personal", "registry", "projects.json")
+	if err := os.WriteFile(projFile, []byte(`{"schema_version":1,"projects":[{"schema_version":1,"id":"proj_0123456789abcdef","scope":"work"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ListProjects(ScopePersonal); !errors.Is(err, ErrCrossScopeConflict) {
+		t.Fatalf("misplaced work project error = %v, want ErrCrossScopeConflict", err)
+	}
+}
+
+func TestInspectScopeReadOnlyChecksStateDirAndRootHealth(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := initGitRepo(t, filepath.Join(base, "health-repo"))
+	if _, err := store.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "health-proj",
+		RepoPath:      repoDir,
+		AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Healthy initially.
+	insp, err := store.InspectScopeReadOnly(ScopePersonal)
+	if err != nil {
+		t.Fatalf("InspectScopeReadOnly: %v", err)
+	}
+	if len(insp.UnhealthyRoots) != 0 {
+		t.Fatalf("expected 0 unhealthy roots, got %v", insp.UnhealthyRoots)
+	}
+
+	// Moving registered checkout reports unhealthy root.
+	movedDir := filepath.Join(base, "moved-repo")
+	if err := os.Rename(repoDir, movedDir); err != nil {
+		t.Fatal(err)
+	}
+	insp, err = store.InspectScopeReadOnly(ScopePersonal)
+	if err != nil {
+		t.Fatalf("InspectScopeReadOnly after move: %v", err)
+	}
+	if len(insp.UnhealthyRoots) != 1 {
+		t.Fatalf("expected 1 unhealthy root after move, got %v", insp.UnhealthyRoots)
+	}
+
+	// Permissive stateDir (0755) fails with ErrInsecurePermissions.
+	if err := os.Chmod(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InspectScopeReadOnly(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("expected ErrInsecurePermissions for 0755 stateDir, got %v", err)
 	}
 }

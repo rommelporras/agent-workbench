@@ -66,6 +66,9 @@ export default function App() {
     }
   }
 
+  const enabledScopes = health?.enabled_read_scopes ?? [];
+  const hasEnabledReads = enabledScopes.length > 0;
+
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col lg:flex-row">
       {/* Sidebar (collapses to top bar below lg) */}
@@ -76,7 +79,12 @@ export default function App() {
               <div className="text-sm font-semibold tracking-tight text-zinc-100">Agent Workbench</div>
               <div className="text-xs text-zinc-400 font-mono">agw · loopback</div>
             </div>
-            <Badge variant="success">M0</Badge>
+            <Badge
+              variant={hasEnabledReads ? "outline" : "success"}
+              className={hasEnabledReads ? "border-amber-500/40 bg-amber-500/15 text-amber-300" : undefined}
+            >
+              {hasEnabledReads ? "M1" : "M0"}
+            </Badge>
           </div>
 
           <nav aria-label="Primary">
@@ -120,11 +128,13 @@ export default function App() {
 
         <div className="hidden lg:block rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs text-zinc-400 space-y-1.5">
           <div className="flex items-center gap-1.5 font-medium text-zinc-200">
-            <Lock className="h-3.5 w-3.5 text-emerald-400" />
-            Zero-Login M0 Ceiling
+            <Lock className={`h-3.5 w-3.5 ${hasEnabledReads ? "text-amber-400" : "text-emerald-400"}`} />
+            {hasEnabledReads ? `Opt-In HTTP Reads (${enabledScopes.join(", ")})` : "Zero-Login M0 Ceiling"}
           </div>
           <p className="leading-relaxed">
-            Real repositories and native agent configs are disconnected. High-impact export &amp; restore stay CLI-only.
+            {hasEnabledReads
+              ? `Read-only registry HTTP GET enabled for ${enabledScopes.join(", ")}. Loopback TCP carries no user identity; any reachable local caller can read enabled scopes. Registration, export & restore stay CLI-only.`
+              : "Real repositories and native agent configs are disconnected. High-impact export & restore stay CLI-only."}
           </p>
         </div>
       </aside>

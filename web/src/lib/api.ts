@@ -6,6 +6,7 @@ export interface HealthResponse {
   milestone: string;
   listen_addr: string;
   ceiling: string;
+  enabled_read_scopes?: string[];
   smoke_count: number;
 }
 

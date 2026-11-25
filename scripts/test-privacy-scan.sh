@@ -71,4 +71,26 @@ if printf "%s" "$lock_out" | grep -qF -e "$SYNTHETIC_ID"; then
   exit 1
 fi
 
-printf "privacy-scan tests: 5/5 passed\n"
+# 6. Empty Git index (zero tracked files) must exit 2.
+EMPTY_REPO="$TMPDIR/empty-repo"
+mkdir -p "$EMPTY_REPO"
+git -C "$EMPTY_REPO" init -q
+rc=0
+(cd "$EMPTY_REPO" && "$SCANNER" >/dev/null 2>&1) || rc=$?
+if [ "$rc" -ne 2 ]; then
+  printf "FAIL: expected exit 2 on empty git index, got %d\n" "$rc" >&2
+  exit 1
+fi
+
+# 7. Same-line integrity + resolved URL in package-lock.json must still exit 1.
+SAME_LINE_LOCK="$TMPDIR/same-line/package-lock.json"
+mkdir -p "$(dirname "$SAME_LINE_LOCK")"
+printf '{"integrity": "sha512-%s", "resolved": "https://example.invalid/%s.tgz"}\n' "$SYNTHETIC_ID" "$SYNTHETIC_ID" > "$SAME_LINE_LOCK"
+rc=0
+"$SCANNER" "$SAME_LINE_LOCK" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -ne 1 ]; then
+  printf "FAIL: expected exit 1 for same-line integrity+resolved numeric ID, got %d\n" "$rc" >&2
+  exit 1
+fi
+
+printf "privacy-scan tests: 7/7 passed\n"
