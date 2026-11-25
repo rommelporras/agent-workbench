@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 )
@@ -76,15 +75,31 @@ var defaultRules = []scanRule{
 	},
 }
 
-// BuildExportPayload constructs the deterministic sanitized export Markdown payload
-// and returns both the payload string and its "sha256:<hex>" digest.
-func BuildExportPayload(h handoff.Handoff) (string, string) {
-	payload := h.MarkdownPreview
+// BuildExportPayload renders the deterministic export Markdown aligned with effectiveClass
+// and targetAgent, returning the updated Handoff, payload string, and "sha256:<hex>" digest.
+func BuildExportPayload(h handoff.Handoff, effectiveClass, targetAgent string) (handoff.Handoff, string, string) {
+	exportHof := h
+	if strings.TrimSpace(effectiveClass) != "" {
+		exportHof.Classification = strings.TrimSpace(effectiveClass)
+	}
+	if strings.TrimSpace(targetAgent) != "" {
+		exportHof.TargetAgent = strings.TrimSpace(targetAgent)
+	}
+	byteLimit, err := handoff.ModeByteLimit(exportHof.Mode)
+	if err != nil {
+		byteLimit = handoff.StandardMaxBytes
+	}
+	md, estTok, omitted := handoff.RenderMarkdownPreview(exportHof, byteLimit)
+	exportHof.MarkdownPreview = md
+	exportHof.EstimatedTokens = estTok
+	exportHof.OmittedSections = omitted
+
+	payload := md
 	if !strings.HasSuffix(payload, "\n") {
 		payload += "\n"
 	}
 	sum := sha256.Sum256([]byte(payload))
-	return payload, "sha256:" + hex.EncodeToString(sum[:])
+	return exportHof, payload, "sha256:" + hex.EncodeToString(sum[:])
 }
 
 type matchSpan struct {
@@ -95,7 +110,7 @@ type matchSpan struct {
 }
 
 // ScanArtifact inspects the full export artifact—body payload, filenames, branch/upstream names,
-// repository metadata, and advisory notes—returning deterministic findings with masked previews.
+// repository metadata, and advisory notes—returning deterministic findings with zero raw context.
 func ScanArtifact(h handoff.Handoff, payload string) []RedactionFinding {
 	findings := []RedactionFinding{}
 
@@ -134,7 +149,7 @@ func ScanArtifact(h handoff.Handoff, payload string) []RedactionFinding {
 				RuleID:          sp.ruleID,
 				Severity:        sp.severity,
 				Location:        location,
-				RedactedPreview: maskSpan(text, sp, spans),
+				RedactedPreview: "[REDACTED:" + sp.ruleID + "]",
 			})
 		}
 	}
@@ -187,46 +202,4 @@ func ScanArtifact(h handoff.Handoff, payload string) []RedactionFinding {
 		scanField(fmt.Sprintf("advisory_agent_notes.reported_tests[%d].summary", i), rt.Summary)
 	}
 	return findings
-}
-
-func maskSpan(text string, target matchSpan, all []matchSpan) string {
-	ctxStart := target.start - 16
-	if ctxStart < 0 {
-		ctxStart = 0
-	}
-	for ctxStart < target.start && !utf8.RuneStart(text[ctxStart]) {
-		ctxStart++
-	}
-	ctxEnd := target.end + 16
-	if ctxEnd > len(text) {
-		ctxEnd = len(text)
-	}
-	for ctxEnd > target.end && ctxEnd < len(text) && !utf8.RuneStart(text[ctxEnd]) {
-		ctxEnd--
-	}
-
-	var b strings.Builder
-	cursor := ctxStart
-	for _, sp := range all {
-		if sp.end <= cursor || sp.start >= ctxEnd {
-			continue
-		}
-		s := sp.start
-		if s < cursor {
-			s = cursor
-		}
-		e := sp.end
-		if e > ctxEnd {
-			e = ctxEnd
-		}
-		if s > cursor {
-			b.WriteString(strings.ReplaceAll(text[cursor:s], "\n", " "))
-		}
-		b.WriteString("[REDACTED:" + sp.ruleID + "]")
-		cursor = e
-	}
-	if cursor < ctxEnd {
-		b.WriteString(strings.ReplaceAll(text[cursor:ctxEnd], "\n", " "))
-	}
-	return b.String()
 }

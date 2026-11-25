@@ -419,3 +419,25 @@ func TestCLIHandoffExportWorkflow(t *testing.T) {
 		t.Fatalf("unexpected export output: %s", out.String())
 	}
 }
+
+func TestClipboardHelperFailureDiscardsOutput(t *testing.T) {
+	binDir := t.TempDir()
+	helper := filepath.Join(binDir, "clip.exe")
+	sentinel := "SECRET_HANDOFF_PAYLOAD_ECHO"
+	script := "#!/bin/sh\necho " + sentinel + "\necho " + sentinel + " >&2\nexit 1\n"
+	if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	err := defaultClipboardWriter("sensitive-content")
+	if err == nil {
+		t.Fatalf("expected error from failing clipboard helper")
+	}
+	if !strings.Contains(err.Error(), "clip.exe failed") {
+		t.Fatalf("expected helper name in error, got %v", err)
+	}
+	if strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("clipboard error leaked helper stdout/stderr: %v", err)
+	}
+}

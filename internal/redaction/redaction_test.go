@@ -356,3 +356,176 @@ func TestRedactionAuditFixesAdjacentSecretsStaleHandoffAndBindingOrder(t *testin
 		t.Fatalf("stale handoff PreviewRedaction err = %v, want ErrConflict", err)
 	}
 }
+
+func TestCodexM4FindingsLegacyFloorPayloadAlignmentCarriedForwardApproveAndPEM(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hofSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redSvc, err := NewService(store, hofSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Finding 5: PEM header followed by body bytes must never expose body bytes in redacted_preview.
+	pemPayload := "-----BEGIN " + "RSA PRIVATE" + " KEY-----\nMIIEowIBAAKCAQEAsecretbody"
+	pemFindings := ScanArtifact(handoff.Handoff{}, pemPayload)
+	if len(pemFindings) != 1 || pemFindings[0].RedactedPreview != "[REDACTED:private_key_header]" {
+		t.Fatalf("unexpected PEM finding: %+v", pemFindings)
+	}
+
+	repo := initTestRepo(t, filepath.Join(base, "repo-codex"))
+	proj, err := store.AddProject(project.AddProjectInput{
+		Scope: project.ScopeWork, Name: "codex-m4", RepoPath: repo,
+		AllowedAgents: []string{"kiro-cli", "kiro-ide"}, DefaultClassification: "internal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Finding 1 & 2: Legacy internal handoff + subsequent sensitive handoff + tasks.json reset to pre-upgrade.
+	chkA, err := hofSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: proj.ID, TaskRef: "CM4-1",
+		AdvisoryNotes: &handoff.AdvisoryNotes{
+			Objective:          "A notes",
+			Requirements:       handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+			AcceptanceCriteria: handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+			Constraints:        handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldInternalHof, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "CM4-1", SourceCheckpointID: chkA.ID,
+		SourceAgent: "kiro-cli", TargetAgent: "kiro-cli", Classification: "internal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "CM4-1", SourceCheckpointID: chkA.ID,
+		SourceAgent: "kiro-cli", TargetAgent: "kiro-cli", Classification: "sensitive",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate 93fc314 tasks.json lacking persisted classification floor.
+	tasksPath := filepath.Join(stateDir, "work", "registry", "tasks.json")
+	rawTasks, err := os.ReadFile(tasksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchedTasks := strings.ReplaceAll(string(rawTasks), `"classification": "sensitive"`, `"classification": ""`)
+	patchedTasks = strings.ReplaceAll(patchedTasks, `"classification_history_checked": true`, `"classification_history_checked": false`)
+	if err := os.WriteFile(tasksPath, []byte(patchedTasks), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Finding 1: PreviewRedaction on older internal handoff reconciles historical sensitive floor & blocks clipboard.
+	clipRep, err := redSvc.PreviewRedaction(PreviewInput{
+		HandoffID: oldInternalHof.ID, DeliveryChannel: ChannelClipboard,
+	})
+	if err != nil {
+		t.Fatalf("PreviewRedaction legacy floor: %v", err)
+	}
+	if clipRep.EffectiveClassification != "sensitive" || !clipRep.BlockedByPolicy {
+		t.Fatalf("expected sensitive & blocked clipboard, got class=%s blocked=%v", clipRep.EffectiveClassification, clipRep.BlockedByPolicy)
+	}
+
+	// Finding 2: Exporting oldInternalHof (which had internal & kiro-cli) with target kiro-ide produces
+	// delivered Markdown naming both `sensitive` and `kiro-ide`, matching report & result.
+	fileRep, err := redSvc.PreviewRedaction(PreviewInput{
+		HandoffID: oldInternalHof.ID, TargetAgent: "kiro-ide", DeliveryChannel: ChannelFile,
+	})
+	if err != nil || fileRep.EffectiveClassification != "sensitive" || fileRep.BlockedByPolicy {
+		t.Fatalf("expected eligible sensitive file report, err=%v rep=%+v", err, fileRep)
+	}
+	expRes, err := redSvc.ExportHandoff(ExportInput{HandoffID: oldInternalHof.ID, ReportID: fileRep.ID, Approve: true})
+	if err != nil {
+		t.Fatalf("ExportHandoff aligned payload: %v", err)
+	}
+	exportedBytes, err := os.ReadFile(expRes.ExportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(exportedBytes), "`sensitive`") || !strings.Contains(string(exportedBytes), "`kiro-ide`") {
+		t.Fatalf("delivered markdown mismatched approved metadata:\n%s", string(exportedBytes))
+	}
+
+	// Finding 3: Carried-forward notes (chkB has no notes, notes carried from chkA).
+	// Adding notes to chkB invalidates carried-forward approval!
+	chkB, err := hofSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: proj.ID, TaskRef: "CM4-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	carriedHof, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "CM4-1", SourceAgent: "kiro-cli", TargetAgent: "kiro-cli",
+	})
+	if err != nil || carriedHof.NotesCheckpointID != chkA.ID || carriedHof.SourceCheckpointID != chkB.ID {
+		t.Fatalf("expected carried-forward handoff from chkA->chkB, err=%v hof=%+v", err, carriedHof)
+	}
+	carriedRep, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: carriedHof.ID, TargetAgent: "kiro-cli", DeliveryChannel: ChannelFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redSvc.ApproveRedaction(ApproveInput{ReportID: carriedRep.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hofSvc.UpdateCheckpointNotes(handoff.UpdateNotesInput{
+		CheckpointID: chkB.ID, ExpectedNotesRevision: 0,
+		AdvisoryNotes: handoff.AdvisoryNotes{
+			Objective:          "B now has notes",
+			Requirements:       handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+			AcceptanceCriteria: handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+			Constraints:        handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redSvc.ExportHandoff(ExportInput{HandoffID: carriedHof.ID, ReportID: carriedRep.ID}); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("carried-forward evidence notes drift err = %v, want ErrApprovalInvalid", err)
+	}
+
+	// Finding 4: Standalone ApproveRedaction rejects stale report and leaves ApprovedByUser == false.
+	freshHof, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "CM4-1", SourceCheckpointID: chkB.ID,
+		SourceAgent: "kiro-cli", TargetAgent: "kiro-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleRep, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: freshHof.ID, TargetAgent: "kiro-cli", DeliveryChannel: ChannelFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hofSvc.UpdateCheckpointNotes(handoff.UpdateNotesInput{
+		CheckpointID: chkB.ID, ExpectedNotesRevision: 1,
+		AdvisoryNotes: handoff.AdvisoryNotes{
+			Objective:          "B edited after preview",
+			Requirements:       handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+			AcceptanceCriteria: handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+			Constraints:        handoff.StructuredList{ListState: handoff.ListStateConfirmedEmpty},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redSvc.ApproveRedaction(ApproveInput{ReportID: staleRep.ID}); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("standalone ApproveRedaction on stale report err = %v, want ErrApprovalInvalid", err)
+	}
+	reloaded, err := redSvc.GetReport(staleRep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ApprovedByUser {
+		t.Fatalf("ApproveRedaction must not persist ApprovedByUser=true for stale report")
+	}
+}

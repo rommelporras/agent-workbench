@@ -92,6 +92,7 @@ type RedactionReport struct {
 	ScannerRevision         int                `json:"scanner_revision"`
 	PolicyRevision          int                `json:"policy_revision"`
 	NotesRevision           int                `json:"notes_revision"`
+	EvidenceNotesRevision   int                `json:"evidence_notes_revision"`
 	TargetAgent             string             `json:"target_agent"`
 	EffectiveClassification string             `json:"effective_classification"`
 	ScanOutcome             string             `json:"scan_outcome"`

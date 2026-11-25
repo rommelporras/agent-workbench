@@ -949,10 +949,12 @@ func defaultClipboardWriter(payload string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		cmd := exec.CommandContext(ctx, path, args[1:]...)
 		cmd.Stdin = strings.NewReader(payload)
-		out, runErr := cmd.CombinedOutput()
+		cmd.Stdout = io.Discard
+		cmd.Stderr = io.Discard
+		runErr := cmd.Run()
 		cancel()
 		if runErr != nil {
-			return fmt.Errorf("%s failed: %w (%s)", args[0], runErr, strings.TrimSpace(string(out)))
+			return fmt.Errorf("%s failed: %w", args[0], runErr)
 		}
 		return nil
 	}

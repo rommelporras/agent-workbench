@@ -114,21 +114,20 @@ func (s *Service) PreviewRedaction(input PreviewInput, allowedScopes ...project.
 		if err != nil {
 			return err
 		}
-		effectiveClass, err := deriveEffectiveClassification(proj, taskMap, curHof)
+		effectiveClass, err := s.reconcileEffectiveClassificationLocked(scopeDir, proj, taskMap, curHof)
 		if err != nil {
 			return err
 		}
-		notesRev, err := currentNotesRevisionLocked(scopeDir, curHof)
+		notesRev, evidenceRev, err := currentCheckpointNotesRevisionsLocked(scopeDir, curHof)
 		if err != nil {
 			return err
 		}
-		if curHof.SourceNotesRevision != notesRev {
-			return fmt.Errorf("%w: handoff %s notes_revision %d is stale (checkpoint is at %d); regenerate handoff preview",
-				ErrConflict, curHof.ID, curHof.SourceNotesRevision, notesRev)
+		if err := validateHandoffNotesFreshness(curHof, notesRev, evidenceRev, ErrConflict); err != nil {
+			return err
 		}
 
-		payload, payloadSHA := BuildExportPayload(curHof)
-		findings := ScanArtifact(curHof, payload)
+		exportHof, payload, payloadSHA := BuildExportPayload(curHof, effectiveClass, targetAgent)
+		findings := ScanArtifact(exportHof, payload)
 		scanOutcome := OutcomePassed
 		if len(findings) > 0 {
 			scanOutcome = OutcomeFailed
@@ -151,6 +150,7 @@ func (s *Service) PreviewRedaction(input PreviewInput, allowedScopes ...project.
 			ScannerRevision:         s.scannerRevision,
 			PolicyRevision:          proj.PolicyRevision,
 			NotesRevision:           notesRev,
+			EvidenceNotesRevision:   evidenceRev,
 			TargetAgent:             targetAgent,
 			EffectiveClassification: effectiveClass,
 			ScanOutcome:             scanOutcome,
@@ -174,7 +174,8 @@ func (s *Service) PreviewRedaction(input PreviewInput, allowedScopes ...project.
 	return report, nil
 }
 
-// ApproveRedaction marks a clean, policy-permitted RedactionReport as approved with a bounded TTL.
+// ApproveRedaction marks a clean, policy-permitted RedactionReport as approved with a bounded TTL
+// after re-verifying all live classification, checkpoint, payload, and policy bindings under the scope lock.
 func (s *Service) ApproveRedaction(input ApproveInput, allowedScopes ...project.Scope) (RedactionReport, error) {
 	if !IsValidReportID(input.ReportID) {
 		return RedactionReport{}, fmt.Errorf("%w: invalid report_id %q", ErrInvalidInput, input.ReportID)
@@ -200,12 +201,14 @@ func (s *Service) ApproveRedaction(input ApproveInput, allowedScopes ...project.
 		if cur.ID == "" {
 			return fmt.Errorf("%w: redaction report %s", ErrNotFound, existing.ID)
 		}
-		if cur.ScanOutcome != OutcomePassed || len(cur.Findings) > 0 {
-			return fmt.Errorf("%w: cannot approve failed redaction scan (%d findings)", ErrScanFailed, len(cur.Findings))
+		curHof, err := readHandoffLocked(scopeDir, cur.Scope, cur.ProjectID, cur.TaskID, cur.HandoffID)
+		if err != nil {
+			return err
 		}
-		if cur.BlockedByPolicy {
-			return fmt.Errorf("%w: %s", ErrPolicyDenied, strings.Join(cur.BlockReasons, "; "))
+		if _, _, _, err := s.verifyReportLiveStateLocked(scopeDir, cur, curHof, cur.TargetAgent, cur.DeliveryChannel); err != nil {
+			return err
 		}
+
 		now := s.now()
 		exp := now.Add(s.approvalTTL)
 		cur.ApprovedByUser = true
@@ -270,32 +273,6 @@ func (s *Service) ExportHandoff(input ExportInput) (ExportResult, error) {
 			return fmt.Errorf("%w: report %s belongs to handoff %s, not %s", ErrApprovalInvalid, report.ID, report.HandoffID, curHof.ID)
 		}
 
-		proj, err := s.store.GetProjectInScopeLocked(scopeDir, curHof.Scope, curHof.ProjectID)
-		if err != nil {
-			return mapProjectErr(err)
-		}
-		taskMap, err := readTaskLocked(scopeDir, curHof.ProjectID, curHof.TaskID)
-		if err != nil {
-			return err
-		}
-		effectiveClass, err := deriveEffectiveClassification(proj, taskMap, curHof)
-		if err != nil {
-			return err
-		}
-		notesRev, err := currentNotesRevisionLocked(scopeDir, curHof)
-		if err != nil {
-			return err
-		}
-		if curHof.SourceNotesRevision != notesRev {
-			return fmt.Errorf("%w: handoff %s notes_revision %d is stale (checkpoint is at %d); regenerate handoff preview",
-				ErrApprovalInvalid, curHof.ID, curHof.SourceNotesRevision, notesRev)
-		}
-
-		if curHof.SourceNotesRevision != notesRev {
-			return fmt.Errorf("%w: handoff %s notes_revision %d is stale (checkpoint is at %d); regenerate handoff preview",
-				ErrApprovalInvalid, curHof.ID, curHof.SourceNotesRevision, notesRev)
-		}
-
 		reqAgent := report.TargetAgent
 		if trimmedAgent != "" {
 			reqAgent = trimmedAgent
@@ -303,39 +280,13 @@ func (s *Service) ExportHandoff(input ExportInput) (ExportResult, error) {
 		if input.DeliveryChannel == "" {
 			reqChannel = report.DeliveryChannel
 		}
-
-		payload, payloadSHA := BuildExportPayload(curHof)
-		findings := ScanArtifact(curHof, payload)
-		if len(findings) > 0 {
-			return fmt.Errorf("%w: export-time scan detected %d finding(s)", ErrScanFailed, len(findings))
-		}
-		blockReasons := evaluateExportPolicy(proj, effectiveClass, reqAgent, reqChannel)
-		if len(blockReasons) > 0 {
-			return fmt.Errorf("%w: %s", ErrPolicyDenied, strings.Join(blockReasons, "; "))
-		}
 		if reqChannel == ChannelClipboard && s.clipboardFn == nil {
 			return fmt.Errorf("%w: clipboard delivery not configured", ErrInvalidInput)
 		}
 
-		// Verify all bindings BEFORE persisting ApprovedByUser=true so mismatched
-		// export flags or stale revisions never leave an approval persisted on disk.
-		if report.ScanOutcome != OutcomePassed || len(report.Findings) > 0 {
-			return fmt.Errorf("%w: report %s failed redaction scan", ErrScanFailed, report.ID)
-		}
-		if report.BlockedByPolicy {
-			return fmt.Errorf("%w: %s", ErrPolicyDenied, strings.Join(report.BlockReasons, "; "))
-		}
-		if report.ExportPayloadSHA256 != payloadSHA {
-			return fmt.Errorf("%w: export payload digest mismatch", ErrApprovalInvalid)
-		}
-		if report.DeliveryChannel != reqChannel {
-			return fmt.Errorf("%w: delivery_channel changed (%s != %s)", ErrApprovalInvalid, report.DeliveryChannel, reqChannel)
-		}
-		if report.Scope != curHof.Scope || report.TargetAgent != reqAgent || report.EffectiveClassification != effectiveClass {
-			return fmt.Errorf("%w: scope, target_agent, or effective_classification changed since approval", ErrApprovalInvalid)
-		}
-		if report.NotesRevision != notesRev || report.PolicyRevision != proj.PolicyRevision || report.ScannerRevision != s.scannerRevision {
-			return fmt.Errorf("%w: notes_revision, policy_revision, or scanner_revision changed since approval", ErrApprovalInvalid)
+		effectiveClass, payload, payloadSHA, err := s.verifyReportLiveStateLocked(scopeDir, report, curHof, reqAgent, reqChannel)
+		if err != nil {
+			return err
 		}
 
 		now := s.now()
@@ -511,7 +462,70 @@ func isSensitiveWorkAgent(agent string) bool {
 	return agent == "kiro-cli" || agent == "kiro-ide"
 }
 
-func deriveEffectiveClassification(proj project.Project, taskMap project.TaskMapping, hof handoff.Handoff) (string, error) {
+func (s *Service) verifyReportLiveStateLocked(
+	scopeDir *os.File,
+	report RedactionReport,
+	curHof handoff.Handoff,
+	reqAgent, reqChannel string,
+) (effectiveClass, payload, payloadSHA string, err error) {
+	proj, err := s.store.GetProjectInScopeLocked(scopeDir, curHof.Scope, curHof.ProjectID)
+	if err != nil {
+		return "", "", "", mapProjectErr(err)
+	}
+	taskMap, err := readTaskLocked(scopeDir, curHof.ProjectID, curHof.TaskID)
+	if err != nil {
+		return "", "", "", err
+	}
+	effectiveClass, err = s.reconcileEffectiveClassificationLocked(scopeDir, proj, taskMap, curHof)
+	if err != nil {
+		return "", "", "", err
+	}
+	notesRev, evidenceRev, err := currentCheckpointNotesRevisionsLocked(scopeDir, curHof)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := validateHandoffNotesFreshness(curHof, notesRev, evidenceRev, ErrApprovalInvalid); err != nil {
+		return "", "", "", err
+	}
+
+	exportHof, payload, payloadSHA := BuildExportPayload(curHof, effectiveClass, reqAgent)
+	findings := ScanArtifact(exportHof, payload)
+	if len(findings) > 0 {
+		return "", "", "", fmt.Errorf("%w: live scan detected %d finding(s)", ErrScanFailed, len(findings))
+	}
+	blockReasons := evaluateExportPolicy(proj, effectiveClass, reqAgent, reqChannel)
+	if len(blockReasons) > 0 {
+		return "", "", "", fmt.Errorf("%w: %s", ErrPolicyDenied, strings.Join(blockReasons, "; "))
+	}
+
+	if report.ScanOutcome != OutcomePassed || len(report.Findings) > 0 {
+		return "", "", "", fmt.Errorf("%w: report %s failed redaction scan", ErrScanFailed, report.ID)
+	}
+	if report.BlockedByPolicy {
+		return "", "", "", fmt.Errorf("%w: %s", ErrPolicyDenied, strings.Join(report.BlockReasons, "; "))
+	}
+	if report.ExportPayloadSHA256 != payloadSHA {
+		return "", "", "", fmt.Errorf("%w: export payload digest mismatch", ErrApprovalInvalid)
+	}
+	if report.DeliveryChannel != reqChannel {
+		return "", "", "", fmt.Errorf("%w: delivery_channel changed (%s != %s)", ErrApprovalInvalid, report.DeliveryChannel, reqChannel)
+	}
+	if report.Scope != curHof.Scope || report.TargetAgent != reqAgent || report.EffectiveClassification != effectiveClass {
+		return "", "", "", fmt.Errorf("%w: scope, target_agent, or effective_classification changed since report creation", ErrApprovalInvalid)
+	}
+	if report.NotesRevision != notesRev || report.EvidenceNotesRevision != evidenceRev ||
+		report.PolicyRevision != proj.PolicyRevision || report.ScannerRevision != s.scannerRevision {
+		return "", "", "", fmt.Errorf("%w: notes_revision, policy_revision, or scanner_revision changed since report creation", ErrApprovalInvalid)
+	}
+	return effectiveClass, payload, payloadSHA, nil
+}
+
+func (s *Service) reconcileEffectiveClassificationLocked(
+	scopeDir *os.File,
+	proj project.Project,
+	taskMap project.TaskMapping,
+	curHof handoff.Handoff,
+) (string, error) {
 	defNorm, err := project.ValidateClassification(proj.Scope, proj.DefaultClassification)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrPolicyDenied, err)
@@ -526,8 +540,8 @@ func deriveEffectiveClassification(proj project.Project, taskMap project.TaskMap
 			floor = tc
 		}
 	}
-	if hof.Classification != "" {
-		hc, err := project.ValidateClassification(proj.Scope, hof.Classification)
+	if curHof.Classification != "" {
+		hc, err := project.ValidateClassification(proj.Scope, curHof.Classification)
 		if err != nil {
 			return "", fmt.Errorf("%w: %v", ErrPolicyDenied, err)
 		}
@@ -535,7 +549,73 @@ func deriveEffectiveClassification(proj project.Project, taskMap project.TaskMap
 			floor = hc
 		}
 	}
+
+	if !taskMap.ClassificationHistoryChecked {
+		hDir, exists, err := openTaskDirReadOnly(scopeDir, handoffsDirName, proj.ID, taskMap.TaskID)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			defer hDir.Close()
+			names, err := hDir.Readdirnames(-1)
+			if err != nil {
+				return "", fmt.Errorf("read handoffs dir: %w", err)
+			}
+			for _, fn := range names {
+				if !strings.HasSuffix(fn, ".json") {
+					continue
+				}
+				stem := strings.TrimSuffix(fn, ".json")
+				if !handoff.IsValidHandoffID(stem) {
+					continue
+				}
+				h, err := project.ReadJSONFileAt(hDir, fn, handoff.Handoff{}, func(v handoff.Handoff) error {
+					if v.SchemaVersion != handoff.SchemaVersion {
+						return fmt.Errorf("%w: handoff schema_version=%d", ErrUnsupportedSchema, v.SchemaVersion)
+					}
+					if v.Scope != proj.Scope || v.ID != stem || v.ProjectID != proj.ID || v.TaskID != taskMap.TaskID {
+						return fmt.Errorf("%w: handoff record mismatch", ErrCrossScopeConflict)
+					}
+					return nil
+				})
+				if err != nil {
+					return "", mapProjectErr(err)
+				}
+				hc, err := project.ValidateClassification(proj.Scope, h.Classification)
+				if err != nil {
+					return "", fmt.Errorf("%w: historical handoff %s classification: %v", ErrUnsupportedSchema, h.ID, err)
+				}
+				if project.ClassificationRank(hc) > project.ClassificationRank(floor) {
+					floor = hc
+				}
+			}
+		}
+	}
+
+	if !taskMap.ClassificationHistoryChecked || project.ClassificationRank(floor) > project.ClassificationRank(taskMap.Classification) {
+		if _, err := s.store.RaiseTaskClassificationLocked(scopeDir, proj.Scope, proj.ID, taskMap.TaskID, floor); err != nil {
+			return "", mapProjectErr(err)
+		}
+	}
 	return floor, nil
+}
+
+func openTaskDirReadOnly(scopeDir *os.File, topName, projectID, taskID string) (*os.File, bool, error) {
+	topDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), topName)
+	if err != nil || !exists {
+		return nil, exists, mapProjectErr(err)
+	}
+	defer topDir.Close()
+	pDir, exists, err := project.OpenDirAtReadOnly(int(topDir.Fd()), projectID)
+	if err != nil || !exists {
+		return nil, exists, mapProjectErr(err)
+	}
+	defer pDir.Close()
+	tDir, exists, err := project.OpenDirAtReadOnly(int(pDir.Fd()), taskID)
+	if err != nil || !exists {
+		return nil, exists, mapProjectErr(err)
+	}
+	return tDir, true, nil
 }
 
 func readHandoffLocked(scopeDir *os.File, scope project.Scope, projectID, taskID, handoffID string) (handoff.Handoff, error) {
@@ -609,60 +689,97 @@ func readTaskLocked(scopeDir *os.File, projectID, taskID string) (project.TaskMa
 	return project.TaskMapping{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 }
 
-func currentNotesRevisionLocked(scopeDir *os.File, hof handoff.Handoff) (int, error) {
-	chkID := hof.NotesCheckpointID
-	if chkID == "" {
-		chkID = hof.SourceCheckpointID
+func currentCheckpointNotesRevisionsLocked(scopeDir *os.File, hof handoff.Handoff) (notesRev int, evidenceRev int, err error) {
+	notesChkID := hof.NotesCheckpointID
+	if notesChkID == "" {
+		notesChkID = hof.SourceCheckpointID
 	}
-	if chkID == "" {
-		chkID = hof.LiveCheckpointID
+	if notesChkID == "" {
+		notesChkID = hof.LiveCheckpointID
 	}
-	if chkID == "" {
-		return 0, nil
+	evidenceChkID := hof.LiveCheckpointID
+	if evidenceChkID == "" {
+		evidenceChkID = hof.SourceCheckpointID
 	}
-	topDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), checkpointsDir)
+	if notesChkID == "" && evidenceChkID == "" {
+		return 0, 0, nil
+	}
+
+	tDir, exists, err := openTaskDirReadOnly(scopeDir, checkpointsDir, hof.ProjectID, hof.TaskID)
 	if err != nil {
-		return 0, mapProjectErr(err)
+		return 0, 0, err
 	}
 	if !exists {
-		return 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, chkID)
-	}
-	defer topDir.Close()
-	pDir, exists, err := project.OpenDirAtReadOnly(int(topDir.Fd()), hof.ProjectID)
-	if err != nil {
-		return 0, mapProjectErr(err)
-	}
-	if !exists {
-		return 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, chkID)
-	}
-	defer pDir.Close()
-	tDir, exists, err := project.OpenDirAtReadOnly(int(pDir.Fd()), hof.TaskID)
-	if err != nil {
-		return 0, mapProjectErr(err)
-	}
-	if !exists {
-		return 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, chkID)
+		missing := notesChkID
+		if missing == "" {
+			missing = evidenceChkID
+		}
+		return 0, 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, missing)
 	}
 	defer tDir.Close()
-	chk, err := project.ReadJSONFileAt(tDir, chkID+".json", handoff.Checkpoint{}, func(c handoff.Checkpoint) error {
-		if c.SchemaVersion != handoff.SchemaVersion {
-			return fmt.Errorf("%w: checkpoint schema_version=%d", ErrUnsupportedSchema, c.SchemaVersion)
+
+	readRev := func(chkID string) (int, error) {
+		chk, err := project.ReadJSONFileAt(tDir, chkID+".json", handoff.Checkpoint{}, func(c handoff.Checkpoint) error {
+			if c.SchemaVersion != handoff.SchemaVersion {
+				return fmt.Errorf("%w: checkpoint schema_version=%d", ErrUnsupportedSchema, c.SchemaVersion)
+			}
+			if c.Scope != hof.Scope || c.ID != chkID || c.ProjectID != hof.ProjectID || c.TaskID != hof.TaskID {
+				return fmt.Errorf("%w: checkpoint record mismatch", ErrCrossScopeConflict)
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, mapProjectErr(err)
 		}
-		if c.Scope != hof.Scope || c.ID != chkID || c.ProjectID != hof.ProjectID || c.TaskID != hof.TaskID {
-			return fmt.Errorf("%w: checkpoint record mismatch", ErrCrossScopeConflict)
+		if chk.ID == "" {
+			return 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, chkID)
 		}
-		return nil
-	})
-	if err != nil {
-		return 0, mapProjectErr(err)
+		if chk.Notes == nil {
+			return 0, nil
+		}
+		return chk.Notes.NotesRevision, nil
 	}
-	if chk.ID == "" {
-		return 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, chkID)
+
+	if notesChkID != "" {
+		notesRev, err = readRev(notesChkID)
+		if err != nil {
+			return 0, 0, err
+		}
 	}
-	if chk.Notes == nil {
-		return 0, nil
+	if evidenceChkID != "" {
+		if evidenceChkID == notesChkID {
+			evidenceRev = notesRev
+		} else {
+			evidenceRev, err = readRev(evidenceChkID)
+			if err != nil {
+				return 0, 0, err
+			}
+		}
 	}
-	return chk.Notes.NotesRevision, nil
+	return notesRev, evidenceRev, nil
+}
+
+func validateHandoffNotesFreshness(curHof handoff.Handoff, notesRev, evidenceRev int, staleErr error) error {
+	if curHof.SourceNotesRevision != notesRev {
+		return fmt.Errorf("%w: handoff %s notes_revision %d is stale (checkpoint is at %d); regenerate handoff preview",
+			staleErr, curHof.ID, curHof.SourceNotesRevision, notesRev)
+	}
+	notesChkID := curHof.NotesCheckpointID
+	if notesChkID == "" {
+		notesChkID = curHof.SourceCheckpointID
+	}
+	if notesChkID == "" {
+		notesChkID = curHof.LiveCheckpointID
+	}
+	evidenceChkID := curHof.LiveCheckpointID
+	if evidenceChkID == "" {
+		evidenceChkID = curHof.SourceCheckpointID
+	}
+	if evidenceChkID != "" && evidenceChkID != notesChkID && evidenceRev != 0 {
+		return fmt.Errorf("%w: evidence checkpoint %s received newer notes (notes_revision=%d); regenerate handoff preview",
+			staleErr, evidenceChkID, evidenceRev)
+	}
+	return nil
 }
 
 func ensureTaskStorageDir(scopeDir *os.File, topName, projectID, taskID string) (*os.File, func(), error) {
