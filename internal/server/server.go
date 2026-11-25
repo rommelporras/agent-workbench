@@ -92,13 +92,14 @@ func (s *Server) SmokeCount() int64 {
 // NewHTTPServer builds an *http.Server with finite Milestone 0 timeouts and header caps.
 func (s *Server) NewHTTPServer() *http.Server {
 	return &http.Server{
-		Addr:              s.auth.ListenAddr,
-		Handler:           s.handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    16 << 10,
+		Addr:                         s.auth.ListenAddr,
+		Handler:                      s.handler,
+		DisableGeneralOptionsHandler: true,
+		ReadHeaderTimeout:            5 * time.Second,
+		ReadTimeout:                  15 * time.Second,
+		WriteTimeout:                 30 * time.Second,
+		IdleTimeout:                  60 * time.Second,
+		MaxHeaderBytes:               16 << 10,
 	}
 }
 
@@ -166,7 +167,7 @@ func (s *Server) handleSmoke(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	reqPath := r.URL.Path
-	if reqPath == "/" || reqPath == "/index.html" {
+	if reqPath == "/" {
 		s.serveStaticFile(w, r, "index.html")
 		return
 	}
@@ -235,15 +236,36 @@ func (sr *statusRecorder) Unwrap() http.ResponseWriter {
 	return sr.ResponseWriter
 }
 
+func safeLogMethod(m string) string {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return m
+	default:
+		return "OTHER"
+	}
+}
+
+func safeLogRoute(p string) string {
+	switch {
+	case p == "/", p == "/healthz", p == "/api/v1/health", p == "/api/v1/smoke":
+		return p
+	case strings.HasPrefix(p, "/assets/"):
+		return "/assets/*"
+	default:
+		return "/unknown"
+	}
+}
+
 func (s *Server) withSafeLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		// Log only method, path (never query string), status, and duration.
+		// Log only fixed-cardinality method and route labels (never caller-controlled text).
 		s.logger.Info("http_request",
-			"method", r.Method,
-			"path", r.URL.Path,
+			"method", safeLogMethod(r.Method),
+			"route", safeLogRoute(r.URL.Path),
 			"status", rec.status,
 			"duration_ms", time.Since(start).Milliseconds(),
 		)

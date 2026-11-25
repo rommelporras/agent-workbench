@@ -12,15 +12,31 @@ import (
 
 func TestConfigValidate(t *testing.T) {
 	tests := []struct {
-		name    string
-		port    int
-		wantErr bool
+		name       string
+		port       int
+		wantErr    bool
+		wantListen string
+		wantHost   string
+		wantOrigin string
 	}{
 		{name: "zero port", port: 0, wantErr: true},
 		{name: "negative port", port: -1, wantErr: true},
 		{name: "too large port", port: 65536, wantErr: true},
-		{name: "default port", port: security.DefaultPort, wantErr: false},
-		{name: "custom port", port: 51234, wantErr: false},
+		{name: "port 80 unsupported", port: 80, wantErr: true},
+		{
+			name:       "default port",
+			port:       security.DefaultPort,
+			wantListen: "127.0.0.1:47821",
+			wantHost:   "localhost:47821",
+			wantOrigin: "http://localhost:47821",
+		},
+		{
+			name:       "custom port",
+			port:       51234,
+			wantListen: "127.0.0.1:51234",
+			wantHost:   "localhost:51234",
+			wantOrigin: "http://localhost:51234",
+		},
 	}
 
 	for _, tc := range tests {
@@ -35,8 +51,9 @@ func TestConfigValidate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if auth.ListenAddr == "" || auth.ExpectedHost == "" || auth.CanonicalOrigin == "" {
-				t.Fatalf("expected non-empty derived authority fields: %+v", auth)
+			if auth.ListenAddr != tc.wantListen || auth.ExpectedHost != tc.wantHost || auth.CanonicalOrigin != tc.wantOrigin {
+				t.Fatalf("unexpected derived authority: got %+v, want listen=%q host=%q origin=%q",
+					auth, tc.wantListen, tc.wantHost, tc.wantOrigin)
 			}
 		})
 	}
@@ -298,6 +315,20 @@ func TestWrapBrowserIsolationMatrix(t *testing.T) {
 			name:       "dotfile /assets/.gitkeep rejected with 404",
 			method:     http.MethodGet,
 			target:     "/assets/.gitkeep",
+			host:       auth.ExpectedHost,
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "index.html alias rejected with 404",
+			method:     http.MethodGet,
+			target:     "/index.html",
+			host:       auth.ExpectedHost,
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "escaped percent-encoded path rejected with 404",
+			method:     http.MethodGet,
+			target:     "/%68ealthz",
 			host:       auth.ExpectedHost,
 			wantStatus: http.StatusNotFound,
 		},

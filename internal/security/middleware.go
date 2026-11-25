@@ -40,6 +40,9 @@ func (c Config) Validate() (Authority, error) {
 	if c.Port < 1 || c.Port > 65535 {
 		return Authority{}, fmt.Errorf("invalid port %d: must be between 1 and 65535", c.Port)
 	}
+	if c.Port == 80 {
+		return Authority{}, fmt.Errorf("port 80 is unsupported because browsers omit :80 from Host/Origin; use an explicit port such as %d", DefaultPort)
+	}
 	return Authority{
 		Port:            c.Port,
 		ListenAddr:      fmt.Sprintf("127.0.0.1:%d", c.Port),
@@ -93,7 +96,7 @@ func isCanonicalPath(reqPath string) bool {
 }
 
 func isAllowedShellPath(reqPath string) bool {
-	return reqPath == "/" || reqPath == "/index.html" || strings.HasPrefix(reqPath, "/assets/")
+	return reqPath == "/" || strings.HasPrefix(reqPath, "/assets/")
 }
 
 func setNoStore(w http.ResponseWriter) {
@@ -135,6 +138,12 @@ func Wrap(auth Authority, apiRoutes map[string][]string, next http.Handler) http
 		// Reject all OPTIONS preflight requests with 403 and zero CORS allow headers.
 		if r.Method == http.MethodOptions {
 			writeJSONError(w, http.StatusForbidden, "preflight rejected")
+			return
+		}
+
+		// Reject alternate escaped wire spellings so routing and middleware agree.
+		if r.URL.RawPath != "" {
+			writeJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
 

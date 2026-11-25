@@ -132,12 +132,24 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
 
     // 2. Framing blocked by CSP frame-ancestors 'none' + X-Frame-Options: DENY.
     const framePage = await context.newPage();
+    const frameResponsePromise = framePage
+      .waitForResponse((r) => r.url() === `http://localhost:${agwPort}/`, { timeout: 5000 })
+      .catch(() => null);
     await framePage.goto(`http://localhost:${attackerPort}/frame`, { waitUntil: "networkidle" });
-    await framePage.waitForTimeout(300);
+    const frameResp = await frameResponsePromise;
+    if (frameResp) {
+      expect(frameResp.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
+      expect(frameResp.headers()["x-frame-options"]).toBe("DENY");
+    }
     const victimHandle = await framePage.$("#victim");
-    const victimFrame = await victimHandle?.contentFrame();
+    expect(victimHandle).not.toBeNull();
+    const victimFrame = await victimHandle!.contentFrame();
     const victimURL = victimFrame?.url() ?? "";
-    expect(victimURL === "" || victimURL === "about:blank" || victimURL.startsWith("chrome-error://")).toBe(true);
+    expect(victimURL).not.toBe(`http://localhost:${agwPort}/`);
+    const victimHasApp = victimFrame
+      ? (await victimFrame.locator("h1").count().catch(() => 0)) > 0
+      : false;
+    expect(victimHasApp).toBe(false);
 
     // 3. Cross-port (same-site: http://localhost:attackerPort) AND foreign cross-site (http://127.0.0.1:attackerPort) are blocked.
     for (const attackerHost of ["localhost", "127.0.0.1"]) {
@@ -172,13 +184,20 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
       }, agwPort);
 
       for (const [name, outcome] of Object.entries(attackResults)) {
-        expect(outcome, `${attackerHost} ${name} should be blocked or non-200`).not.toBe("status:200");
+        expect(outcome, `${attackerHost} ${name} must not expose any readable response`).toBe("blocked");
       }
       await attackPage.close();
     }
 
-    // 4. Verify legitimate origin still reports smoke_count === 1 (zero state change after denials).
+    // 4. Await a fresh same-origin GET /api/v1/health response and verify server-side smoke_count === 1.
+    const healthRespPromise = page.waitForResponse(
+      (r) => r.url() === `http://localhost:${agwPort}/api/v1/health` && r.request().method() === "GET",
+    );
     await page.getByRole("button", { name: "Refresh Status" }).click();
+    const healthResp = await healthRespPromise;
+    expect(healthResp.status()).toBe(200);
+    const healthBody = (await healthResp.json()) as { smoke_count: number };
+    expect(healthBody.smoke_count).toBe(1);
     await expect(page.getByTestId("smoke-count")).toHaveText("1");
     await context.close();
   });

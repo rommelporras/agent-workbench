@@ -1,8 +1,10 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
@@ -35,8 +38,57 @@ func TestServerTimeoutsAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	httpSrv := srv.NewHTTPServer()
+	if !httpSrv.DisableGeneralOptionsHandler {
+		t.Fatal("expected DisableGeneralOptionsHandler to be true")
+	}
 	if httpSrv.ReadHeaderTimeout == 0 || httpSrv.ReadTimeout == 0 || httpSrv.WriteTimeout == 0 || httpSrv.IdleTimeout == 0 || httpSrv.MaxHeaderBytes == 0 {
 		t.Fatalf("expected all HTTP server timeouts and header caps to be non-zero: %+v", httpSrv)
+	}
+}
+
+func TestGeneralOptionsStarOverRealListener(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	auth, err := (security.Config{Port: port}).Validate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.New(auth, "test", testStaticFS(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := srv.NewHTTPServer()
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer httpSrv.Close()
+
+	for _, host := range []string{auth.ExpectedHost, "evil.test:" + fmt.Sprintf("%d", port)} {
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = fmt.Fprintf(conn, "OPTIONS * HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host)
+		if err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodOptions})
+		_ = conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("OPTIONS * (host=%q): expected 403, got %d", host, resp.StatusCode)
+		}
+		if resp.Header.Get("Access-Control-Allow-Origin") != "" || resp.Header.Get("Access-Control-Allow-Methods") != "" {
+			t.Fatalf("OPTIONS * (host=%q): unexpected CORS headers: %+v", host, resp.Header)
+		}
 	}
 }
 
@@ -144,10 +196,31 @@ func TestSmokeValidationBodyLimitAndLogHygiene(t *testing.T) {
 		t.Fatalf("invalid requests incremented smokeCount to %d", srv.SmokeCount())
 	}
 
-	// 3. Logs must never contain request bodies, query strings, or header secrets.
+	// 3. Send caller-controlled text in unknown path, asset suffix, and unknown method.
+	const pathCanary = "CANARY_UNKNOWN_PATH_111"
+	const assetCanary = "CANARY_ASSET_SUFFIX_222"
+	const methodCanary = "CANARY_METHOD_333"
+
+	for _, probe := range []struct {
+		method string
+		target string
+	}{
+		{method: http.MethodGet, target: "http://localhost:47821/" + pathCanary},
+		{method: http.MethodGet, target: "http://localhost:47821/assets/" + assetCanary + ".js"},
+		{method: methodCanary, target: "http://localhost:47821/healthz"},
+	} {
+		pr := httptest.NewRequest(probe.method, probe.target, nil)
+		pr.Host = auth.ExpectedHost
+		pw := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(pw, pr)
+	}
+
+	// 4. Logs must never contain request bodies, query strings, headers, or caller-controlled paths/methods.
 	logs := logBuf.String()
-	if strings.Contains(logs, bodyCanary) || strings.Contains(logs, hdrCanary) || strings.Contains(logs, queryCanary) {
-		t.Fatalf("sensitive canary leaked into logs: %s", logs)
+	for _, secret := range []string{bodyCanary, hdrCanary, queryCanary, pathCanary, assetCanary, methodCanary} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("sensitive canary %q leaked into logs: %s", secret, logs)
+		}
 	}
 }
 
