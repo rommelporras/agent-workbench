@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
+	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 )
 
@@ -74,9 +76,9 @@ func TestWrapBrowserIsolationMatrix(t *testing.T) {
 		_, _ = w.Write([]byte("ok"))
 	})
 
-	apiRoutes := map[string][]string{
-		"/api/v1/health": {http.MethodGet, http.MethodHead},
-		"/api/v1/smoke":  {http.MethodPost},
+	apiRoutes := []security.RouteSpec{
+		{Template: "/api/v1/health", Methods: []string{http.MethodGet, http.MethodHead}},
+		{Template: "/api/v1/smoke", Methods: []string{http.MethodPost}},
 	}
 	handler := security.Wrap(auth, apiRoutes, inner)
 
@@ -398,15 +400,15 @@ func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	routes := map[string][]string{
-		"/api/v1/projects":                          {http.MethodGet, http.MethodHead},
-		"/api/v1/projects/{id}":                     {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots":                      {http.MethodGet, http.MethodHead},
-		"/api/v1/checkpoints/{id}/notes":            {http.MethodPut},
-		"/api/v1/config-roots/{id}/files":           {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/diff":            {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/snapshots":       {http.MethodGet, http.MethodHead, http.MethodPost},
-		"/api/v1/config-roots/{id}/restore-preview": {http.MethodPost},
+	routes := []security.RouteSpec{
+		{Template: "/api/v1/projects", Methods: []string{http.MethodGet, http.MethodHead}},
+		{Template: "/api/v1/projects/{id}", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidProjectID},
+		{Template: "/api/v1/config-roots", Methods: []string{http.MethodGet, http.MethodHead}},
+		{Template: "/api/v1/checkpoints/{id}/notes", Methods: []string{http.MethodPut}, ParamValidator: handoff.IsValidCheckpointID},
+		{Template: "/api/v1/config-roots/{id}/files", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidConfigRootID},
+		{Template: "/api/v1/config-roots/{id}/diff", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidConfigRootID},
+		{Template: "/api/v1/config-roots/{id}/snapshots", Methods: []string{http.MethodGet, http.MethodHead, http.MethodPost}, ParamValidator: project.IsValidConfigRootID},
+		{Template: "/api/v1/config-roots/{id}/restore-preview", Methods: []string{http.MethodPost}, ParamValidator: project.IsValidConfigRootID},
 	}
 	handler := security.Wrap(auth, routes, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

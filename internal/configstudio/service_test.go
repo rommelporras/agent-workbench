@@ -730,3 +730,62 @@ func TestCLISettingsJSONAlwaysReadOnlyOnRegularAndSymlinkRoots(t *testing.T) {
 		t.Fatalf("symlink cli.json RootOwnership = %+v, want read_only/generated/symlink badge", symInsp.RootOwnership)
 	}
 }
+
+func TestBuildUnifiedDiffContextHunksBinaryAndFallback(t *testing.T) {
+	// 1. 1-line edit inside a 50-line file emits one compact 3-line context hunk.
+	lines50 := make([]string, 50)
+	for i := range lines50 {
+		lines50[i] = "line-" + string(rune('a'+(i/26))) + string(rune('a'+(i%26))) + "\n"
+	}
+	old50 := []byte(strings.Join(lines50, ""))
+	edited50 := append([]string(nil), lines50...)
+	edited50[24] = "CHANGED_LINE_25\n"
+	diffOne := buildUnifiedDiff("rule.md", old50, []byte(strings.Join(edited50, "")))
+	if !strings.Contains(diffOne, "@@ -22,7 +22,7 @@\n") || !strings.Contains(diffOne, "-"+lines50[24]+"+CHANGED_LINE_25\n") {
+		t.Fatalf("unexpected single-edit context hunk:\n%s", diffOne)
+	}
+	if strings.Contains(diffOne, lines50[0]) || strings.Contains(diffOne, lines50[49]) {
+		t.Fatalf("distant unchanged lines leaked into single-edit hunk:\n%s", diffOne)
+	}
+
+	// 2. Two distant edits produce two separate hunks with accurate @@ headers.
+	editedTwo := append([]string(nil), lines50...)
+	editedTwo[4] = "EDIT_5\n"
+	editedTwo[44] = "EDIT_45\n"
+	diffTwo := buildUnifiedDiff("rule.md", old50, []byte(strings.Join(editedTwo, "")))
+	if !strings.Contains(diffTwo, "@@ -2,7 +2,7 @@\n") || !strings.Contains(diffTwo, "@@ -42,7 +42,7 @@\n") {
+		t.Fatalf("expected 2 separate context hunks, got:\n%s", diffTwo)
+	}
+
+	// 3. Binary NUL bytes and invalid UTF-8 produce summary instead of raw byte dump.
+	binDiff := buildUnifiedDiff("bin.dat", []byte("a\x00b"), []byte("c\x00d\x00e"))
+	if !strings.Contains(binDiff, "Binary or non-UTF-8 files differ (old=3 bytes, new=5 bytes)") {
+		t.Fatalf("unexpected binary diff: %q", binDiff)
+	}
+	badUTF := buildUnifiedDiff("bad.txt", []byte("ok\n"), []byte{0xff, 0xfe, '\n'})
+	if !strings.Contains(badUTF, "Binary or non-UTF-8 files differ (old=3 bytes, new=3 bytes)") {
+		t.Fatalf("unexpected invalid UTF-8 diff: %q", badUTF)
+	}
+
+	// 4. Missing trailing newline preserves "\ No newline at end of file".
+	noNL := buildUnifiedDiff("nonl.txt", []byte("alpha\nbeta"), []byte("alpha\ngamma"))
+	if strings.Count(noNL, `\ No newline at end of file`) != 2 {
+		t.Fatalf("expected 2 no-newline markers, got:\n%s", noNL)
+	}
+
+	// 5. > 250,000 trimmed DP cells exercises bounded fallback cleanly.
+	bigOld := make([]string, 550)
+	bigNew := make([]string, 550)
+	for i := range bigOld {
+		bigOld[i] = strings.Repeat("o", 3) + "\n"
+		bigNew[i] = strings.Repeat("n", 3) + "\n"
+	}
+	bigOld[0] = "same-head\n"
+	bigNew[0] = "same-head\n"
+	bigOld[549] = "same-tail\n"
+	bigNew[549] = "same-tail\n"
+	diffBig := buildUnifiedDiff("big.md", []byte(strings.Join(bigOld, "")), []byte(strings.Join(bigNew, "")))
+	if !strings.Contains(diffBig, "@@ -1,550 +1,550 @@\n") || !strings.Contains(diffBig, " same-head\n") || !strings.Contains(diffBig, " same-tail\n") {
+		t.Fatalf("unexpected large-input fallback diff header:\n%s", diffBig[:min(len(diffBig), 300)])
+	}
+}

@@ -322,7 +322,9 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     const cfgDir = path.join(tmpRoot, "cfg-root");
     fs.mkdirSync(path.join(cfgDir, "agents"), { recursive: true });
     fs.writeFileSync(path.join(cfgDir, "agents", "rule.md"), "# Config\n<script>window.__cfgxss=1</script>\n", "utf8");
+    fs.chmodSync(path.join(cfgDir, "agents", "rule.md"), 0o644);
     fs.writeFileSync(path.join(cfgDir, ".env"), "SECRET=abc\n", "utf8");
+    fs.chmodSync(path.join(cfgDir, ".env"), 0o600);
     execFileSync(
       binPath,
       ["config", "add", "--scope", "personal", "--tool", "kiro-cli", "--path", cfgDir, "--include-glob", "**", "--json"],

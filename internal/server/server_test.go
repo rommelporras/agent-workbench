@@ -1064,3 +1064,85 @@ func TestConfigStudioRestorePreviewHTTPErrorMapping(t *testing.T) {
 		t.Fatalf("disabled personal reads = %d, want 403", wClosed.Code)
 	}
 }
+
+func TestSingleRouteTableParityAndSafeLogging(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := filepath.Join(base, "cfg")
+	if err := os.MkdirAll(filepath.Join(cfgDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "agents", "rule.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: cfgDir, IncludeGlobs: []string{"agents/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	auth, _ := (security.Config{Port: 47821}).Validate()
+	srv, err := server.NewWithOptions(auth, "test", testStaticFS(), logger, server.Options{
+		Store:               store,
+		EnablePersonalReads: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqWith := func(method, target string, secHeaders bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://"+auth.ExpectedHost+target, nil)
+		r.Host = auth.ExpectedHost
+		if secHeaders {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			r.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+		}
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		return w
+	}
+
+	// HEAD on allowlisted read routes succeeds without body.
+	for _, target := range []string{"/api/v1/health", "/api/v1/projects", "/api/v1/config-roots", "/api/v1/config-roots/" + cfg.ID + "/files", "/api/v1/handoffs"} {
+		w := reqWith(http.MethodHead, target, true)
+		if w.Code != http.StatusOK || w.Body.Len() != 0 {
+			t.Fatalf("HEAD %s = (%d, %d bytes), want (200, 0 bytes)", target, w.Code, w.Body.Len())
+		}
+	}
+
+	// OPTIONS preflight is 403 with zero CORS headers.
+	wOpt := reqWith(http.MethodOptions, "/api/v1/config-roots/"+cfg.ID+"/files", false)
+	if wOpt.Code != http.StatusForbidden || wOpt.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("OPTIONS status=%d allow=%q, want 403 & empty CORS", wOpt.Code, wOpt.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// 405 sets no Allow header; 404 rejects invalid IDs and unlisted/non-canonical paths with no 301 redirect.
+	w405 := reqWith(http.MethodPost, "/api/v1/projects", true)
+	if w405.Code != http.StatusMethodNotAllowed || w405.Header().Get("Allow") != "" {
+		t.Fatalf("POST /api/v1/projects = (%d, Allow=%q), want (405, empty)", w405.Code, w405.Header().Get("Allow"))
+	}
+	for _, bad := range []string{
+		"/api/v1/projects/bad-id",
+		"/api/v1/projects/",
+		"/api/v1//projects",
+		"/api/v1/config-roots/bad-cfg/files",
+		"/api/v1/config-roots/" + cfg.ID + "/unknown",
+	} {
+		w404 := reqWith(http.MethodGet, bad, true)
+		if w404.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404 (must not 301 redirect)", bad, w404.Code)
+		}
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"/api/v1/config-roots/{id}/files"`) || strings.Contains(logs, cfg.ID) || strings.Contains(logs, "bad-cfg") {
+		t.Fatalf("unsafe log label output: %s", logs)
+	}
+}

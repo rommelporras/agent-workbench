@@ -50,7 +50,7 @@ flowchart LR
 | Information | Source of Truth | Notes |
 |---|---|---|
 | Project tasks & specs | Existing repository Markdown files | Read-only from Workbench in Phase 1 |
-| Registered projects & config roots | Workbench registry (`projects.json`, `config-roots.json`) | Stored outside repos under `~/.local/share/agent-workbench/` |
+| Registered projects & config roots | Workbench registry (`projects.json`, `config-roots.json`, `tasks.json`) | Stored outside repos under `~/.local/share/agent-workbench/` |
 | Checkpoints & canonical handoffs | Workbench JSON records | Private canonical JSON kept separate from sanitized export artifacts |
 | Sanitized handoff exports | Derived export artifacts | Bound to immutable payload hash & export-time policy recheck |
 | Native configuration files | Native tool locations on disk | Never duplicated as a second primary config store |
@@ -62,28 +62,35 @@ flowchart LR
 Personal and Work data are **physically partitioned** on disk so Work state can be audited, backed up, or wiped independently. State paths must never resolve inside registered project repositories or unexpected symlink targets. The `<task-id>` directory segment is always an **opaque storage ID** (e.g., ULID/UUID) mapped from the user-facing `task_ref`, so document references can never choose or traverse a state path:
 
 ```text
-~/.config/agent-workbench/
-└── config.toml
-
 ~/.local/share/agent-workbench/
 ├── personal/
 │   ├── .lock
 │   ├── registry/
 │   │   ├── projects.json
-│   │   └── config-roots.json
+│   │   ├── config-roots.json
+│   │   └── tasks.json
 │   ├── checkpoints/<project-id>/<task-id>/
 │   ├── handoffs/<project-id>/<task-id>/
+│   ├── redactions/
 │   ├── exports/<project-id>/<task-id>/
-│   └── snapshots/configs.git/
+│   ├── restores/previews/
+│   └── snapshots/
+│       ├── configs.git/
+│       └── manifests/<root-id>/
 └── work/
     ├── .lock
     ├── registry/
     │   ├── projects.json
-    │   └── config-roots.json
+    │   ├── config-roots.json
+    │   └── tasks.json
     ├── checkpoints/<project-id>/<task-id>/
     ├── handoffs/<project-id>/<task-id>/
+    ├── redactions/
     ├── exports/<project-id>/<task-id>/
-    └── snapshots/configs.git/
+    ├── restores/previews/
+    └── snapshots/
+        ├── configs.git/
+        └── manifests/<root-id>/
 ```
 
 *Snapshot Retention Note:* Deleting a Git snapshot reference in `configs.git` does **not** immediately purge the underlying Git objects until `git gc` / `git prune` runs.
@@ -184,7 +191,7 @@ Listener bind (`127.0.0.1:<port>`), exact `Host` (`localhost:<port>`), and canon
 - HTTP endpoints **never** accept raw filesystem paths; clients pass registered `project_id` / `root_id` and validated relative `file_id` values resolved server-side.
 
 ### 5.4 Fail-Closed Path Confinement
-String-prefix checks on resolved paths are insufficient. Workbench uses root-confined filesystem operations (`os.Root` / `openat` with no-follow semantics for untrusted components) plus explicit filesystem-type checks (§4.4) and enforces fail-closed handling:
+String-prefix checks on resolved paths are insufficient. Workbench uses FD-confined directory traversal and leaf access (`openat(..., O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)` combined with `fstat` and `statfs` filesystem-type checks from §4.4, mapping `ELOOP`/`ENXIO` fail-closed) rather than trusting lexical paths or `os.Root` alone:
 
 | Edge Case | Required Behavior |
 |---|---|
@@ -237,26 +244,30 @@ Packages are created **incrementally per milestone** (Milestone 0 scaffolds only
 agent-workbench/
 ├── cmd/agw/main.go
 ├── internal/
-│   ├── app/
-│   ├── project/        # Milestone 1: registry, classification, dual-scope locking
+│   ├── executil/       # Phase 1.1: shared Git env scrubbing, bounded output buffers & pgid cleanup
+│   ├── project/        # Milestone 1+: registry, classification, dual-scope locking, opaque IDs & FD ops
 │   ├── gitops/         # Milestone 2: bounded offline git inspection & fingerprinting
 │   ├── handoff/        # Milestone 3: checkpoints, handoff schema, markdown export, recovery
 │   ├── redaction/      # Milestone 4: full-artifact scanner & export-time approval
 │   ├── configstudio/   # Milestones 5 & 7: per-file ownership, fs-type checks, CLI restore
 │   ├── snapshots/      # Milestone 6: allowlisted configs.git blob-buffer snapshot store
-│   ├── security/       # Milestone 0+: Host/Origin/Fetch-Metadata/CSP, root confinement
-│   └── server/         # Milestone 0+: net/http limits, routes, embedded SPA
+│   ├── security/       # Milestone 0+: Host/Origin/Fetch-Metadata/CSP & RouteSpec matching
+│   └── server/         # Milestone 0+: net/http limits, single route table, embedded SPA
 ├── deploy/
 │   └── systemd/agw.service.example
-├── web/                # React + TypeScript + Vite + Tailwind + shadcn/ui
+├── scripts/
+│   ├── privacy-scan.sh
+│   └── test-privacy-scan.sh
+├── web/                # React + TypeScript + Vite + Tailwind + shadcn/ui + Playwright
 ├── docs/
 │   ├── architecture.md
 │   ├── phase-1-spec.md
+│   ├── phase-1.2-validator-spec.md
 │   └── setup.md        # Milestone 0: foreground baseline + opt-in boot qualification guide
 ├── tests/
-│   ├── fixtures/
 │   └── security/
 ├── .github/workflows/
+├── AGENTS.md
 ├── go.mod
 ├── Makefile
 ├── README.md

@@ -1333,63 +1333,166 @@ func (repo *diffRepository) readGitIndexBlob(relPath string) ([]byte, error) {
 		"--work-tree=/proc/self/fd/3", "--git-dir=/proc/self/fd/4", "cat-file", "blob", ":"+relPath)
 }
 
+type diffOpKind uint8
+
+const (
+	diffEqual diffOpKind = iota
+	diffDel
+	diffAdd
+)
+
+type diffOp struct {
+	kind diffOpKind
+	line string
+}
+
 func buildUnifiedDiff(relPath string, oldBytes, newBytes []byte) string {
+	if bytes.IndexByte(oldBytes, 0) >= 0 || bytes.IndexByte(newBytes, 0) >= 0 || !utf8.Valid(oldBytes) || !utf8.Valid(newBytes) {
+		return fmt.Sprintf("--- a/%s\n+++ b/%s\nBinary or non-UTF-8 files differ (old=%d bytes, new=%d bytes)\n", relPath, relPath, len(oldBytes), len(newBytes))
+	}
+
 	oldLines := splitLinesKeepNL(string(oldBytes))
 	newLines := splitLinesKeepNL(string(newBytes))
 
-	n, m := len(oldLines), len(newLines)
-	// Fallback to simple whole-file hunk when combined line count is large to bound O(N*M) memory.
-	if n*m > 4_000_000 {
-		var b strings.Builder
-		fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n@@ -1,%d +1,%d @@\n", relPath, relPath, n, m)
-		for _, l := range oldLines {
-			writeDiffLine(&b, "-", l)
-		}
-		for _, l := range newLines {
-			writeDiffLine(&b, "+", l)
-		}
-		return b.String()
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(oldLines)-prefix && suffix < len(newLines)-prefix && oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
+		suffix++
 	}
 
-	dp := make([][]int, n+1)
-	for i := range dp {
-		dp[i] = make([]int, m+1)
+	midOld := oldLines[prefix : len(oldLines)-suffix]
+	midNew := newLines[prefix : len(newLines)-suffix]
+	n, m := len(midOld), len(midNew)
+
+	ops := make([]diffOp, 0, len(oldLines)+len(newLines))
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, diffOp{kind: diffEqual, line: oldLines[i]})
 	}
-	for i := n - 1; i >= 0; i-- {
-		for j := m - 1; j >= 0; j-- {
-			if oldLines[i] == newLines[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
-			} else {
-				dp[i][j] = dp[i][j+1]
+
+	const maxDPCells = 250_000
+	if int64(n)*int64(m) <= maxDPCells && n > 0 && m > 0 {
+		cols := m + 1
+		dp := make([]int32, (n+1)*cols)
+		for i := n - 1; i >= 0; i-- {
+			row := i * cols
+			nextRow := (i + 1) * cols
+			for j := m - 1; j >= 0; j-- {
+				if midOld[i] == midNew[j] {
+					dp[row+j] = dp[nextRow+j+1] + 1
+				} else if dp[nextRow+j] >= dp[row+j+1] {
+					dp[row+j] = dp[nextRow+j]
+				} else {
+					dp[row+j] = dp[row+j+1]
+				}
 			}
+		}
+		i, j := 0, 0
+		for i < n && j < m {
+			if midOld[i] == midNew[j] {
+				ops = append(ops, diffOp{kind: diffEqual, line: midOld[i]})
+				i++
+				j++
+			} else if dp[(i+1)*cols+j] >= dp[i*cols+(j+1)] {
+				ops = append(ops, diffOp{kind: diffDel, line: midOld[i]})
+				i++
+			} else {
+				ops = append(ops, diffOp{kind: diffAdd, line: midNew[j]})
+				j++
+			}
+		}
+		for ; i < n; i++ {
+			ops = append(ops, diffOp{kind: diffDel, line: midOld[i]})
+		}
+		for ; j < m; j++ {
+			ops = append(ops, diffOp{kind: diffAdd, line: midNew[j]})
+		}
+	} else {
+		for _, l := range midOld {
+			ops = append(ops, diffOp{kind: diffDel, line: l})
+		}
+		for _, l := range midNew {
+			ops = append(ops, diffOp{kind: diffAdd, line: l})
+		}
+	}
+
+	for i := len(oldLines) - suffix; i < len(oldLines); i++ {
+		ops = append(ops, diffOp{kind: diffEqual, line: oldLines[i]})
+	}
+
+	const contextLines = 3
+	type hunkSpan struct{ start, end int }
+	var hunks []hunkSpan
+	for idx, op := range ops {
+		if op.kind == diffEqual {
+			continue
+		}
+		hStart := max(0, idx-contextLines)
+		hEnd := min(len(ops), idx+1+contextLines)
+		if len(hunks) > 0 && hStart <= hunks[len(hunks)-1].end {
+			if hEnd > hunks[len(hunks)-1].end {
+				hunks[len(hunks)-1].end = hEnd
+			}
+		} else {
+			hunks = append(hunks, hunkSpan{start: hStart, end: hEnd})
 		}
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n@@ -1,%d +1,%d @@\n", relPath, relPath, n, m)
-	i, j := 0, 0
-	for i < n && j < m {
-		if oldLines[i] == newLines[j] {
-			writeDiffLine(&b, " ", oldLines[i])
-			i++
-			j++
-		} else if dp[i+1][j] >= dp[i][j+1] {
-			writeDiffLine(&b, "-", oldLines[i])
-			i++
-		} else {
-			writeDiffLine(&b, "+", newLines[j])
-			j++
+	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", relPath, relPath)
+	oldLineNo, newLineNo := 0, 0
+	cursor := 0
+	for _, h := range hunks {
+		for ; cursor < h.start; cursor++ {
+			switch ops[cursor].kind {
+			case diffEqual:
+				oldLineNo++
+				newLineNo++
+			case diffDel:
+				oldLineNo++
+			case diffAdd:
+				newLineNo++
+			}
 		}
-	}
-	for i < n {
-		writeDiffLine(&b, "-", oldLines[i])
-		i++
-	}
-	for j < m {
-		writeDiffLine(&b, "+", newLines[j])
-		j++
+		oldStartBase, newStartBase := oldLineNo, newLineNo
+		oldCount, newCount := 0, 0
+		for k := h.start; k < h.end; k++ {
+			switch ops[k].kind {
+			case diffEqual:
+				oldCount++
+				newCount++
+			case diffDel:
+				oldCount++
+			case diffAdd:
+				newCount++
+			}
+		}
+		oldHdrStart := oldStartBase
+		if oldCount > 0 {
+			oldHdrStart++
+		}
+		newHdrStart := newStartBase
+		if newCount > 0 {
+			newHdrStart++
+		}
+		fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", oldHdrStart, oldCount, newHdrStart, newCount)
+		for k := h.start; k < h.end; k++ {
+			switch ops[k].kind {
+			case diffEqual:
+				writeDiffLine(&b, " ", ops[k].line)
+				oldLineNo++
+				newLineNo++
+			case diffDel:
+				writeDiffLine(&b, "-", ops[k].line)
+				oldLineNo++
+			case diffAdd:
+				writeDiffLine(&b, "+", ops[k].line)
+				newLineNo++
+			}
+		}
+		cursor = h.end
 	}
 	return b.String()
 }

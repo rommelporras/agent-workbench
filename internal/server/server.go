@@ -118,40 +118,43 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		restores:     restoreSvc,
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", s.handleHealthz)
-	mux.HandleFunc("/api/v1/health", s.handleAPIHealth)
-	mux.HandleFunc("/api/v1/smoke", s.handleSmoke)
-	mux.HandleFunc("/api/v1/projects", s.handleProjects)
-	mux.HandleFunc("/api/v1/projects/", s.handleProjectByID)
-	mux.HandleFunc("/api/v1/config-roots", s.handleConfigRoots)
-	mux.HandleFunc("/api/v1/config-roots/", s.handleConfigRootSubroute)
-	mux.HandleFunc("/api/v1/checkpoints", s.handleCheckpoints)
-	mux.HandleFunc("/api/v1/checkpoints/", s.handleCheckpointNotes)
-	mux.HandleFunc("/api/v1/handoffs", s.handleHandoffs)
-	mux.HandleFunc("/api/v1/handoffs/preview", s.handleHandoffPreview)
-	mux.HandleFunc("/api/v1/handoffs/recover", s.handleHandoffRecover)
-	mux.HandleFunc("/", s.handleStatic)
-
-	apiRoutes := map[string][]string{
-		"/api/v1/health":                            {http.MethodGet, http.MethodHead},
-		"/api/v1/smoke":                             {http.MethodPost},
-		"/api/v1/projects":                          {http.MethodGet, http.MethodHead},
-		"/api/v1/projects/{id}":                     {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots":                      {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/files":           {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/diff":            {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/snapshots":       {http.MethodGet, http.MethodHead, http.MethodPost},
-		"/api/v1/config-roots/{id}/restore-preview": {http.MethodPost},
-		"/api/v1/checkpoints":                       {http.MethodPost},
-		"/api/v1/checkpoints/{id}/notes":            {http.MethodPut},
-		"/api/v1/handoffs":                          {http.MethodGet, http.MethodHead},
-		"/api/v1/handoffs/preview":                  {http.MethodPost},
-		"/api/v1/handoffs/recover":                  {http.MethodPost},
+	type routeBinding struct {
+		muxPattern string
+		handler    http.HandlerFunc
+		spec       security.RouteSpec
+	}
+	apiRouteTable := []routeBinding{
+		{muxPattern: "/api/v1/health", handler: s.handleAPIHealth, spec: security.RouteSpec{Template: "/api/v1/health", Methods: []string{http.MethodGet, http.MethodHead}}},
+		{muxPattern: "/api/v1/smoke", handler: s.handleSmoke, spec: security.RouteSpec{Template: "/api/v1/smoke", Methods: []string{http.MethodPost}}},
+		{muxPattern: "/api/v1/projects", handler: s.handleProjects, spec: security.RouteSpec{Template: "/api/v1/projects", Methods: []string{http.MethodGet, http.MethodHead}}},
+		{muxPattern: "/api/v1/projects/", handler: s.handleProjectByID, spec: security.RouteSpec{Template: "/api/v1/projects/{id}", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidProjectID}},
+		{muxPattern: "/api/v1/config-roots", handler: s.handleConfigRoots, spec: security.RouteSpec{Template: "/api/v1/config-roots", Methods: []string{http.MethodGet, http.MethodHead}}},
+		{muxPattern: "/api/v1/config-roots/", handler: s.handleConfigRootSubroute, spec: security.RouteSpec{Template: "/api/v1/config-roots/{id}/files", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidConfigRootID}},
+		{muxPattern: "/api/v1/config-roots/", handler: s.handleConfigRootSubroute, spec: security.RouteSpec{Template: "/api/v1/config-roots/{id}/diff", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidConfigRootID}},
+		{muxPattern: "/api/v1/config-roots/", handler: s.handleConfigRootSubroute, spec: security.RouteSpec{Template: "/api/v1/config-roots/{id}/snapshots", Methods: []string{http.MethodGet, http.MethodHead, http.MethodPost}, ParamValidator: project.IsValidConfigRootID}},
+		{muxPattern: "/api/v1/config-roots/", handler: s.handleConfigRootSubroute, spec: security.RouteSpec{Template: "/api/v1/config-roots/{id}/restore-preview", Methods: []string{http.MethodPost}, ParamValidator: project.IsValidConfigRootID}},
+		{muxPattern: "/api/v1/checkpoints", handler: s.handleCheckpoints, spec: security.RouteSpec{Template: "/api/v1/checkpoints", Methods: []string{http.MethodPost}}},
+		{muxPattern: "/api/v1/checkpoints/", handler: s.handleCheckpointNotes, spec: security.RouteSpec{Template: "/api/v1/checkpoints/{id}/notes", Methods: []string{http.MethodPut}, ParamValidator: handoff.IsValidCheckpointID}},
+		{muxPattern: "/api/v1/handoffs", handler: s.handleHandoffs, spec: security.RouteSpec{Template: "/api/v1/handoffs", Methods: []string{http.MethodGet, http.MethodHead}}},
+		{muxPattern: "/api/v1/handoffs/preview", handler: s.handleHandoffPreview, spec: security.RouteSpec{Template: "/api/v1/handoffs/preview", Methods: []string{http.MethodPost}}},
+		{muxPattern: "/api/v1/handoffs/recover", handler: s.handleHandoffRecover, spec: security.RouteSpec{Template: "/api/v1/handoffs/recover", Methods: []string{http.MethodPost}}},
 	}
 
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", s.handleHealthz)
+	seenMux := make(map[string]bool, len(apiRouteTable))
+	apiRoutes := make([]security.RouteSpec, 0, len(apiRouteTable))
+	for _, rt := range apiRouteTable {
+		if !seenMux[rt.muxPattern] {
+			mux.HandleFunc(rt.muxPattern, rt.handler)
+			seenMux[rt.muxPattern] = true
+		}
+		apiRoutes = append(apiRoutes, rt.spec)
+	}
+	mux.HandleFunc("/", s.handleStatic)
+
 	secured := security.Wrap(auth, apiRoutes, mux)
-	s.handler = s.withSafeLogging(secured)
+	s.handler = s.withSafeLogging(apiRoutes, secured)
 	return s, nil
 }
 
@@ -756,33 +759,7 @@ func safeLogMethod(m string) string {
 	}
 }
 
-func safeLogRoute(p string) string {
-	switch {
-	case p == "/", p == "/healthz", p == "/api/v1/health", p == "/api/v1/smoke",
-		p == "/api/v1/projects", p == "/api/v1/config-roots",
-		p == "/api/v1/checkpoints", p == "/api/v1/handoffs",
-		p == "/api/v1/handoffs/preview", p == "/api/v1/handoffs/recover":
-		return p
-	case strings.HasPrefix(p, "/api/v1/projects/"):
-		return "/api/v1/projects/{id}"
-	case strings.HasPrefix(p, "/api/v1/checkpoints/") && strings.HasSuffix(p, "/notes"):
-		return "/api/v1/checkpoints/{id}/notes"
-	case strings.HasPrefix(p, "/api/v1/config-roots/") && strings.HasSuffix(p, "/files"):
-		return "/api/v1/config-roots/{id}/files"
-	case strings.HasPrefix(p, "/api/v1/config-roots/") && strings.HasSuffix(p, "/diff"):
-		return "/api/v1/config-roots/{id}/diff"
-	case strings.HasPrefix(p, "/api/v1/config-roots/") && strings.HasSuffix(p, "/snapshots"):
-		return "/api/v1/config-roots/{id}/snapshots"
-	case strings.HasPrefix(p, "/api/v1/config-roots/") && strings.HasSuffix(p, "/restore-preview"):
-		return "/api/v1/config-roots/{id}/restore-preview"
-	case strings.HasPrefix(p, "/assets/"):
-		return "/assets/*"
-	default:
-		return "/unknown"
-	}
-}
-
-func (s *Server) withSafeLogging(next http.Handler) http.Handler {
+func (s *Server) withSafeLogging(apiRoutes []security.RouteSpec, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
@@ -790,7 +767,7 @@ func (s *Server) withSafeLogging(next http.Handler) http.Handler {
 		// Log only fixed-cardinality method and route labels (never caller-controlled text).
 		s.logger.Info("http_request",
 			"method", safeLogMethod(r.Method),
-			"route", safeLogRoute(r.URL.Path),
+			"route", security.SafeRouteLabel(apiRoutes, r.URL.Path),
 			"status", rec.status,
 			"duration_ms", time.Since(start).Milliseconds(),
 		)

@@ -6,10 +6,15 @@ import (
 	"net/http"
 	"path"
 	"strings"
-
-	"github.com/agent-workbench/agent-workbench/internal/handoff"
-	"github.com/agent-workbench/agent-workbench/internal/project"
 )
+
+// RouteSpec describes a single allowlisted API route template, allowed HTTP methods,
+// and an optional validator for a single-segment {id} path parameter.
+type RouteSpec struct {
+	Template       string
+	Methods        []string
+	ParamValidator func(string) bool
+}
 
 const (
 	// DefaultPort is the default localhost port for agw serve.
@@ -130,7 +135,7 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 // Wrap applies strict Milestone 0 localhost browser-isolation rules around next.
 // All unlisted or non-canonical routes fail closed, forwarded authority headers are ignored,
 // and GET/HEAD handlers remain side-effect-free.
-func Wrap(auth Authority, apiRoutes map[string][]string, next http.Handler) http.Handler {
+func Wrap(auth Authority, apiRoutes []RouteSpec, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Ignore any X-Forwarded-* or Forwarded headers; validate exact Host only.
 		if !strings.EqualFold(r.Host, auth.ExpectedHost) {
@@ -170,13 +175,13 @@ func Wrap(auth Authority, apiRoutes map[string][]string, next http.Handler) http
 
 		// 2. Private / API routes under /api/v1/.
 		if strings.HasPrefix(reqPath, "/api/v1/") {
-			allowedMethods, exists := lookupAPIRoute(apiRoutes, reqPath)
+			spec, exists := MatchAPIRoute(apiRoutes, reqPath)
 			if !exists {
 				writeJSONError(w, http.StatusNotFound, "not found")
 				return
 			}
 			methodAllowed := false
-			for _, m := range allowedMethods {
+			for _, m := range spec.Methods {
 				if r.Method == m {
 					methodAllowed = true
 					break
@@ -239,38 +244,39 @@ func Wrap(auth Authority, apiRoutes map[string][]string, next http.Handler) http
 	})
 }
 
-func lookupAPIRoute(apiRoutes map[string][]string, reqPath string) ([]string, bool) {
-	if !strings.Contains(reqPath, "{") {
-		if methods, ok := apiRoutes[reqPath]; ok {
-			return methods, true
-		}
+// MatchAPIRoute matches reqPath against an explicit slice of RouteSpec entries without wildcard fallback.
+func MatchAPIRoute(routes []RouteSpec, reqPath string) (RouteSpec, bool) {
+	if strings.Contains(reqPath, "{") || strings.Contains(reqPath, "}") {
+		return RouteSpec{}, false
 	}
-	const projPrefix = "/api/v1/projects/"
-	if strings.HasPrefix(reqPath, projPrefix) {
-		id := strings.TrimPrefix(reqPath, projPrefix)
-		if !strings.Contains(id, "/") && project.IsValidProjectID(id) {
-			methods, ok := apiRoutes["/api/v1/projects/{id}"]
-			return methods, ok
+	for _, spec := range routes {
+		prefix, suffix, hasID := strings.Cut(spec.Template, "{id}")
+		if !hasID {
+			if reqPath == spec.Template {
+				return spec, true
+			}
+			continue
 		}
-	}
-	const chkPrefix = "/api/v1/checkpoints/"
-	const notesSuffix = "/notes"
-	if strings.HasPrefix(reqPath, chkPrefix) && strings.HasSuffix(reqPath, notesSuffix) {
-		id := strings.TrimSuffix(strings.TrimPrefix(reqPath, chkPrefix), notesSuffix)
-		if !strings.Contains(id, "/") && handoff.IsValidCheckpointID(id) {
-			methods, ok := apiRoutes["/api/v1/checkpoints/{id}/notes"]
-			return methods, ok
-		}
-	}
-	const cfgPrefix = "/api/v1/config-roots/"
-	for _, suffix := range []string{"/files", "/diff", "/snapshots", "/restore-preview"} {
-		if strings.HasPrefix(reqPath, cfgPrefix) && strings.HasSuffix(reqPath, suffix) {
-			id := strings.TrimSuffix(strings.TrimPrefix(reqPath, cfgPrefix), suffix)
-			if !strings.Contains(id, "/") && project.IsValidConfigRootID(id) {
-				methods, ok := apiRoutes["/api/v1/config-roots/{id}"+suffix]
-				return methods, ok
+		if len(reqPath) > len(prefix)+len(suffix) && strings.HasPrefix(reqPath, prefix) && strings.HasSuffix(reqPath, suffix) {
+			id := reqPath[len(prefix) : len(reqPath)-len(suffix)]
+			if id != "" && !strings.Contains(id, "/") && spec.ParamValidator != nil && spec.ParamValidator(id) {
+				return spec, true
 			}
 		}
 	}
-	return nil, false
+	return RouteSpec{}, false
+}
+
+// SafeRouteLabel maps reqPath to a fixed-cardinality route label for structured logs.
+func SafeRouteLabel(routes []RouteSpec, reqPath string) string {
+	if reqPath == "/" || reqPath == "/healthz" {
+		return reqPath
+	}
+	if spec, ok := MatchAPIRoute(routes, reqPath); ok {
+		return spec.Template
+	}
+	if strings.HasPrefix(reqPath, "/assets/") {
+		return "/assets/*"
+	}
+	return "/unknown"
 }
