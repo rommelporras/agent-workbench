@@ -634,3 +634,41 @@ func TestWalkDirChecksStatFSPerLeafFileDescriptor(t *testing.T) {
 		t.Fatalf("WritePolicy = %q, want read_only", got.Ownership.WritePolicy)
 	}
 }
+
+func TestLinkedWorktreeDiffUsesOpenedIndex(t *testing.T) {
+	base := t.TempDir()
+	primary := filepath.Join(base, "primary")
+	linked := filepath.Join(base, "linked")
+	runGitTest(t, base, "init", primary)
+	runGitTest(t, primary, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init")
+	runGitTest(t, primary, "worktree", "add", "--detach", linked)
+	stage := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(linked, "sample.md"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, linked, "add", "sample.md")
+	}
+	stage("original\n")
+	repo, err := openDiffRepository(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.close()
+	if err := repo.verify(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A normal git add publishes a new index by rename.
+	stage("updated\n")
+	got, err := repo.readGitIndexBlob("sample.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "original\n" {
+		t.Fatalf("pinned baseline = %q", got)
+	}
+	if err := repo.verify(); err == nil {
+		t.Fatal("expected index replacement to invalidate the diff")
+	}
+}

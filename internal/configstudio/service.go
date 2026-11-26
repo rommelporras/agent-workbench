@@ -278,22 +278,24 @@ func (s *Service) DiffFile(rootID, fileID string, allowedScopes ...project.Scope
 	}
 
 	leafDev, leafIno, leafOK := statDevIno(info)
-	gitDir, topDev, topIno, gdDev, gdIno, bindErr := captureGitRepoIdentity(gitTop)
+	repo, bindErr := openDiffRepository(gitTop)
 	if bindErr != nil {
 		return FileDiff{}, fmt.Errorf("%w: %v", ErrRootDrift, bindErr)
 	}
 
-	indexBytes, err := readGitIndexBlob(gitTop, filepath.ToSlash(relGit))
+	defer repo.close()
+
+	indexBytes, err := repo.readGitIndexBlob(filepath.ToSlash(relGit))
 	if err != nil {
 		return FileDiff{}, err
 	}
 
-	if err := verifyGitRepoIdentity(gitTop, gitDir, topDev, topIno, gdDev, gdIno); err != nil {
+	if err := repo.verify(); err != nil {
 		return FileDiff{}, fmt.Errorf("%w: %v", ErrRootDrift, err)
 	}
 	afterF, _, afterInfo, afterAbs, err := s.openTargetFileNoFollow(cfgRoot, cleanID, isRegularRoot)
 	if err != nil {
-		return FileDiff{}, err
+		return FileDiff{}, fmt.Errorf("%w: reopen diff target: %v", ErrRootDrift, err)
 	}
 	_ = afterF.Close()
 	afterDev, afterIno, afterOK := statDevIno(afterInfo)
@@ -955,7 +957,7 @@ func probeGitRepoState(dir string) (gitTop string, tracked map[string]bool, igno
 	tracked = make(map[string]bool)
 	ignored = make(map[string]bool)
 
-	topOut, topErr := runGitReadOnly(dir, nil, "rev-parse", "--show-toplevel")
+	topOut, topErr := runGitReadOnly(dir, nil, nil, "rev-parse", "--show-toplevel")
 	if topErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(topErr, &exitErr) && exitErr.ExitCode() == 128 &&
@@ -976,7 +978,7 @@ func probeGitRepoState(dir string) (gitTop string, tracked map[string]bool, igno
 		pathScope = filepath.ToSlash(rel)
 	}
 
-	trOut, trErr := runGitReadOnly(gitTop, nil, "ls-files", "-z", "--", pathScope)
+	trOut, trErr := runGitReadOnly(gitTop, nil, nil, "ls-files", "-z", "--", pathScope)
 	if trErr != nil {
 		return gitTop, tracked, ignored, trErr
 	}
@@ -986,7 +988,7 @@ func probeGitRepoState(dir string) (gitTop string, tracked map[string]bool, igno
 		}
 	}
 
-	igOut, igErr := runGitReadOnly(gitTop, nil, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", "--", pathScope)
+	igOut, igErr := runGitReadOnly(gitTop, nil, nil, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", "--", pathScope)
 	if igErr != nil {
 		return gitTop, tracked, ignored, igErr
 	}
@@ -1023,92 +1025,67 @@ func hasGitMarkerInAncestors(dir string) bool {
 	}
 }
 
-func captureGitRepoIdentity(gitTop string) (gitDir string, topDev, topIno, gdDev, gdIno uint64, err error) {
-	topF, err := openDirNoFollowAbs(gitTop)
-	if err != nil {
-		return "", 0, 0, 0, 0, fmt.Errorf("open git toplevel: %w", err)
-	}
-	topInfo, statErr := topF.Stat()
-	_ = topF.Close()
-	if statErr != nil {
-		return "", 0, 0, 0, 0, fmt.Errorf("stat git toplevel: %w", statErr)
-	}
-	var ok bool
-	topDev, topIno, ok = statDevIno(topInfo)
-	if !ok {
-		return "", 0, 0, 0, 0, errors.New("missing git toplevel inode identity")
-	}
-
-	gdOut, err := runGitReadOnly(gitTop, nil, "rev-parse", "--git-dir")
-	if err != nil {
-		return "", 0, 0, 0, 0, fmt.Errorf("resolve git dir: %w", err)
-	}
-	gitDir = strings.TrimSpace(string(gdOut))
-	if gitDir == "" {
-		return "", 0, 0, 0, 0, errors.New("empty git dir")
-	}
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(gitTop, gitDir)
-	}
-	gitDir = filepath.Clean(gitDir)
-
-	gdF, err := openDirNoFollowAbs(gitDir)
-	if err != nil {
-		return "", 0, 0, 0, 0, fmt.Errorf("open git dir: %w", err)
-	}
-	gdInfo, statErr := gdF.Stat()
-	_ = gdF.Close()
-	if statErr != nil {
-		return "", 0, 0, 0, 0, fmt.Errorf("stat git dir: %w", statErr)
-	}
-	gdDev, gdIno, ok = statDevIno(gdInfo)
-	if !ok {
-		return "", 0, 0, 0, 0, errors.New("missing git dir inode identity")
-	}
-	return gitDir, topDev, topIno, gdDev, gdIno, nil
+// diffRepository holds the descriptors inherited by each index-reading Git child.
+type diffRepository struct {
+	path                 string
+	top, metadata, index *os.File
 }
 
-func verifyGitRepoIdentity(gitTop, gitDir string, topDev, topIno, gdDev, gdIno uint64) error {
-	topF, err := openDirNoFollowAbs(gitTop)
+func openDiffRepository(path string) (*diffRepository, error) {
+	top, err := openDirNoFollowAbs(path)
 	if err != nil {
-		return fmt.Errorf("reopen git toplevel: %w", err)
+		return nil, err
 	}
-	topInfo, statErr := topF.Stat()
-	_ = topF.Close()
-	if statErr != nil {
-		return fmt.Errorf("restat git toplevel: %w", statErr)
+	repo := &diffRepository{path: path, top: top}
+	// Resolve from the opened worktree, even if its original pathname changes.
+	out, err := runGitReadOnly("/", []*os.File{top}, nil, "-C", "/proc/self/fd/3", "rev-parse", "--absolute-git-dir")
+	if err == nil {
+		repo.metadata, err = openDirNoFollowAbs(strings.TrimSuffix(string(out), "\n"))
 	}
-	curTopDev, curTopIno, ok := statDevIno(topInfo)
-	if !ok || curTopDev != topDev || curTopIno != topIno {
-		return errors.New("git toplevel changed during diff")
+	if err == nil {
+		repo.index, _, err = openLeafRegularNoFollow(int(repo.metadata.Fd()), "index")
 	}
+	if err != nil {
+		repo.close()
+		return nil, err
+	}
+	return repo, nil
+}
 
-	gdF, err := openDirNoFollowAbs(gitDir)
+func (repo *diffRepository) close() {
+	for _, file := range []*os.File{repo.index, repo.metadata, repo.top} {
+		if file != nil {
+			_ = file.Close()
+		}
+	}
+}
+
+func (repo *diffRepository) verify() error {
+	current, err := openDiffRepository(repo.path)
 	if err != nil {
-		return fmt.Errorf("reopen git dir: %w", err)
+		return err
 	}
-	gdInfo, statErr := gdF.Stat()
-	_ = gdF.Close()
-	if statErr != nil {
-		return fmt.Errorf("restat git dir: %w", statErr)
-	}
-	curGDDev, curGDIno, ok := statDevIno(gdInfo)
-	if !ok || curGDDev != gdDev || curGDIno != gdIno {
-		return errors.New("git dir changed during diff")
+	defer current.close()
+	for _, pair := range [][2]*os.File{{repo.top, current.top}, {repo.metadata, current.metadata}, {repo.index, current.index}} {
+		before, err := pair[0].Stat()
+		if err != nil {
+			return err
+		}
+		after, err := pair[1].Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(before, after) {
+			return errors.New("git worktree, metadata directory, or index changed during diff")
+		}
 	}
 	return nil
 }
 
-func readGitIndexBlob(gitTop, relPath string) ([]byte, error) {
-	filterOverrides, err := discoverDisabledFilters(gitTop)
-	if err != nil {
-		return nil, fmt.Errorf("git filter discovery: %w", err)
-	}
-	out, err := runGitReadOnly(gitTop, filterOverrides, "show", ":"+relPath)
-	if err != nil {
-		return nil, fmt.Errorf("git show :%s: %w", relPath, err)
-	}
-	return out, nil
+func (repo *diffRepository) readGitIndexBlob(relPath string) ([]byte, error) {
+	// cat-file blob reads raw indexed bytes; it does not invoke working-tree filters.
+	return runGitReadOnly("/", []*os.File{repo.top, repo.metadata, repo.index}, []string{"GIT_INDEX_FILE=/proc/self/fd/5"},
+		"--work-tree=/proc/self/fd/3", "--git-dir=/proc/self/fd/4", "cat-file", "blob", ":"+relPath)
 }
 
 func buildUnifiedDiff(relPath string, oldBytes, newBytes []byte) string {
@@ -1200,26 +1177,7 @@ func splitLinesKeepNL(s string) []string {
 	return lines
 }
 
-func discoverDisabledFilters(gitTop string) ([]string, error) {
-	out, err := runGitReadOnly(gitTop, nil, "config", "--includes", "--name-only", "--get-regexp", `^filter\..*\.(clean|smudge|process)$`)
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return nil, nil // zero matching filter keys
-		}
-		return nil, err
-	}
-	var overrides []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		key := strings.TrimSpace(line)
-		if key != "" {
-			overrides = append(overrides, "-c", key+"=")
-		}
-	}
-	return overrides, nil
-}
-
-func runGitReadOnly(dir string, extraConfig []string, args ...string) ([]byte, error) {
+func runGitReadOnly(dir string, files []*os.File, extraEnv []string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
 	defer cancel()
 
@@ -1237,12 +1195,12 @@ func runGitReadOnly(dir string, extraConfig []string, args ...string) ([]byte, e
 		"-c", "filter.lfs.smudge=",
 		"-c", "filter.lfs.process=",
 	}
-	fullArgs = append(fullArgs, extraConfig...)
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = dir
-	cmd.Env = sanitizedGitEnv()
+	cmd.ExtraFiles = files
+	cmd.Env = append(sanitizedGitEnv(), extraEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
