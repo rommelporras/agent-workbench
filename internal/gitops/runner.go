@@ -5,11 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
-	"syscall"
-	"time"
+
+	"github.com/agent-workbench/agent-workbench/internal/executil"
 )
 
 var allowedGitSubcommands = map[string]bool{
@@ -20,34 +19,6 @@ var allowedGitSubcommands = map[string]bool{
 	"ls-files":     true,
 	"config":       true,
 	"diff":         true,
-}
-
-type boundedBuffer struct {
-	buf        bytes.Buffer
-	limit      int
-	truncated  bool
-	onTruncate context.CancelFunc
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	rem := b.limit - b.buf.Len()
-	if rem > 0 {
-		if len(p) > rem {
-			b.buf.Write(p[:rem])
-			b.truncated = true
-			if b.onTruncate != nil {
-				b.onTruncate()
-			}
-		} else {
-			b.buf.Write(p)
-		}
-	} else if len(p) > 0 {
-		b.truncated = true
-		if b.onTruncate != nil {
-			b.onTruncate()
-		}
-	}
-	return len(p), nil
 }
 
 type runner struct {
@@ -150,38 +121,31 @@ func (r *runner) runRaw(ctx context.Context, extraOverrides []string, subcommand
 
 	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
 	cmd.Dir = r.repoDir
-	cmd.Env = sanitizedGitEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return nil
-	}
-	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.Env = executil.SanitizedGitEnv()
+	executil.ConfigureProcessGroup(cmd, 0)
 
-	stdout := &boundedBuffer{limit: r.limits.MaxCommandOutputBytes, onTruncate: cmdCancel}
-	stderr := &boundedBuffer{limit: 64 << 10, onTruncate: cmdCancel}
+	stdout := &executil.BoundedBuffer{Limit: r.limits.MaxCommandOutputBytes, OnTruncate: cmdCancel}
+	stderr := &executil.BoundedBuffer{Limit: 64 << 10, OnTruncate: cmdCancel}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
 	err := cmd.Run()
-	if stdout.truncated {
-		return nil, stderr.buf.Bytes(), fmt.Errorf("%w: git %s stdout exceeded %d bytes", ErrLimitExceeded, subcommand, r.limits.MaxCommandOutputBytes)
+	if stdout.Truncated() {
+		return nil, stderr.Bytes(), fmt.Errorf("%w: git %s stdout exceeded %d bytes", ErrLimitExceeded, subcommand, r.limits.MaxCommandOutputBytes)
 	}
-	if stderr.truncated {
-		return nil, stderr.buf.Bytes(), fmt.Errorf("%w: git %s stderr exceeded 64 KiB", ErrLimitExceeded, subcommand)
+	if stderr.Truncated() {
+		return nil, stderr.Bytes(), fmt.Errorf("%w: git %s stderr exceeded 64 KiB", ErrLimitExceeded, subcommand)
 	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
-			return stdout.buf.Bytes(), stderr.buf.Bytes(), fmt.Errorf("%w: %v", ErrLimitExceeded, ctx.Err())
+			return stdout.Bytes(), stderr.Bytes(), fmt.Errorf("%w: %v", ErrLimitExceeded, ctx.Err())
 		}
-		if isIncompleteGitError(stderr.buf.String()) {
-			return stdout.buf.Bytes(), stderr.buf.Bytes(), fmt.Errorf("%w: %s", ErrIncompleteCapture, strings.TrimSpace(stderr.buf.String()))
+		if isIncompleteGitError(stderr.String()) {
+			return stdout.Bytes(), stderr.Bytes(), fmt.Errorf("%w: %s", ErrIncompleteCapture, strings.TrimSpace(stderr.String()))
 		}
-		return stdout.buf.Bytes(), stderr.buf.Bytes(), err
+		return stdout.Bytes(), stderr.Bytes(), err
 	}
-	return stdout.buf.Bytes(), stderr.buf.Bytes(), nil
+	return stdout.Bytes(), stderr.Bytes(), nil
 }
 
 func isIncompleteGitError(stderr string) bool {
@@ -206,23 +170,4 @@ func isIncompleteGitError(stderr string) bool {
 		}
 	}
 	return false
-}
-
-func sanitizedGitEnv() []string {
-	var env []string
-	for _, key := range []string{"PATH", "LANG", "LC_ALL", "TMPDIR"} {
-		if val, ok := os.LookupEnv(key); ok {
-			env = append(env, key+"="+val)
-		}
-	}
-	env = append(env,
-		"HOME=/nonexistent",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null",
-		"GIT_ATTR_NOSYSTEM=1",
-		"GIT_NO_LAZY_FETCH=1",
-		"GIT_ALLOW_PROTOCOL=",
-	)
-	return env
 }

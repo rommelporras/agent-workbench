@@ -1083,3 +1083,28 @@ func TestFIFOStateFilesFailFastWithoutBlocking(t *testing.T) {
 		})
 	})
 }
+
+func TestResolveGitRepoIgnoresHostileInheritedGitConfig(t *testing.T) {
+	base := t.TempDir()
+	repo := initGitRepo(t, filepath.Join(base, "repo"))
+	other := initGitRepo(t, filepath.Join(base, "other"))
+	evilHome := filepath.Join(base, "evil-home")
+	if err := os.MkdirAll(evilHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilHome, ".gitconfig"), []byte("[core]\n\tfsmonitor = /nonexistent/evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", evilHome)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(evilHome, ".gitconfig"))
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+
+	res, err := ResolveGitRepo(repo)
+	if err != nil {
+		t.Fatalf("ResolveGitRepo failed under hostile env: %v", err)
+	}
+	if res.RepoPath != repo {
+		t.Fatalf("RepoPath = %s, want %s (must ignore inherited GIT_WORK_TREE/GIT_DIR)", res.RepoPath, repo)
+	}
+}

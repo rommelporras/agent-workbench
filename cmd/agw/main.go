@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/agent-workbench/agent-workbench/internal/configstudio"
+	"github.com/agent-workbench/agent-workbench/internal/executil"
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
@@ -774,11 +775,24 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 
 	exitCode := 0
 	gitStatus := "ok"
-	if out, gitErr := exec.Command("git", "--version").Output(); gitErr != nil {
+	gitCtx, gitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	gitCmd := exec.CommandContext(gitCtx, "git", "--version")
+	gitCmd.Env = executil.SanitizedGitEnv()
+	executil.ConfigureProcessGroup(gitCmd, 0)
+	gitOut := &executil.BoundedBuffer{Limit: 4 << 10, OnTruncate: gitCancel}
+	gitErrBuf := &executil.BoundedBuffer{Limit: 4 << 10, OnTruncate: gitCancel}
+	gitCmd.Stdout = gitOut
+	gitCmd.Stderr = gitErrBuf
+	gitErr := gitCmd.Run()
+	gitCancel()
+	if gitOut.Truncated() || gitErrBuf.Truncated() {
+		gitStatus = "error (git --version output exceeded 4096 bytes)"
+		exitCode = 1
+	} else if gitErr != nil {
 		gitStatus = fmt.Sprintf("error (%v)", gitErr)
 		exitCode = 1
 	} else {
-		gitStatus = strings.TrimSpace(string(out))
+		gitStatus = strings.TrimSpace(gitOut.String())
 	}
 
 	stateDir, stateErr := project.DefaultStateDir()

@@ -1,7 +1,6 @@
 package project
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/agent-workbench/agent-workbench/internal/executil"
 )
 
 const (
@@ -100,27 +101,6 @@ func (s *Store) storePath(scope Scope, fileName string) string {
 	return filepath.Join(s.stateDir, string(scope), registryDirName, fileName)
 }
 
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (lb *limitedBuffer) Write(p []byte) (int, error) {
-	rem := lb.limit - lb.buf.Len()
-	if rem > 0 {
-		if len(p) > rem {
-			lb.buf.Write(p[:rem])
-			lb.truncated = true
-		} else {
-			lb.buf.Write(p)
-		}
-	} else if len(p) > 0 {
-		lb.truncated = true
-	}
-	return len(p), nil
-}
-
 // ResolveGitRepo resolves a candidate repository root using constrained, offline Git flags.
 func ResolveGitRepo(path string) (GitResolution, error) {
 	if strings.TrimSpace(path) == "" {
@@ -148,29 +128,37 @@ func ResolveGitRepo(path string) (GitResolution, error) {
 		"--no-optional-locks",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.attributesFile=/dev/null",
+		"-c", "core.sshCommand=/bin/false",
+		"-c", "credential.helper=",
 		"rev-parse",
 		"--show-toplevel",
 		"--git-common-dir",
 	)
 	cmd.Dir = canonicalPath
-	cmd.Env = sanitizedGitEnv()
+	cmd.Env = executil.SanitizedGitEnv()
+	executil.ConfigureProcessGroup(cmd, 0)
 
-	stdout := &limitedBuffer{limit: maxGitOutputBytes}
-	stderr := &limitedBuffer{limit: maxGitOutputBytes}
+	stdout := &executil.BoundedBuffer{Limit: maxGitOutputBytes, OnTruncate: cancel}
+	stderr := &executil.BoundedBuffer{Limit: maxGitOutputBytes, OnTruncate: cancel}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		errText := strings.TrimSpace(stderr.buf.String())
+	runErr := cmd.Run()
+	if stdout.Truncated() {
+		return GitResolution{}, fmt.Errorf("%w: git rev-parse output exceeded %d bytes", ErrNotGitRepo, maxGitOutputBytes)
+	}
+	if stderr.Truncated() {
+		return GitResolution{}, fmt.Errorf("%w: git rev-parse stderr exceeded %d bytes", ErrNotGitRepo, maxGitOutputBytes)
+	}
+	if runErr != nil {
+		errText := strings.TrimSpace(stderr.String())
 		if errText == "" {
-			errText = err.Error()
+			errText = runErr.Error()
 		}
 		return GitResolution{}, fmt.Errorf("%w: %s", ErrNotGitRepo, errText)
 	}
-	if stdout.truncated {
-		return GitResolution{}, fmt.Errorf("%w: git rev-parse output exceeded %d bytes", ErrNotGitRepo, maxGitOutputBytes)
-	}
 
-	lines := strings.Split(strings.TrimSpace(stdout.buf.String()), "\n")
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
 	if len(lines) != 2 {
 		return GitResolution{}, fmt.Errorf("%w: unexpected git rev-parse output", ErrNotGitRepo)
 	}
@@ -194,17 +182,6 @@ func ResolveGitRepo(path string) (GitResolution, error) {
 		RepoPath:     topLevel,
 		GitCommonDir: commonDir,
 	}, nil
-}
-
-func sanitizedGitEnv() []string {
-	var env []string
-	for _, key := range []string{"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"} {
-		if val, ok := os.LookupEnv(key); ok {
-			env = append(env, key+"="+val)
-		}
-	}
-	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
-	return env
 }
 
 // AddProject registers a Git repository root in the requested scope using canonical dual-scope locking.

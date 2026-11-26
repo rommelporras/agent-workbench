@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/agent-workbench/agent-workbench/internal/executil"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 )
 
@@ -1440,62 +1441,24 @@ func runGitReadOnlyBounded(dir string, files []*os.File, extraEnv []string, maxB
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = dir
 	cmd.ExtraFiles = files
-	cmd.Env = append(sanitizedGitEnv(), extraEnv...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return nil
-	}
+	cmd.Env = executil.SanitizedGitEnv(append([]string{"GIT_LITERAL_PATHSPECS=1"}, extraEnv...)...)
+	executil.ConfigureProcessGroup(cmd, 0)
 
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxBytes + 1}
-	cmd.Stderr = &limitedWriter{buf: &stderr, limit: 8192}
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%w (%s)", err, strings.TrimSpace(stderr.String()))
-	}
-	if stdout.Len() > maxBytes {
+	stdout := &executil.BoundedBuffer{Limit: maxBytes, OnTruncate: cancel}
+	stderr := &executil.BoundedBuffer{Limit: 8192, OnTruncate: cancel}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	runErr := cmd.Run()
+	if stdout.Truncated() {
 		return nil, fmt.Errorf("%w: git output exceeded %d bytes", ErrLimitExceeded, maxBytes)
 	}
+	if stderr.Truncated() {
+		return nil, fmt.Errorf("%w: git stderr exceeded 8192 bytes", ErrLimitExceeded)
+	}
+	if runErr != nil {
+		return nil, fmt.Errorf("%w (%s)", runErr, strings.TrimSpace(stderr.String()))
+	}
 	return stdout.Bytes(), nil
-}
-
-type limitedWriter struct {
-	buf   *bytes.Buffer
-	limit int
-}
-
-func (lw *limitedWriter) Write(p []byte) (int, error) {
-	rem := lw.limit - lw.buf.Len()
-	if rem > 0 {
-		n := len(p)
-		if n > rem {
-			n = rem
-		}
-		lw.buf.Write(p[:n])
-	}
-	return len(p), nil
-}
-
-func sanitizedGitEnv() []string {
-	var env []string
-	for _, key := range []string{"PATH", "LANG", "LC_ALL", "TMPDIR"} {
-		if val, ok := os.LookupEnv(key); ok {
-			env = append(env, key+"="+val)
-		}
-	}
-	return append(env,
-		"HOME=/nonexistent",
-		"GIT_CONFIG_GLOBAL=/dev/null",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_ATTR_NOSYSTEM=1",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_NO_LAZY_FETCH=1",
-		"GIT_ALLOW_PROTOCOL=",
-		"GIT_LITERAL_PATHSPECS=1",
-	)
 }
 
 func mapProjectErr(err error) error {
