@@ -357,3 +357,122 @@ func TestAuditFixesCaseInsensitiveDirsRegularRootsEscapeStatusAndFilterHardening
 		t.Fatalf("git filter driver executed unexpectedly during DiffFile!")
 	}
 }
+
+func TestCodexM5FindingsConfinementSymlinkAlias9pSnapshotGitFailAndDangling(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc = svc.WithStatFS(func(int) string { return "ext4" })
+
+	// 1. openDirNoFollowAbs rejects replaced intermediate ancestor symlink.
+	realSub := filepath.Join(base, "real-parent", "child")
+	if err := os.MkdirAll(realSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	altSub := filepath.Join(base, "alt-parent", "child")
+	if err := os.MkdirAll(altSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symParent := filepath.Join(base, "sym-parent")
+	if err := os.Symlink(filepath.Join(base, "real-parent"), symParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openDirNoFollowAbs(filepath.Join(symParent, "child")); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("openDirNoFollowAbs via symlink ancestor err = %v, want ErrPathEscape", err)
+	}
+
+	// 2. Registered symlink-to-regular_file ("good.md" -> ".env") must be excluded under BOTH aliases.
+	envTarget := filepath.Join(base, ".env")
+	if err := os.WriteFile(envTarget, []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symLink := filepath.Join(base, "good.md")
+	if err := os.Symlink(envTarget, symLink); err != nil {
+		t.Fatal(err)
+	}
+	symCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: symLink, IncludeGlobs: []string{"**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	symInsp, err := svc.InspectRoot(symCfg.ID)
+	if err != nil || symInsp.Files[0].BrowseAllowed {
+		t.Fatalf("expected symlink->.env excluded in InspectRoot, got (%+v, %v)", symInsp.Files, err)
+	}
+	if _, err := svc.ReadFile(symCfg.ID, ".env"); !errors.Is(err, ErrExcluded) {
+		t.Fatalf("ReadFile(.env) err = %v, want ErrExcluded", err)
+	}
+	if _, err := svc.ReadFile(symCfg.ID, "good.md"); !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrExcluded) {
+		t.Fatalf("ReadFile(good.md) err = %v, want ErrNotFound/ErrExcluded", err)
+	}
+	if _, err := svc.DiffFile(symCfg.ID, ".env"); !errors.Is(err, ErrExcluded) {
+		t.Fatalf("DiffFile(.env) err = %v, want ErrExcluded", err)
+	}
+
+	// 3. Dangling symlink root clears ObservedResolvedPath to nil in InspectRoot.
+	if err := os.Remove(envTarget); err != nil {
+		t.Fatal(err)
+	}
+	dangInsp, err := svc.InspectRoot(symCfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dangInsp.Root.ObservedResolvedPath != nil || dangInsp.RootOwnership.ResolutionStatus != ResolutionDangling {
+		t.Fatalf("dangling root ObservedResolvedPath = %v status=%s, want nil & dangling", dangInsp.Root.ObservedResolvedPath, dangInsp.RootOwnership.ResolutionStatus)
+	}
+
+	// 4. 9p filesystem forces snapshot_allowed=false on both directory and regular-file roots.
+	winDir := filepath.Join(base, "win-dir")
+	if err := os.MkdirAll(winDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(winDir, "a.md"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	winCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "codex-cli", Surface: project.SurfaceWindowsDesktop,
+		Path: winDir, IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	winInsp, err := svc.WithStatFS(func(int) string { return "9p" }).InspectRoot(winCfg.ID)
+	if err != nil || winInsp.Files[0].SnapshotAllowed || winInsp.Files[0].Ownership.WritePolicy != PolicyReadOnly {
+		t.Fatalf("9p dir SnapshotAllowed=%v policy=%s", winInsp.Files[0].SnapshotAllowed, winInsp.Files[0].Ownership.WritePolicy)
+	}
+
+	// 5. Corrupt .git/config (rev-parse error other than "not a git repository") fails closed to GitUnknown + PolicyBlocked.
+	corruptGit := filepath.Join(base, "corrupt-git")
+	if err := os.MkdirAll(corruptGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, corruptGit, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(corruptGit, ".git", "config"), []byte("[broken\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptGit, "cfg.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	corruptCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: corruptGit, IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptInsp, err := svc.InspectRoot(corruptCfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if corruptInsp.Files[0].Ownership.GitProvenance != GitUnknown || corruptInsp.Files[0].Ownership.WritePolicy != PolicyBlocked {
+		t.Fatalf("corrupt git ownership = %+v, want unknown + blocked", corruptInsp.Files[0].Ownership)
+	}
+}

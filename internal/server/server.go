@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"sync/atomic"
@@ -349,10 +350,15 @@ func (s *Server) handleConfigRootSubroute(w http.ResponseWriter, r *http.Request
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/config-roots/")
+	query, qerr := url.ParseQuery(r.URL.RawQuery)
+	if qerr != nil {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "malformed query string"})
+		return
+	}
 	switch {
 	case strings.HasSuffix(rest, "/files"):
 		id := strings.TrimSuffix(rest, "/files")
-		fileVals, hasFileID := r.URL.Query()["file_id"]
+		fileVals, hasFileID := query["file_id"]
 		if hasFileID {
 			if len(fileVals) != 1 || fileVals[0] == "" {
 				writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid file_id"})
@@ -374,7 +380,7 @@ func (s *Server) handleConfigRootSubroute(w http.ResponseWriter, r *http.Request
 		writeJSON(w, r, http.StatusOK, insp)
 	case strings.HasSuffix(rest, "/diff"):
 		id := strings.TrimSuffix(rest, "/diff")
-		fileVals, hasFileID := r.URL.Query()["file_id"]
+		fileVals, hasFileID := query["file_id"]
 		if !hasFileID || len(fileVals) != 1 || fileVals[0] == "" {
 			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid file_id"})
 			return

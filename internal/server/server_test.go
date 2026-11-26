@@ -788,3 +788,48 @@ func TestConfigStudioServerGatesErrorsAndLogHygiene(t *testing.T) {
 		t.Fatalf("unsafe config-studio log output: %s", logs)
 	}
 }
+
+func TestConfigStudioMalformedQueryRejected(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := filepath.Join(base, "mal-cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "ok.md"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: cfgDir, IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, _ := (security.Config{Port: 47821}).Validate()
+	srv, err := server.NewWithOptions(auth, "test", testStaticFS(), nil, server.Options{
+		Store: store, EnablePersonalReads: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, target := range []string{
+		"/api/v1/config-roots/" + cfg.ID + "/files?file_id=%ZZ",
+		"/api/v1/config-roots/" + cfg.ID + "/files?file_id=ok.md&bad=%ZZ",
+		"/api/v1/config-roots/" + cfg.ID + "/diff?file_id=%ZZ",
+	} {
+		r := httptest.NewRequest(http.MethodGet, "http://"+auth.ExpectedHost+target, nil)
+		r.Host = auth.ExpectedHost
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d, want 400", target, w.Code)
+		}
+	}
+}

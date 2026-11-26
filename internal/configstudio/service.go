@@ -61,8 +61,10 @@ func (s *Service) InspectRoot(rootID string, allowedScopes ...project.Scope) (Ro
 		Warnings: []string{},
 	}
 
-	rootOwn, missingOptional, isRegularRoot, driftErr := s.inspectRootTopology(cfgRoot)
+	rootOwn, observedResolved, missingOptional, isRegularRoot, driftErr := s.inspectRootTopology(cfgRoot)
 	out.RootOwnership = rootOwn
+	out.Root.ObservedResolvedPath = observedResolved
+	out.Root.ObservedAt = time.Now().UTC()
 	if missingOptional {
 		out.Warnings = append(out.Warnings, "optional config root is not present on disk")
 		return out, nil
@@ -90,8 +92,10 @@ func (s *Service) InspectRoot(rootID string, allowedScopes ...project.Scope) (Ro
 	gitTop, gitTracked, gitIgnored, gitErr := probeGitRepoState(cfgRoot.ExpectedResolvedPath)
 	out.GitRepoRoot = gitTop
 	if gitErr != nil {
-		out.Warnings = append(out.Warnings, fmt.Sprintf("git provenance unavailable (fail-closed read_only): %v", gitErr))
+		out.Warnings = append(out.Warnings, fmt.Sprintf("git provenance unavailable (fail-closed blocked): %v", gitErr))
 		out.RootOwnership.GitProvenance = GitUnknown
+		out.RootOwnership.WritePolicy = PolicyBlocked
+		out.RootOwnership.UIBadge = BadgeBlocked
 	} else {
 		out.RootOwnership.GitProvenance = classifyDirGitProvenance(cfgRoot.ExpectedResolvedPath, gitTop)
 	}
@@ -125,11 +129,12 @@ func (s *Service) inspectRegularRoot(cfgRoot project.ConfigRoot, out *RootInspec
 	gitTop, gitTracked, gitIgnored, gitErr := probeGitRepoState(filepath.Dir(cfgRoot.ExpectedResolvedPath))
 	out.GitRepoRoot = gitTop
 	if gitErr != nil {
-		out.Warnings = append(out.Warnings, fmt.Sprintf("git provenance unavailable (fail-closed read_only): %v", gitErr))
+		out.Warnings = append(out.Warnings, fmt.Sprintf("git provenance unavailable (fail-closed blocked): %v", gitErr))
 		out.RootOwnership.GitProvenance = GitUnknown
 	}
 
-	browseAllowed, snapshotAllowed, reason := EvaluateEligibility(cfgRoot, fileID)
+	browseAllowed, snapshotAllowed, reason := evaluateRegularRootEligibility(cfgRoot)
+	snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, fileFSType)
 	nlink := statNlink(info)
 	own := classifyRegularFile(cfgRoot, fileID, cfgRoot.ExpectedResolvedPath, fileFSType, nlink, browseAllowed, gitTop, gitTracked, gitIgnored, gitErr != nil)
 	if gitErr == nil {
@@ -164,17 +169,16 @@ func (s *Service) ReadFile(rootID, fileID string, allowedScopes ...project.Scope
 	if err != nil {
 		return FileContent{}, err
 	}
-	browseAllowed, _, reason := EvaluateEligibility(cfgRoot, cleanID)
-	if !browseAllowed {
-		return FileContent{}, fmt.Errorf("%w: %s (%s)", ErrExcluded, cleanID, reason)
-	}
-
-	_, missingOptional, isRegularRoot, driftErr := s.inspectRootTopology(cfgRoot)
+	_, missingOptional, isRegularRoot, driftErr := s.topologyReadyForFile(cfgRoot)
 	if missingOptional {
 		return FileContent{}, fmt.Errorf("%w: optional config root %s is absent", ErrNotFound, cfgRoot.ID)
 	}
 	if driftErr != nil {
 		return FileContent{}, driftErr
+	}
+
+	if err := checkTargetEligibility(cfgRoot, cleanID, isRegularRoot); err != nil {
+		return FileContent{}, err
 	}
 
 	f, fileFSType, info, absTarget, err := s.openTargetFileNoFollow(cfgRoot, cleanID, isRegularRoot)
@@ -208,7 +212,8 @@ func (s *Service) ReadFile(rootID, fileID string, allowedScopes ...project.Scope
 	}, nil
 }
 
-// DiffFile returns bounded read-only Git diff output for an eligible regular file inside a ConfigRoot.
+// DiffFile returns bounded read-only Git diff output computed from the validated file descriptor
+// against the Git index baseline (never passing a working-tree pathname to git diff).
 func (s *Service) DiffFile(rootID, fileID string, allowedScopes ...project.Scope) (FileDiff, error) {
 	cfgRoot, err := s.lookupConfigRoot(rootID, allowedScopes...)
 	if err != nil {
@@ -218,12 +223,7 @@ func (s *Service) DiffFile(rootID, fileID string, allowedScopes ...project.Scope
 	if err != nil {
 		return FileDiff{}, err
 	}
-	browseAllowed, _, reason := EvaluateEligibility(cfgRoot, cleanID)
-	if !browseAllowed {
-		return FileDiff{}, fmt.Errorf("%w: %s (%s)", ErrExcluded, cleanID, reason)
-	}
-
-	_, missingOptional, isRegularRoot, driftErr := s.inspectRootTopology(cfgRoot)
+	_, missingOptional, isRegularRoot, driftErr := s.topologyReadyForFile(cfgRoot)
 	if missingOptional {
 		return FileDiff{}, fmt.Errorf("%w: optional config root %s is absent", ErrNotFound, cfgRoot.ID)
 	}
@@ -231,11 +231,26 @@ func (s *Service) DiffFile(rootID, fileID string, allowedScopes ...project.Scope
 		return FileDiff{}, driftErr
 	}
 
+	if err := checkTargetEligibility(cfgRoot, cleanID, isRegularRoot); err != nil {
+		return FileDiff{}, err
+	}
+
 	f, fileFSType, info, absTarget, err := s.openTargetFileNoFollow(cfgRoot, cleanID, isRegularRoot)
 	if err != nil {
 		return FileDiff{}, err
 	}
 	defer f.Close()
+
+	if info.Size() > MaxBrowseFileBytes {
+		return FileDiff{}, fmt.Errorf("%w: %s exceeds %d bytes", ErrLimitExceeded, cleanID, MaxBrowseFileBytes)
+	}
+	currentBytes, err := io.ReadAll(io.LimitReader(f, MaxBrowseFileBytes+1))
+	if err != nil {
+		return FileDiff{}, fmt.Errorf("read %s: %w", cleanID, err)
+	}
+	if len(currentBytes) > MaxBrowseFileBytes {
+		return FileDiff{}, fmt.Errorf("%w: %s exceeds %d bytes", ErrLimitExceeded, cleanID, MaxBrowseFileBytes)
+	}
 
 	nlink := statNlink(info)
 	gitTop, gitTracked, gitIgnored, gitErr := probeGitRepoState(filepath.Dir(absTarget))
@@ -262,13 +277,80 @@ func (s *Service) DiffFile(rootID, fileID string, allowedScopes ...project.Scope
 		return res, nil
 	}
 
-	diffText, err := runBoundedGitDiff(gitTop, filepath.ToSlash(relGit))
+	indexBytes, err := readGitIndexBlob(gitTop, filepath.ToSlash(relGit))
 	if err != nil {
 		return FileDiff{}, err
 	}
-	res.HasDiff = strings.TrimSpace(diffText) != ""
+	if bytes.Equal(indexBytes, currentBytes) {
+		return res, nil
+	}
+	diffText := buildUnifiedDiff(filepath.ToSlash(relGit), indexBytes, currentBytes)
+	if len(diffText) > MaxBrowseFileBytes {
+		return FileDiff{}, fmt.Errorf("%w: diff for %s exceeds %d bytes", ErrLimitExceeded, cleanID, MaxBrowseFileBytes)
+	}
+	res.HasDiff = true
 	res.Diff = diffText
 	return res, nil
+}
+
+func (s *Service) topologyReadyForFile(root project.ConfigRoot) (Ownership, bool, bool, error) {
+	own, _, missingOptional, isRegularRoot, driftErr := s.inspectRootTopology(root)
+	return own, missingOptional, isRegularRoot, driftErr
+}
+
+func checkTargetEligibility(cfgRoot project.ConfigRoot, cleanID string, isRegularRoot bool) error {
+	if isRegularRoot {
+		expectedBase := filepath.Base(cfgRoot.ExpectedResolvedPath)
+		if cleanID != expectedBase {
+			return fmt.Errorf("%w: %s", ErrNotFound, cleanID)
+		}
+		browseAllowed, _, reason := evaluateRegularRootEligibility(cfgRoot)
+		if !browseAllowed {
+			return fmt.Errorf("%w: %s (%s)", ErrExcluded, cleanID, reason)
+		}
+		return nil
+	}
+	browseAllowed, _, reason := EvaluateEligibility(cfgRoot, cleanID)
+	if !browseAllowed {
+		return fmt.Errorf("%w: %s (%s)", ErrExcluded, cleanID, reason)
+	}
+	return nil
+}
+
+func evaluateRegularRootEligibility(cfgRoot project.ConfigRoot) (browseAllowed bool, snapshotAllowed bool, reason string) {
+	expectedBase := filepath.Base(cfgRoot.ExpectedResolvedPath)
+	logicalBase := filepath.Base(cfgRoot.LogicalPath)
+	b1, s1, r1 := EvaluateEligibility(cfgRoot, expectedBase)
+	if logicalBase == expectedBase {
+		return b1, s1, r1
+	}
+	b2, s2, r2 := EvaluateEligibility(cfgRoot, logicalBase)
+	if !b1 {
+		return false, false, r1
+	}
+	if !b2 {
+		return false, false, r2
+	}
+	if !s1 {
+		return true, false, r1
+	}
+	if !s2 {
+		return true, false, r2
+	}
+	return true, true, ""
+}
+
+func applyFSSnapshotEligibility(browseAllowed, snapshotAllowed bool, reason, fsType string) (bool, string) {
+	if !browseAllowed {
+		return false, reason
+	}
+	if IsWindowsMountFS(fsType) || !IsLocalExt4FS(fsType) {
+		if reason == "" {
+			reason = "snapshots unsupported on " + fsType
+		}
+		return false, reason
+	}
+	return snapshotAllowed, reason
 }
 
 func (s *Service) lookupConfigRoot(rootID string, allowedScopes ...project.Scope) (project.ConfigRoot, error) {
@@ -287,7 +369,7 @@ func (s *Service) lookupConfigRoot(rootID string, allowedScopes ...project.Scope
 	return project.ConfigRoot{}, fmt.Errorf("%w: config root %s", ErrNotFound, rootID)
 }
 
-func (s *Service) inspectRootTopology(root project.ConfigRoot) (own Ownership, missingOptional bool, isRegularTarget bool, driftErr error) {
+func (s *Service) inspectRootTopology(root project.ConfigRoot) (own Ownership, observedResolved *string, missingOptional bool, isRegularTarget bool, driftErr error) {
 	own = Ownership{
 		FSKind:           FSKindMissing,
 		ResolutionStatus: ResolutionInaccessible,
@@ -303,14 +385,14 @@ func (s *Service) inspectRootTopology(root project.ConfigRoot) (own Ownership, m
 		if errors.Is(err, os.ErrNotExist) && root.Optional {
 			own.DriftStatus = DriftExpected
 			own.UIBadge = BadgeMissingOptional
-			return own, true, false, nil
+			return own, nil, true, false, nil
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			own.DriftStatus = DriftDetached
 			own.UIBadge = BadgeDrifted
-			return own, false, false, fmt.Errorf("%w: %s does not exist", ErrRootDrift, root.LogicalPath)
+			return own, nil, false, false, fmt.Errorf("%w: %s does not exist", ErrRootDrift, root.LogicalPath)
 		}
-		return own, false, false, fmt.Errorf("%w: lstat %s: %v", ErrRootDrift, root.LogicalPath, err)
+		return own, nil, false, false, fmt.Errorf("%w: lstat %s: %v", ErrRootDrift, root.LogicalPath, err)
 	}
 
 	observedKind := FSKindUnsupported
@@ -324,35 +406,37 @@ func (s *Service) inspectRootTopology(root project.ConfigRoot) (own Ownership, m
 	}
 	own.FSKind = observedKind
 
-	if observedKind != root.ExpectedKind {
-		own.DriftStatus = DriftDetached
-		own.UIBadge = BadgeDrifted
-		return own, false, false, fmt.Errorf("%w: %s kind drifted (expected %s, got %s)", ErrRootDrift, root.LogicalPath, root.ExpectedKind, observedKind)
-	}
-
-	resolved, err := filepath.EvalSymlinks(root.LogicalPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	resolved, rerr := filepath.EvalSymlinks(root.LogicalPath)
+	if rerr != nil {
+		if errors.Is(rerr, os.ErrNotExist) {
 			own.ResolutionStatus = ResolutionDangling
-		} else if errors.Is(err, syscall.ELOOP) {
+		} else if errors.Is(rerr, syscall.ELOOP) {
 			own.ResolutionStatus = ResolutionCycle
 		}
 		own.DriftStatus = DriftDetached
 		own.UIBadge = BadgeDrifted
-		return own, false, false, fmt.Errorf("%w: resolve %s: %v", ErrRootDrift, root.LogicalPath, err)
+		return own, nil, false, false, fmt.Errorf("%w: resolve %s: %v", ErrRootDrift, root.LogicalPath, rerr)
 	}
+	observedResolved = &resolved
+
+	if observedKind != root.ExpectedKind {
+		own.DriftStatus = DriftDetached
+		own.UIBadge = BadgeDrifted
+		return own, observedResolved, false, false, fmt.Errorf("%w: %s kind drifted (expected %s, got %s)", ErrRootDrift, root.LogicalPath, root.ExpectedKind, observedKind)
+	}
+
 	if resolved != root.ExpectedResolvedPath {
 		own.ResolutionStatus = ResolutionOutsideRoot
 		own.DriftStatus = DriftRetargeted
 		own.UIBadge = BadgeDrifted
-		return own, false, false, fmt.Errorf("%w: %s retargeted (expected %s, got %s)", ErrRootDrift, root.LogicalPath, root.ExpectedResolvedPath, resolved)
+		return own, observedResolved, false, false, fmt.Errorf("%w: %s retargeted (expected %s, got %s)", ErrRootDrift, root.LogicalPath, root.ExpectedResolvedPath, resolved)
 	}
 
 	sinfo, err := os.Stat(resolved)
 	if err != nil {
 		own.DriftStatus = DriftDetached
 		own.UIBadge = BadgeDrifted
-		return own, false, false, fmt.Errorf("%w: stat resolved target %s: %v", ErrRootDrift, resolved, err)
+		return own, nil, false, false, fmt.Errorf("%w: stat resolved target %s: %v", ErrRootDrift, resolved, err)
 	}
 	if sinfo.Mode().IsRegular() {
 		own.ResolutionStatus = ResolutionValid
@@ -360,12 +444,12 @@ func (s *Service) inspectRootTopology(root project.ConfigRoot) (own Ownership, m
 		own.ConfigProvenance = ConfigNative
 		own.WritePolicy = PolicyReadOnly
 		own.UIBadge = BadgeNativeStandalone
-		return own, false, true, nil
+		return own, observedResolved, false, true, nil
 	}
 	if !sinfo.IsDir() {
 		own.DriftStatus = DriftDetached
 		own.UIBadge = BadgeDrifted
-		return own, false, false, fmt.Errorf("%w: resolved target %s is neither directory nor regular file", ErrRootDrift, resolved)
+		return own, observedResolved, false, false, fmt.Errorf("%w: resolved target %s is neither directory nor regular file", ErrRootDrift, resolved)
 	}
 
 	own.ResolutionStatus = ResolutionValid
@@ -373,7 +457,7 @@ func (s *Service) inspectRootTopology(root project.ConfigRoot) (own Ownership, m
 	own.ConfigProvenance = ConfigNative
 	own.WritePolicy = PolicyReadOnly
 	own.UIBadge = BadgeNativeStandalone
-	return own, false, false, nil
+	return own, observedResolved, false, false, nil
 }
 
 func (s *Service) openApprovedDirRoot(root project.ConfigRoot) (*os.File, string, error) {
@@ -403,8 +487,7 @@ func (s *Service) openRegularRootFile(root project.ConfigRoot) (*os.File, string
 func (s *Service) openTargetFileNoFollow(cfgRoot project.ConfigRoot, cleanID string, isRegularRoot bool) (*os.File, string, os.FileInfo, string, error) {
 	if isRegularRoot {
 		expectedBase := filepath.Base(cfgRoot.ExpectedResolvedPath)
-		logicalBase := filepath.Base(cfgRoot.LogicalPath)
-		if cleanID != expectedBase && cleanID != logicalBase {
+		if cleanID != expectedBase {
 			return nil, "unknown", nil, "", fmt.Errorf("%w: %s", ErrNotFound, cleanID)
 		}
 		f, fsType, info, err := s.openRegularRootFile(cfgRoot)
@@ -435,12 +518,33 @@ func (s *Service) openTargetFileNoFollow(cfgRoot project.ConfigRoot, cleanID str
 	return f, s.statFSFn(int(f.Fd())), info, absTarget, nil
 }
 
+// openDirNoFollowAbs opens every path segment from "/" using O_NOFOLLOW|O_DIRECTORY
+// so a replaced intermediate ancestor directory cannot redirect the starting descriptor.
 func openDirNoFollowAbs(absPath string) (*os.File, error) {
-	fd, err := syscall.Open(absPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
+	clean := filepath.Clean(absPath)
+	if !filepath.IsAbs(clean) {
+		return nil, fmt.Errorf("%w: expected absolute path, got %q", ErrInvalidInput, absPath)
 	}
-	return os.NewFile(uintptr(fd), absPath), nil
+	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open /: %w", err)
+	}
+	cur := os.NewFile(uintptr(fd), "/")
+	if clean == "/" {
+		return cur, nil
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		next, err := openSubdirNoFollow(int(cur.Fd()), seg)
+		_ = cur.Close()
+		if err != nil {
+			return nil, err
+		}
+		cur = next
+	}
+	return cur, nil
 }
 
 func openSubdirNoFollow(parentFD int, name string) (*os.File, error) {
@@ -647,6 +751,7 @@ func (s *Service) walkDirNoFollow(
 			}
 
 			browseAllowed, snapshotAllowed, reason := EvaluateEligibility(cfgRoot, rel)
+			snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, dirFSType)
 			absTarget := filepath.Join(cfgRoot.ExpectedResolvedPath, filepath.FromSlash(rel))
 			own := classifyRegularFile(cfgRoot, rel, absTarget, dirFSType, nlink, browseAllowed, gitTop, gitTracked, gitIgnored, gitFailed)
 			out.Files = append(out.Files, FileEntry{
@@ -725,10 +830,10 @@ func classifyRegularFile(
 	}
 
 	policy := PolicyEligibleForRestore
-	if !browseAllowed || nlink > 1 {
+	if !browseAllowed || nlink > 1 || gitFailed {
 		policy = PolicyBlocked
 		badge = BadgeBlocked
-	} else if gitFailed || IsWindowsMountFS(fsType) || !IsLocalExt4FS(fsType) || cfgProv == ConfigGenerated || isMutableSettingsFile(relPath) {
+	} else if IsWindowsMountFS(fsType) || !IsLocalExt4FS(fsType) || cfgProv == ConfigGenerated || isMutableSettingsFile(relPath) {
 		policy = PolicyReadOnly
 	}
 
@@ -806,8 +911,12 @@ func probeGitRepoState(dir string) (gitTop string, tracked map[string]bool, igno
 
 	topOut, topErr := runGitReadOnly(dir, nil, "rev-parse", "--show-toplevel")
 	if topErr != nil {
-		// Not inside a Git repository -> outside_git (not a failure).
-		return "", tracked, ignored, nil
+		var exitErr *exec.ExitError
+		if errors.As(topErr, &exitErr) && exitErr.ExitCode() == 128 &&
+			strings.Contains(strings.ToLower(topErr.Error()), "not a git repository") {
+			return "", tracked, ignored, nil
+		}
+		return "", tracked, ignored, fmt.Errorf("git rev-parse: %w", topErr)
 	}
 	resolvedTop, rerr := filepath.EvalSymlinks(strings.TrimSpace(string(topOut)))
 	if rerr != nil {
@@ -842,19 +951,85 @@ func probeGitRepoState(dir string) (gitTop string, tracked map[string]bool, igno
 	return gitTop, tracked, ignored, nil
 }
 
-func runBoundedGitDiff(gitTop, relPath string) (string, error) {
+func readGitIndexBlob(gitTop, relPath string) ([]byte, error) {
 	filterOverrides, err := discoverDisabledFilters(gitTop)
 	if err != nil {
-		return "", fmt.Errorf("git filter discovery: %w", err)
+		return nil, fmt.Errorf("git filter discovery: %w", err)
 	}
-	out, err := runGitReadOnly(gitTop, filterOverrides, "diff", "--no-ext-diff", "--no-textconv", "--", relPath)
+	out, err := runGitReadOnly(gitTop, filterOverrides, "show", ":"+relPath)
 	if err != nil {
-		return "", fmt.Errorf("git diff %s: %w", relPath, err)
+		return nil, fmt.Errorf("git show :%s: %w", relPath, err)
 	}
-	if len(out) > MaxBrowseFileBytes {
-		return "", fmt.Errorf("%w: diff for %s exceeds %d bytes", ErrLimitExceeded, relPath, MaxBrowseFileBytes)
+	return out, nil
+}
+
+func buildUnifiedDiff(relPath string, oldBytes, newBytes []byte) string {
+	oldLines := splitDiffLines(string(oldBytes))
+	newLines := splitDiffLines(string(newBytes))
+
+	n, m := len(oldLines), len(newLines)
+	// Fallback to simple whole-file hunk when combined line count is large to bound O(N*M) memory.
+	if n*m > 4_000_000 {
+		var b strings.Builder
+		fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n@@ -1,%d +1,%d @@\n", relPath, relPath, n, m)
+		for _, l := range oldLines {
+			b.WriteString("-" + l + "\n")
+		}
+		for _, l := range newLines {
+			b.WriteString("+" + l + "\n")
+		}
+		return b.String()
 	}
-	return string(out), nil
+
+	dp := make([][]int, n+1)
+	for i := range dp {
+		dp[i] = make([]int, m+1)
+	}
+	for i := n - 1; i >= 0; i-- {
+		for j := m - 1; j >= 0; j-- {
+			if oldLines[i] == newLines[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n@@ -1,%d +1,%d @@\n", relPath, relPath, n, m)
+	i, j := 0, 0
+	for i < n && j < m {
+		if oldLines[i] == newLines[j] {
+			b.WriteString(" " + oldLines[i] + "\n")
+			i++
+			j++
+		} else if dp[i+1][j] >= dp[i][j+1] {
+			b.WriteString("-" + oldLines[i] + "\n")
+			i++
+		} else {
+			b.WriteString("+" + newLines[j] + "\n")
+			j++
+		}
+	}
+	for i < n {
+		b.WriteString("-" + oldLines[i] + "\n")
+		i++
+	}
+	for j < m {
+		b.WriteString("+" + newLines[j] + "\n")
+		j++
+	}
+	return b.String()
+}
+
+func splitDiffLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	return lines
 }
 
 func discoverDisabledFilters(gitTop string) ([]string, error) {
