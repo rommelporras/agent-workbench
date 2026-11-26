@@ -167,6 +167,17 @@ func (rs *RestoreService) ExecuteRestore(input ExecuteRestoreInput, allowedScope
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	releaseExecLock, err := rs.lockRestoreExecution(preview.Scope)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	defer releaseExecLock()
+
+	// Re-load under exclusive restore execution lock so concurrent runs serialize before Step 4 backup.
+	preview, err = rs.loadRestorePreview(input.PreviewID, preview.Scope)
+	if err != nil {
+		return RestoreResult{}, err
+	}
 	if preview.ConsumedAt != nil {
 		return RestoreResult{}, fmt.Errorf("%w: preview %s was already executed", ErrPreviewConsumed, preview.PreviewID)
 	}
@@ -197,6 +208,11 @@ func (rs *RestoreService) ExecuteRestore(input ExecuteRestoreInput, allowedScope
 		return RestoreResult{}, err
 	}
 	defer parentDir.Close()
+	origParentInfo, err := parentDir.Stat()
+	if err != nil {
+		_ = leafF.Close()
+		return RestoreResult{}, fmt.Errorf("%w: stat target parent: %v", ErrRootDrift, err)
+	}
 
 	if absTarget != preview.TargetResolvedPath {
 		_ = leafF.Close()
@@ -268,6 +284,16 @@ func (rs *RestoreService) ExecuteRestore(input ExecuteRestoreInput, allowedScope
 		}
 	}
 
+	recheckParent, pErr := rs.openRegisteredParentNoFollow(cfgRoot, preview.FileID, isRegularRoot)
+	if pErr != nil {
+		return result, pErr
+	}
+	recheckParentInfo, statErr := recheckParent.Stat()
+	_ = recheckParent.Close()
+	if statErr != nil || !os.SameFile(origParentInfo, recheckParentInfo) {
+		return result, fmt.Errorf("%w: target parent directory moved or changed before rename", ErrRootDrift)
+	}
+
 	recheckF, recheckInfo, err := openLeafRegularNoFollow(parentFD, leafName)
 	if err != nil {
 		return result, fmt.Errorf("%w: target disappeared or became symlink before rename: %v", ErrRootDrift, err)
@@ -310,8 +336,19 @@ func (rs *RestoreService) ExecuteRestore(input ExecuteRestoreInput, allowedScope
 		}
 	}
 
-	// Step 6: Post-write verification of resulting file SHA-256.
-	postF, postInfo, err := openLeafRegularNoFollow(parentFD, leafName)
+	// Step 6: Post-write verification via re-opened registered parent directory.
+	postParent, pErr := rs.openRegisteredParentNoFollow(cfgRoot, preview.FileID, isRegularRoot)
+	if pErr != nil {
+		result.OutcomeDetail = fmt.Sprintf("atomic rename succeeded, but reopening registered parent failed: %v", pErr)
+		return result, fmt.Errorf("%w: %s", ErrPostWriteVerificationFailed, result.OutcomeDetail)
+	}
+	defer postParent.Close()
+	postParentInfo, statErr := postParent.Stat()
+	if statErr != nil || !os.SameFile(origParentInfo, postParentInfo) {
+		result.OutcomeDetail = "atomic rename succeeded, but registered parent directory moved after rename"
+		return result, fmt.Errorf("%w: %s", ErrPostWriteVerificationFailed, result.OutcomeDetail)
+	}
+	postF, postInfo, err := openLeafRegularNoFollow(int(postParent.Fd()), leafName)
 	if err != nil {
 		result.OutcomeDetail = fmt.Sprintf("atomic rename succeeded, but reopening target failed: %v", err)
 		return result, fmt.Errorf("%w: %s", ErrPostWriteVerificationFailed, result.OutcomeDetail)
@@ -501,7 +538,7 @@ func (rs *RestoreService) loadReplacementBytes(cfgRoot project.ConfigRoot, clean
 		if err != nil {
 			return "", "", "", nil, err
 		}
-		data, err := rs.snaps.ReadSnapshotBlob(cfgRoot.ID, snap.ID, cleanID, allowedScopes...)
+		data, err := rs.snaps.ReadSnapshotBlobAtCommit(cfgRoot.ID, snap.ID, snap.ImmutableCommitSHA, cleanID, allowedScopes...)
 		if err != nil {
 			return "", "", "", nil, err
 		}
@@ -568,7 +605,7 @@ func (rs *RestoreService) readBoundReplacement(cfgRoot project.ConfigRoot, previ
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("%w: invalid source_manifest_entry %q", ErrInvalidInput, preview.SourceManifestEntry)
 		}
-		return rs.snaps.ReadSnapshotBlob(preview.SourceRepoOrRootID, parts[0], parts[1], cfgRoot.Scope)
+		return rs.snaps.ReadSnapshotBlobAtCommit(preview.SourceRepoOrRootID, parts[0], preview.SnapshotCommitSHA, parts[1], cfgRoot.Scope)
 	}
 	repo, err := openDiffRepository(preview.SourceRepoOrRootID)
 	if err != nil {
@@ -652,6 +689,100 @@ func (rs *RestoreService) loadRestorePreview(previewID string, allowedScopes ...
 		}
 	}
 	return RestorePreview{}, fmt.Errorf("%w: restore preview %s not found", ErrNotFound, previewID)
+}
+
+func (rs *RestoreService) lockRestoreExecution(scope project.Scope) (func(), error) {
+	var lockF *os.File
+	if err := rs.store.WithScopeWriteLock(scope, func(scopeDir *os.File) error {
+		restoresDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "restores")
+		if err != nil {
+			return err
+		}
+		defer restoresDir.Close()
+		const baseFlags = syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+		var f *os.File
+		for attempt := 0; attempt < 2; attempt++ {
+			fd, openErr := syscall.Openat(int(restoresDir.Fd()), ".exec.lock", baseFlags, 0)
+			if openErr == nil {
+				f = os.NewFile(uintptr(fd), ".exec.lock")
+				break
+			}
+			if errors.Is(openErr, syscall.ELOOP) {
+				return fmt.Errorf("%w: restore lock file must not be a symlink", project.ErrInsecurePermissions)
+			}
+			if !errors.Is(openErr, os.ErrNotExist) {
+				return fmt.Errorf("open restore exec lock: %w", openErr)
+			}
+			fd, creatErr := syscall.Openat(int(restoresDir.Fd()), ".exec.lock", baseFlags|syscall.O_CREAT|syscall.O_EXCL, 0o600)
+			if creatErr == nil {
+				f = os.NewFile(uintptr(fd), ".exec.lock")
+				if cerr := f.Chmod(0o600); cerr != nil {
+					_ = f.Close()
+					return fmt.Errorf("%w: chmod restore exec lock: %v", project.ErrInsecurePermissions, cerr)
+				}
+				break
+			}
+			if !errors.Is(creatErr, syscall.EEXIST) {
+				return fmt.Errorf("create restore exec lock: %w", creatErr)
+			}
+		}
+		if f == nil {
+			return fmt.Errorf("%w: restore exec lock changed during initialization", project.ErrInsecurePermissions)
+		}
+		var st syscall.Stat_t
+		if serr := syscall.Fstat(int(f.Fd()), &st); serr != nil {
+			_ = f.Close()
+			return fmt.Errorf("fstat restore exec lock: %w", serr)
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Mode&0o7777 != 0o600 {
+			_ = f.Close()
+			return fmt.Errorf("%w: restore exec lock must be a 0600 regular file", project.ErrInsecurePermissions)
+		}
+		lockF = f
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	for {
+		err := syscall.Flock(int(lockF.Fd()), syscall.LOCK_EX)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		_ = lockF.Close()
+		return nil, fmt.Errorf("flock restore exec lock: %w", err)
+	}
+	return func() {
+		_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_UN)
+		_ = lockF.Close()
+	}, nil
+}
+
+func (rs *RestoreService) openRegisteredParentNoFollow(cfgRoot project.ConfigRoot, cleanID string, isRegularRoot bool) (*os.File, error) {
+	_, _, missingOptional, observedRegular, driftErr := rs.cs.inspectRootTopology(cfgRoot)
+	if missingOptional || driftErr != nil || observedRegular != isRegularRoot {
+		return nil, fmt.Errorf("%w: registered root topology changed during restore", ErrRootDrift)
+	}
+	if isRegularRoot {
+		return openDirNoFollowAbs(filepath.Dir(cfgRoot.ExpectedResolvedPath))
+	}
+	rootDir, _, err := rs.cs.openApprovedDirRoot(cfgRoot)
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(cleanID, "/")
+	curDir := rootDir
+	for i := 0; i < len(parts)-1; i++ {
+		nextDir, subErr := openSubdirNoFollow(int(curDir.Fd()), parts[i])
+		_ = curDir.Close()
+		if subErr != nil {
+			return nil, mapOpenTargetErr(subErr)
+		}
+		curDir = nextDir
+	}
+	return curDir, nil
 }
 
 func writeSiblingTempFile(parentFD int, payload []byte, perm os.FileMode) (string, error) {

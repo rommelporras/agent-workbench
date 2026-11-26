@@ -719,9 +719,10 @@ func runConfigRestore(args []string, stdout, stderr io.Writer) int {
 			_ = json.NewEncoder(stdout).Encode(prev)
 			return 0
 		}
-		fmt.Fprintf(stdout, "preview %s (root=%s, reg_rev=%d, file=%s, target=%s, source=%s, entry=%s, commit=%s, current=%s, replacement=%s, expires=%s)\n",
-			prev.PreviewID, prev.RootID, prev.RegistrationRevision, prev.FileID, prev.TargetResolvedPath,
-			prev.SourceStore, prev.SourceManifestEntry, prev.SnapshotCommitSHA, prev.ExpectedCurrentSHA256, prev.ReplacementSHA256, prev.ExpiresAt.Format(time.RFC3339))
+		fmt.Fprintf(stdout, "preview %s (root=%s, tool=%s, surface=%s, logical_path=%s, reg_rev=%d, file=%s, target=%s, ownership=%s/%s/%s/%s/%s/%s (%s), source=%s, source_repo_or_root_id=%s, entry=%s, commit=%s, current=%s, replacement=%s, expires=%s)\n",
+			prev.PreviewID, prev.RootID, prev.Tool, prev.Surface, prev.LogicalPath, prev.RegistrationRevision, prev.FileID, prev.TargetResolvedPath,
+			prev.Ownership.FSKind, prev.Ownership.ResolutionStatus, prev.Ownership.GitProvenance, prev.Ownership.ConfigProvenance, prev.Ownership.DriftStatus, prev.Ownership.WritePolicy, prev.Ownership.UIBadge,
+			prev.SourceStore, prev.SourceRepoOrRootID, prev.SourceManifestEntry, prev.SnapshotCommitSHA, prev.ExpectedCurrentSHA256, prev.ReplacementSHA256, prev.ExpiresAt.Format(time.RFC3339))
 		if prev.HasDiff {
 			fmt.Fprint(stdout, prev.Diff)
 		}

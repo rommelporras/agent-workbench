@@ -526,6 +526,18 @@ func TestCLIConfigInspectWorkflow(t *testing.T) {
 		t.Fatalf("unexpected restore preview output: %v %s", err, out.String())
 	}
 
+	// Also verify default (non-JSON) --preview output includes required inspection metadata.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"config", "restore", "--preview", "--id", cfg.ID, "--file", "agents/rule.md", "--source", "private_configs_git", "--snapshot", snapID}, &out, &errBuf); code != 0 {
+		t.Fatalf("non-JSON config restore --preview failed (%d): %s", code, errBuf.String())
+	}
+	for _, wantField := range []string{"tool=", "surface=", "logical_path=", "ownership=", "source_repo_or_root_id="} {
+		if !strings.Contains(out.String(), wantField) {
+			t.Fatalf("non-JSON --preview missing %q in output:\n%s", wantField, out.String())
+		}
+	}
+
 	out.Reset()
 	errBuf.Reset()
 	if code := run([]string{"config", "restore", "--execute", "--preview-id", prevResp.PreviewID, "--confirm-agent-stopped", "--json"}, &out, &errBuf); code != 0 {

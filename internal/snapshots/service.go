@@ -72,7 +72,7 @@ func (s *Service) CreateSnapshot(input CreateSnapshotInput, allowedScopes ...pro
 	for _, cand := range coll.Candidates {
 		if !utf8.ValidString(cand.RelativePath) {
 			manifestComplete = false
-			warnings = append(warnings, fmt.Sprintf("excluded non-UTF-8 path %q: manifest requires valid UTF-8", cand.RelativePath))
+			warnings = append(warnings, "excluded non-UTF-8 path: manifest requires valid UTF-8")
 			continue
 		}
 		pathFindings := redaction.ScanText("relative_path", cand.RelativePath)
@@ -196,6 +196,14 @@ func (a *restoreSnapshotAdapter) ReadSnapshotBlob(rootID, snapshotID, relPath st
 	return data, nil
 }
 
+func (a *restoreSnapshotAdapter) ReadSnapshotBlobAtCommit(rootID, snapshotID, expectedCommitSHA, relPath string, allowedScopes ...project.Scope) ([]byte, error) {
+	data, err := a.svc.ReadSnapshotBlobAtCommit(rootID, snapshotID, expectedCommitSHA, relPath, allowedScopes...)
+	if err != nil {
+		return nil, mapSnapshotErrToConfigStudio(err)
+	}
+	return data, nil
+}
+
 func (a *restoreSnapshotAdapter) BackupSingleFileBuffer(cfgRoot project.ConfigRoot, relPath string, mode os.FileMode, buf []byte, reason string) (configstudio.SnapshotRecord, error) {
 	snap, err := a.svc.BackupSingleFileBuffer(cfgRoot, relPath, mode, buf, reason)
 	if err != nil {
@@ -276,6 +284,10 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 		if err := ensureBareGitRepo(gitDirF); err != nil {
 			return err
 		}
+		// Always normalize permissions inside configs.git even if a later step returns an error.
+		defer func() {
+			_ = tightenPrivateTreeAt(gitDirF)
+		}()
 
 		treeLeaves := make([]treeLeaf, 0, len(clean))
 		fileManifest := make([]SnapshotFileEntry, 0, len(clean))
@@ -525,6 +537,19 @@ func (s *Service) ListSnapshots(rootID string, allowedScopes ...project.Scope) (
 
 // ReadSnapshotBlob reads one immutable file blob from configs.git under the scope read lock and verifies its SHA-256.
 func (s *Service) ReadSnapshotBlob(rootID, snapshotID, relPath string, allowedScopes ...project.Scope) ([]byte, error) {
+	return s.readSnapshotBlob(rootID, snapshotID, "", relPath, allowedScopes...)
+}
+
+// ReadSnapshotBlobAtCommit reads one immutable file blob from configs.git under a single scope read lock,
+// verifying that the persisted manifest and Git ref both match expectedCommitSHA.
+func (s *Service) ReadSnapshotBlobAtCommit(rootID, snapshotID, expectedCommitSHA, relPath string, allowedScopes ...project.Scope) ([]byte, error) {
+	if len(expectedCommitSHA) != 40 {
+		return nil, fmt.Errorf("%w: expected_commit_sha must be a 40-char commit SHA", ErrInvalidInput)
+	}
+	return s.readSnapshotBlob(rootID, snapshotID, expectedCommitSHA, relPath, allowedScopes...)
+}
+
+func (s *Service) readSnapshotBlob(rootID, snapshotID, expectedCommitSHA, relPath string, allowedScopes ...project.Scope) ([]byte, error) {
 	if !project.IsValidConfigRootID(rootID) || !IsValidSnapshotID(snapshotID) {
 		return nil, fmt.Errorf("%w: invalid root_id or snapshot_id", ErrInvalidInput)
 	}
@@ -532,54 +557,92 @@ func (s *Service) ReadSnapshotBlob(rootID, snapshotID, relPath string, allowedSc
 	if err != nil {
 		return nil, mapConfigStudioErr(err)
 	}
-
-	snaps, err := s.ListSnapshots(rootID, allowedScopes...)
+	cfgRoot, err := s.lookupConfigRoot(rootID, allowedScopes...)
 	if err != nil {
 		return nil, err
 	}
-	var target *ConfigSnapshot
-	for i := range snaps {
-		if snaps[i].ID == snapshotID {
-			target = &snaps[i]
-			break
-		}
-	}
-	if target == nil {
-		return nil, fmt.Errorf("%w: snapshot %s not found", ErrNotFound, snapshotID)
-	}
-	var entry *SnapshotFileEntry
-	for i := range target.FileManifest {
-		if target.FileManifest[i].RelativePath == cleanRel {
-			entry = &target.FileManifest[i]
-			break
-		}
-	}
-	if entry == nil {
-		return nil, fmt.Errorf("%w: %s not in snapshot %s", ErrNotFound, cleanRel, snapshotID)
-	}
 
 	var data []byte
-	lockErr := s.store.WithScopeReadLock(target.Scope, func(scopeDir *os.File, exists bool) error {
+	var expectedEntrySHA string
+	lockErr := s.store.WithScopeReadLock(cfgRoot.Scope, func(scopeDir *os.File, exists bool) error {
 		if !exists || scopeDir == nil {
-			return fmt.Errorf("%w: snapshot scope missing", ErrNotFound)
+			return fmt.Errorf("%w: snapshot %s not found", ErrNotFound, snapshotID)
 		}
 		snapshotsDir, ok, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), "snapshots")
 		if err != nil || !ok {
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("%w: snapshots dir missing", ErrNotFound)
+			return fmt.Errorf("%w: snapshot %s not found", ErrNotFound, snapshotID)
 		}
 		defer snapshotsDir.Close()
 
-		gitDirF, ok, err := project.OpenDirAtReadOnly(int(snapshotsDir.Fd()), "configs.git")
-		if err != nil || !ok {
+		gitDirF, gitOK, err := project.OpenDirAtReadOnly(int(snapshotsDir.Fd()), "configs.git")
+		if err != nil || !gitOK {
 			if err != nil {
 				return err
 			}
 			return fmt.Errorf("%w: configs.git missing", ErrNotFound)
 		}
 		defer gitDirF.Close()
+
+		manifestsDir, mOK, err := project.OpenDirAtReadOnly(int(snapshotsDir.Fd()), "manifests")
+		if err != nil || !mOK {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: snapshot %s not found", ErrNotFound, snapshotID)
+		}
+		defer manifestsDir.Close()
+
+		rootManifestDir, rOK, err := project.OpenDirAtReadOnly(int(manifestsDir.Fd()), cfgRoot.ID)
+		if err != nil || !rOK {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: snapshot %s not found", ErrNotFound, snapshotID)
+		}
+		defer rootManifestDir.Close()
+
+		var target *ConfigSnapshot
+		for _, candName := range []string{snapshotID + ".json", ".pending-" + snapshotID + ".json"} {
+			snap, readErr := readSnapshotManifestAt(rootManifestDir, candName)
+			if readErr != nil {
+				return readErr
+			}
+			if snap.ID != "" {
+				if snap.ID != snapshotID || snap.RootID != cfgRoot.ID || snap.Scope != cfgRoot.Scope {
+					return fmt.Errorf("%w: snapshot manifest %s identity/scope/root mismatch", ErrConflict, candName)
+				}
+				target = &snap
+				break
+			}
+		}
+		if target == nil {
+			return fmt.Errorf("%w: snapshot %s not found", ErrNotFound, snapshotID)
+		}
+		if expectedCommitSHA != "" && target.ImmutableCommitSHA != expectedCommitSHA {
+			return fmt.Errorf("%w: snapshot %s commit %s != expected %s", ErrConflict, target.ID, target.ImmutableCommitSHA, expectedCommitSHA)
+		}
+		resolved, err := resolveGitRef(gitDirF, "refs/agw/snapshots/"+cfgRoot.ID+"/"+target.ID)
+		if err != nil {
+			return err
+		}
+		if resolved != target.ImmutableCommitSHA {
+			return fmt.Errorf("%w: snapshot %s commit %s does not match git ref %q", ErrConflict, target.ID, target.ImmutableCommitSHA, resolved)
+		}
+
+		var entry *SnapshotFileEntry
+		for i := range target.FileManifest {
+			if target.FileManifest[i].RelativePath == cleanRel {
+				entry = &target.FileManifest[i]
+				break
+			}
+		}
+		if entry == nil {
+			return fmt.Errorf("%w: %s not in snapshot %s", ErrNotFound, cleanRel, snapshotID)
+		}
+		expectedEntrySHA = entry.SHA256
 
 		blob, err := runSnapshotGitBounded(gitDirF, configstudio.MaxSnapshotFileBytes+1, "cat-file", "blob", target.ImmutableCommitSHA+":"+cleanRel)
 		if err != nil {
@@ -596,7 +659,7 @@ func (s *Service) ReadSnapshotBlob(rootID, snapshotID, relPath string, allowedSc
 	}
 	sum := sha256.Sum256(data)
 	gotSHA := "sha256:" + hex.EncodeToString(sum[:])
-	if gotSHA != entry.SHA256 {
+	if gotSHA != expectedEntrySHA {
 		return nil, fmt.Errorf("%w: snapshot blob sha256 mismatch", ErrConflict)
 	}
 	return data, nil
@@ -616,6 +679,9 @@ func (s *Service) lookupConfigRoot(rootID string, allowedScopes ...project.Scope
 }
 
 func reconcileScopeLocked(scope project.Scope, gitDirF *os.File, manifestsDir *os.File) error {
+	defer func() {
+		_, _ = reconcileErrOrTighten(gitDirF)
+	}()
 	rootDirs, err := manifestsDir.ReadDir(-1)
 	if err != nil {
 		return err
@@ -683,7 +749,18 @@ func reconcileScopeLocked(scope project.Scope, gitDirF *os.File, manifestsDir *o
 		}
 		_ = rootDirF.Close()
 	}
+	if _, err := reconcileErrOrTighten(gitDirF); err != nil {
+		return err
+	}
 	return nil
+}
+
+func reconcileErrOrTighten(gitDirF *os.File) (bool, error) {
+	empty, err := isDirEmpty(gitDirF)
+	if err != nil || empty {
+		return empty, err
+	}
+	return false, tightenPrivateTreeAt(gitDirF)
 }
 
 func readLockedConfigRoot(scopeDir *os.File, rootID string) (project.ConfigRoot, error) {
@@ -712,18 +789,23 @@ func readLockedConfigRoot(scopeDir *os.File, rootID string) (project.ConfigRoot,
 }
 
 func readSnapshotManifestAt(dir *os.File, fileName string) (ConfigSnapshot, error) {
-	snap, err := project.ReadJSONFileAt[ConfigSnapshot](dir, fileName, ConfigSnapshot{}, nil)
+	snap, err := project.ReadJSONFileAt[ConfigSnapshot](dir, fileName, ConfigSnapshot{}, func(s ConfigSnapshot) error {
+		if s.SchemaVersion != SchemaVersion {
+			return fmt.Errorf("%w: unsupported snapshot schema_version %d", ErrUnsupportedSchema, s.SchemaVersion)
+		}
+		if !IsValidSnapshotID(s.ID) || !project.IsValidConfigRootID(s.RootID) {
+			return fmt.Errorf("%w: invalid snapshot manifest identifiers", ErrUnsupportedSchema)
+		}
+		return nil
+	})
 	if err != nil {
 		if errors.Is(err, project.ErrUnsupportedSchema) {
 			return ConfigSnapshot{}, fmt.Errorf("%w: %v", ErrUnsupportedSchema, err)
 		}
 		return ConfigSnapshot{}, err
 	}
-	if snap.SchemaVersion != SchemaVersion {
-		return ConfigSnapshot{}, fmt.Errorf("%w: unsupported snapshot schema_version %d", ErrUnsupportedSchema, snap.SchemaVersion)
-	}
-	if !IsValidSnapshotID(snap.ID) || !project.IsValidConfigRootID(snap.RootID) {
-		return ConfigSnapshot{}, fmt.Errorf("%w: invalid snapshot manifest identifiers", ErrUnsupportedSchema)
+	if snap.ID == "" {
+		return ConfigSnapshot{}, nil
 	}
 	normalizeSnapshotSlices(&snap)
 	return snap, nil
@@ -747,10 +829,31 @@ func ensureBareGitRepo(gitDirF *os.File) error {
 	if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("check configs.git HEAD: %w", err)
 	}
+	empty, emptyErr := isDirEmpty(gitDirF)
+	if emptyErr != nil {
+		return fmt.Errorf("check configs.git emptiness: %w", emptyErr)
+	}
+	if !empty {
+		return fmt.Errorf("%w: configs.git is missing HEAD in populated repository", ErrConflict)
+	}
+	defer func() {
+		_, _ = reconcileErrOrTighten(gitDirF)
+	}()
 	if _, err := runSnapshotGit(gitDirF, nil, nil, "init", "--bare", "--initial-branch=main"); err != nil {
 		return err
 	}
 	return tightenPrivateTreeAt(gitDirF)
+}
+
+func isDirEmpty(dirF *os.File) (bool, error) {
+	if _, err := dirF.Seek(0, 0); err != nil {
+		return false, err
+	}
+	names, err := dirF.Readdirnames(1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	return len(names) == 0, nil
 }
 
 func tightenPrivateTreeAt(dirF *os.File) error {
@@ -881,7 +984,14 @@ func resolveGitRef(gitDirF *os.File, ref string) (string, error) {
 	fd, err := syscall.Openat(int(gitDirF.Fd()), "HEAD", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
+			empty, emptyErr := isDirEmpty(gitDirF)
+			if emptyErr != nil {
+				return "", fmt.Errorf("check configs.git emptiness: %w", emptyErr)
+			}
+			if empty {
+				return "", nil
+			}
+			return "", fmt.Errorf("%w: configs.git is missing HEAD in populated repository", ErrConflict)
 		}
 		return "", fmt.Errorf("check configs.git HEAD: %w", err)
 	}

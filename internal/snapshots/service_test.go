@@ -505,6 +505,20 @@ func TestSnapshotReadIsSideEffectFreeAndPendingErrorsFailClosed(t *testing.T) {
 	if len(snaps) != 1 || snaps[0].Reason != "pending-read" {
 		t.Fatalf("unexpected snaps: %+v", snaps)
 	}
+	// ReadSnapshotBlob and ReadSnapshotBlobAtCommit work on the surfaced .pending- snapshot,
+	// and nonexistent snapshot IDs return ErrNotFound (never ErrUnsupportedSchema).
+	if blob, err := svc.ReadSnapshotBlob(cfg.ID, snaps[0].ID, "agents/a.md"); err != nil || string(blob) != "# a\n" {
+		t.Fatalf("ReadSnapshotBlob on surfaced pending snapshot: err=%v blob=%q", err, blob)
+	}
+	if blob, err := svc.ReadSnapshotBlobAtCommit(cfg.ID, snaps[0].ID, snaps[0].ImmutableCommitSHA, "agents/a.md"); err != nil || string(blob) != "# a\n" {
+		t.Fatalf("ReadSnapshotBlobAtCommit on surfaced pending snapshot: err=%v blob=%q", err, blob)
+	}
+	if _, err := svc.ReadSnapshotBlob(cfg.ID, "snap_0123456789abcdef", "agents/a.md"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing snapshot, got %v", err)
+	}
+	if _, err := svc.ReadSnapshotBlobAtCommit(cfg.ID, "snap_0123456789abcdef", strings.Repeat("a", 40), "agents/a.md"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing snapshot AtCommit, got %v", err)
+	}
 	rootManifestDir := filepath.Join(store.StateDir(), "personal", "snapshots", "manifests", cfg.ID)
 	if _, err := os.Stat(filepath.Join(rootManifestDir, snaps[0].ID+".json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ListSnapshots must not publish final manifest; stat err=%v", err)
@@ -535,5 +549,95 @@ func TestSnapshotReadIsSideEffectFreeAndPendingErrorsFailClosed(t *testing.T) {
 	}
 	if _, err := os.Stat(badPending); err != nil {
 		t.Fatalf("unsupported pending manifest must be preserved on fail-closed error: %v", err)
+	}
+}
+
+func TestSnapshotMissingHeadFailClosedNonUTF8TokenLeakFreeAndFailPathPermissions(t *testing.T) {
+	base, store, _, svc := setupSnapshotTest(t, "ext4")
+	rootDir := filepath.Join(base, "kiro")
+	if err := os.MkdirAll(filepath.Join(rootDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "clean.md"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Non-UTF-8 byte adjacent to a synthetic token: token must NOT appear in warnings.
+	tok := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz998877"
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "bad\xff"+tok+".md"), []byte("clean\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"agents/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an interrupted write before final manifest publish: permissions in configs.git must still be 0700/0600!
+	boom := errors.New("interrupted before publish")
+	svc.beforeManifestPublishHook = func() error { return boom }
+	if _, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "perm-check"}); !errors.Is(err, boom) {
+		t.Fatalf("expected boom, got %v", err)
+	}
+	svc.beforeManifestPublishHook = nil
+
+	gitDir := filepath.Join(store.StateDir(), "personal", "snapshots", "configs.git")
+	if err := filepath.WalkDir(gitDir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		perm := info.Mode().Perm()
+		if d.IsDir() && perm != 0o700 {
+			t.Fatalf("dir %s has perm %04o on failure path, want 0700", p, perm)
+		}
+		if info.Mode().IsRegular() && perm != 0o600 {
+			t.Fatalf("file %s has perm %04o on failure path, want 0600", p, perm)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete HEAD in populated configs.git: next CreateSnapshot must fail closed WITHOUT deleting the pending manifest!
+	headPath := filepath.Join(gitDir, "HEAD")
+	if err := os.Remove(headPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict when HEAD missing in populated configs.git, got %v", err)
+	}
+	rootManifestDir := filepath.Join(store.StateDir(), "personal", "snapshots", "manifests", cfg.ID)
+	pendingCount := 0
+	ents, err := os.ReadDir(rootManifestDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), ".pending-") {
+			pendingCount++
+		}
+	}
+	if pendingCount != 1 {
+		t.Fatalf("expected pending manifest preserved on missing-HEAD failure, got count=%d", pendingCount)
+	}
+
+	// Restore HEAD and verify non-UTF-8 warning omits the adjacent token completely.
+	if err := os.WriteFile(headPath, []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(snap.CaptureWarnings, "\n"), tok) {
+		t.Fatalf("non-UTF-8 adjacent token leaked into capture_warnings: %v", snap.CaptureWarnings)
 	}
 }

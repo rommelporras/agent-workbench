@@ -44,6 +44,17 @@ func (f *fakeSnapshotStore) ReadSnapshotBlob(rootID, snapshotID, relPath string,
 	return append([]byte(nil), b...), nil
 }
 
+func (f *fakeSnapshotStore) ReadSnapshotBlobAtCommit(rootID, snapshotID, expectedCommitSHA, relPath string, _ ...project.Scope) ([]byte, error) {
+	rec, ok := f.snaps[rootID+":"+snapshotID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if rec.ImmutableCommitSHA != expectedCommitSHA {
+		return nil, ErrConflict
+	}
+	return f.ReadSnapshotBlob(rootID, snapshotID, relPath)
+}
+
 func (f *fakeSnapshotStore) BackupSingleFileBuffer(cfgRoot project.ConfigRoot, relPath string, mode os.FileMode, buf []byte, reason string) (SnapshotRecord, error) {
 	f.backupCalls++
 	f.lastBackup = append([]byte(nil), buf...)
@@ -477,5 +488,141 @@ func TestRestoreBlocksSecretReplacementTraversalModesDriftGitSymlinkAndAlias(t *
 	}
 	if fakes.backupCalls != 0 {
 		t.Fatalf("expected zero backup calls, got %d", fakes.backupCalls)
+	}
+}
+
+func TestRestoreConcurrentSerializationParentMoveAndCommitCheck(t *testing.T) {
+	base, store, _, fakes, rs := setupRestoreTest(t)
+	rootDir := filepath.Join(base, "kiro")
+	subDir := filepath.Join(rootDir, "agents", "nested")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(subDir, "rule.md")
+	if err := os.WriteFile(target, []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"agents/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapID := "snap_1234567890abcdef"
+	origCommit := strings.Repeat("1", 40)
+	fakes.snaps[cfg.ID+":"+snapID] = SnapshotRecord{ID: snapID, ImmutableCommitSHA: origCommit}
+	fakes.blobs[cfg.ID+":"+snapID+":agents/nested/rule.md"] = []byte("v1\n")
+
+	// 1. Concurrent ExecuteRestore on the same preview serializes and runs backup only once.
+	pConc, err := rs.CreateRestorePreview(CreateRestorePreviewInput{
+		RootID: cfg.ID, FileID: "agents/nested/rule.md", SourceStore: SourceStorePrivateConfigsGit, SnapshotID: snapID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	rs.beforeRenameHook = func() error {
+		close(entered)
+		<-release
+		return nil
+	}
+	type execOutcome struct {
+		res RestoreResult
+		err error
+	}
+	ch1 := make(chan execOutcome, 1)
+	go func() {
+		r, e := rs.ExecuteRestore(ExecuteRestoreInput{PreviewID: pConc.PreviewID, ConfirmTargetAgentStopped: true})
+		ch1 <- execOutcome{r, e}
+	}()
+	<-entered
+	ch2 := make(chan execOutcome, 1)
+	go func() {
+		r, e := rs.ExecuteRestore(ExecuteRestoreInput{PreviewID: pConc.PreviewID, ConfirmTargetAgentStopped: true})
+		ch2 <- execOutcome{r, e}
+	}()
+	// Wait briefly to ensure goroutine 2 is blocked on .exec.lock before releasing goroutine 1.
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	out1 := <-ch1
+	out2 := <-ch2
+	rs.beforeRenameHook = nil
+	if out1.err != nil || !out1.res.Renamed || !out1.res.PostWriteVerified {
+		t.Fatalf("goroutine 1 failed: err=%v res=%+v", out1.err, out1.res)
+	}
+	if !errors.Is(out2.err, ErrPreviewConsumed) || out2.res.Renamed {
+		t.Fatalf("goroutine 2 should fail ErrPreviewConsumed before backup, got err=%v res=%+v", out2.err, out2.res)
+	}
+	if fakes.backupCalls != 1 {
+		t.Fatalf("expected 1 backup call for serialized concurrent executes, got %d", fakes.backupCalls)
+	}
+
+	// 2. Private-source commit SHA change with identical bytes is rejected before backup.
+	if err := os.WriteFile(target, []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pCommit, err := rs.CreateRestorePreview(CreateRestorePreviewInput{
+		RootID: cfg.ID, FileID: "agents/nested/rule.md", SourceStore: SourceStorePrivateConfigsGit, SnapshotID: snapID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakes.snaps[cfg.ID+":"+snapID] = SnapshotRecord{ID: snapID, ImmutableCommitSHA: strings.Repeat("2", 40)}
+	if _, err := rs.ExecuteRestore(ExecuteRestoreInput{PreviewID: pCommit.PreviewID, ConfirmTargetAgentStopped: true}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict when snapshot commit SHA changed, got %v", err)
+	}
+	if fakes.backupCalls != 1 {
+		t.Fatalf("expected no backup on commit mismatch, got %d", fakes.backupCalls)
+	}
+	fakes.snaps[cfg.ID+":"+snapID] = SnapshotRecord{ID: snapID, ImmutableCommitSHA: origCommit}
+
+	// 3. Moved parent directory before Renameat aborts with ErrRootDrift and Renamed=false.
+	pMoveBefore, err := rs.CreateRestorePreview(CreateRestorePreviewInput{
+		RootID: cfg.ID, FileID: "agents/nested/rule.md", SourceStore: SourceStorePrivateConfigsGit, SnapshotID: snapID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	movedDir := filepath.Join(base, "moved-nested")
+	rs.beforeRenameHook = func() error {
+		if err := os.Rename(subDir, movedDir); err != nil {
+			return err
+		}
+		return os.MkdirAll(subDir, 0o755)
+	}
+	resMoveBefore, err := rs.ExecuteRestore(ExecuteRestoreInput{PreviewID: pMoveBefore.PreviewID, ConfirmTargetAgentStopped: true})
+	rs.beforeRenameHook = nil
+	if !errors.Is(err, ErrRootDrift) || resMoveBefore.Renamed {
+		t.Fatalf("expected ErrRootDrift with Renamed=false on parent move before rename, got err=%v res=%+v", err, resMoveBefore)
+	}
+	_ = os.RemoveAll(subDir)
+	if err := os.Rename(movedDir, subDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Moved parent directory after Renameat fails Step 6 verification with Renamed=true.
+	if err := os.WriteFile(target, []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pMoveAfter, err := rs.CreateRestorePreview(CreateRestorePreviewInput{
+		RootID: cfg.ID, FileID: "agents/nested/rule.md", SourceStore: SourceStorePrivateConfigsGit, SnapshotID: snapID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	movedAfter := filepath.Join(base, "moved-after")
+	rs.afterRenameHook = func() error {
+		return os.Rename(subDir, movedAfter)
+	}
+	resMoveAfter, err := rs.ExecuteRestore(ExecuteRestoreInput{PreviewID: pMoveAfter.PreviewID, ConfirmTargetAgentStopped: true})
+	rs.afterRenameHook = nil
+	if !errors.Is(err, ErrPostWriteVerificationFailed) || !resMoveAfter.Renamed || resMoveAfter.PostWriteVerified {
+		t.Fatalf("expected ErrPostWriteVerificationFailed with Renamed=true on parent move after rename, got err=%v res=%+v", err, resMoveAfter)
 	}
 }

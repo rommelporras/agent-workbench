@@ -40,6 +40,7 @@ type SnapshotRecord struct {
 type SnapshotStore interface {
 	GetSnapshot(rootID, snapshotID string, allowedScopes ...project.Scope) (SnapshotRecord, error)
 	ReadSnapshotBlob(rootID, snapshotID, relPath string, allowedScopes ...project.Scope) ([]byte, error)
+	ReadSnapshotBlobAtCommit(rootID, snapshotID, expectedCommitSHA, relPath string, allowedScopes ...project.Scope) ([]byte, error)
 	BackupSingleFileBuffer(cfgRoot project.ConfigRoot, relPath string, mode os.FileMode, buf []byte, reason string) (SnapshotRecord, error)
 }
 

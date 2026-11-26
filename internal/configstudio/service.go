@@ -399,7 +399,7 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 		fileID := filepath.Base(cfgRoot.ExpectedResolvedPath)
 		if !utf8.ValidString(fileID) {
 			out.ManifestComplete = false
-			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped non-UTF-8 path %q: manifest requires valid UTF-8", fileID))
+			out.Warnings = append(out.Warnings, "skipped non-UTF-8 path: manifest requires valid UTF-8")
 			return out, nil
 		}
 		browseAllowed, snapshotAllowed, reason := evaluateRegularRootEligibility(cfgRoot)
@@ -463,7 +463,7 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 			if mode.IsDir() {
 				if !utf8.ValidString(rel) {
 					out.ManifestComplete = false
-					out.Warnings = append(out.Warnings, fmt.Sprintf("skipped non-UTF-8 directory %q: manifest requires valid UTF-8", rel))
+					out.Warnings = append(out.Warnings, "skipped non-UTF-8 directory: manifest requires valid UTF-8")
 					continue
 				}
 				if isMandatoryExcluded(rel) || isMandatoryExcluded(path.Join(rel, "_")) {
@@ -488,7 +488,7 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 			}
 			if !utf8.ValidString(rel) {
 				out.ManifestComplete = false
-				out.Warnings = append(out.Warnings, fmt.Sprintf("skipped non-UTF-8 path %q: manifest requires valid UTF-8", rel))
+				out.Warnings = append(out.Warnings, "skipped non-UTF-8 path: manifest requires valid UTF-8")
 				continue
 			}
 			browseAllowed, snapshotAllowed, reason := EvaluateEligibility(cfgRoot, rel)
