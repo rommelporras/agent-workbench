@@ -2,8 +2,10 @@ package snapshots
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -412,7 +414,11 @@ func (s *Service) ReconcileScope(scope project.Scope) error {
 		defer gitDirF.Close()
 
 		manifestsDir, mOK, err := project.OpenDirAtReadOnly(int(snapshotsDir.Fd()), "manifests")
-		if err != nil || !mOK {
+		if err != nil {
+			return err
+		}
+		if !mOK {
+			_, err := validateConfigsGitHead(gitDirF)
 			return err
 		}
 		defer manifestsDir.Close()
@@ -682,6 +688,9 @@ func reconcileScopeLocked(scope project.Scope, gitDirF *os.File, manifestsDir *o
 	defer func() {
 		_, _ = reconcileErrOrTighten(gitDirF)
 	}()
+	if _, err := validateConfigsGitHead(gitDirF); err != nil {
+		return err
+	}
 	rootDirs, err := manifestsDir.ReadDir(-1)
 	if err != nil {
 		return err
@@ -820,26 +829,37 @@ func normalizeSnapshotSlices(snap *ConfigSnapshot) {
 	}
 }
 
-func ensureBareGitRepo(gitDirF *os.File) error {
+func validateConfigsGitHead(gitDirF *os.File) (bool, error) {
 	fd, err := syscall.Openat(int(gitDirF.Fd()), "HEAD", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err == nil {
 		_ = syscall.Close(fd)
-		return nil
+		return false, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("check configs.git HEAD: %w", err)
+		return false, fmt.Errorf("check configs.git HEAD: %w", err)
 	}
 	empty, emptyErr := isDirEmpty(gitDirF)
 	if emptyErr != nil {
-		return fmt.Errorf("check configs.git emptiness: %w", emptyErr)
+		return false, fmt.Errorf("check configs.git emptiness: %w", emptyErr)
 	}
 	if !empty {
-		return fmt.Errorf("%w: configs.git is missing HEAD in populated repository", ErrConflict)
+		return false, fmt.Errorf("%w: configs.git is missing HEAD in populated repository", ErrConflict)
+	}
+	return true, nil
+}
+
+func ensureBareGitRepo(gitDirF *os.File) error {
+	empty, err := validateConfigsGitHead(gitDirF)
+	if err != nil {
+		return err
+	}
+	if !empty {
+		return nil
 	}
 	defer func() {
 		_, _ = reconcileErrOrTighten(gitDirF)
 	}()
-	if _, err := runSnapshotGit(gitDirF, nil, nil, "init", "--bare", "--initial-branch=main"); err != nil {
+	if _, err := runSnapshotGit(gitDirF, nil, nil, "init", "--bare", "--initial-branch=main", "--shared=0600", "--template="); err != nil {
 		return err
 	}
 	return tightenPrivateTreeAt(gitDirF)
@@ -906,16 +926,60 @@ func tightenPrivateTreeAt(dirF *os.File) error {
 	return nil
 }
 
-func writeGitBlobFromBytes(gitDirF *os.File, data []byte) (string, error) {
-	out, err := runSnapshotGit(gitDirF, bytes.NewReader(data), nil, "hash-object", "-w", "--stdin")
+func writeLooseGitObjectAt(gitDirF *os.File, objType string, payload []byte) (string, error) {
+	header := fmt.Sprintf("%s %d\x00", objType, len(payload))
+	raw := make([]byte, 0, len(header)+len(payload))
+	raw = append(raw, header...)
+	raw = append(raw, payload...)
+
+	sum := sha1.Sum(raw)
+	sha := hex.EncodeToString(sum[:])
+
+	var zbuf bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&zbuf, zlib.DefaultCompression)
 	if err != nil {
-		return "", fmt.Errorf("git hash-object: %w", err)
+		return "", fmt.Errorf("zlib writer: %w", err)
 	}
-	sha := strings.TrimSpace(string(out))
-	if len(sha) != 40 {
-		return "", fmt.Errorf("unexpected blob sha %q", sha)
+	if _, err := zw.Write(raw); err != nil {
+		_ = zw.Close()
+		return "", fmt.Errorf("zlib write: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		return "", fmt.Errorf("zlib close: %w", err)
+	}
+
+	objectsDir, err := project.EnsurePrivateDirAt(int(gitDirF.Fd()), "objects")
+	if err != nil {
+		return "", err
+	}
+	defer objectsDir.Close()
+
+	fanoutDir, err := project.EnsurePrivateDirAt(int(objectsDir.Fd()), sha[:2])
+	if err != nil {
+		return "", err
+	}
+	defer fanoutDir.Close()
+
+	objName := sha[2:]
+	fd, openErr := syscall.Openat(int(fanoutDir.Fd()), objName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if openErr == nil {
+		existing := os.NewFile(uintptr(fd), objName)
+		_ = existing.Chmod(0o600)
+		_ = existing.Close()
+		return sha, nil
+	}
+	if !errors.Is(openErr, os.ErrNotExist) {
+		return "", fmt.Errorf("check loose object %s: %w", sha, openErr)
+	}
+
+	if err := project.WriteBytesAtomicAt(fanoutDir, objName, zbuf.Bytes()); err != nil {
+		return "", fmt.Errorf("write loose object %s: %w", sha, err)
 	}
 	return sha, nil
+}
+
+func writeGitBlobFromBytes(gitDirF *os.File, data []byte) (string, error) {
+	return writeLooseGitObjectAt(gitDirF, "blob", data)
 }
 
 type treeLeaf struct {
@@ -942,15 +1006,19 @@ func buildGitTree(gitDirF *os.File, leaves []treeLeaf) (string, error) {
 		})
 	}
 
-	type rawEntry struct {
-		name string
-		line string
+	type rawTreeEntry struct {
+		sortKey string
+		mode    string
+		name    string
+		shaHex  string
 	}
-	var entries []rawEntry
+	var entries []rawTreeEntry
 	for _, l := range direct {
-		entries = append(entries, rawEntry{
-			name: l.relPath,
-			line: fmt.Sprintf("%s blob %s\t%s\x00", l.mode, l.sha, l.relPath),
+		entries = append(entries, rawTreeEntry{
+			sortKey: l.relPath,
+			mode:    l.mode,
+			name:    l.relPath,
+			shaHex:  l.sha,
 		})
 	}
 	for dir, subLeaves := range subdirs {
@@ -958,44 +1026,35 @@ func buildGitTree(gitDirF *os.File, leaves []treeLeaf) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		entries = append(entries, rawEntry{
-			name: dir,
-			line: fmt.Sprintf("040000 tree %s\t%s\x00", subSHA, dir),
+		entries = append(entries, rawTreeEntry{
+			sortKey: dir + "/",
+			mode:    "40000",
+			name:    dir,
+			shaHex:  subSHA,
 		})
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+	sort.Slice(entries, func(i, j int) bool { return entries[i].sortKey < entries[j].sortKey })
 
 	var buf bytes.Buffer
 	for _, e := range entries {
-		buf.WriteString(e.line)
+		shaBytes, err := hex.DecodeString(e.shaHex)
+		if err != nil || len(shaBytes) != 20 {
+			return "", fmt.Errorf("invalid tree entry sha %q", e.shaHex)
+		}
+		fmt.Fprintf(&buf, "%s %s\x00", e.mode, e.name)
+		buf.Write(shaBytes)
 	}
-	out, err := runSnapshotGit(gitDirF, &buf, nil, "mktree", "-z")
-	if err != nil {
-		return "", fmt.Errorf("git mktree: %w", err)
-	}
-	sha := strings.TrimSpace(string(out))
-	if len(sha) != 40 {
-		return "", fmt.Errorf("unexpected tree sha %q", sha)
-	}
-	return sha, nil
+	return writeLooseGitObjectAt(gitDirF, "tree", buf.Bytes())
 }
 
 func resolveGitRef(gitDirF *os.File, ref string) (string, error) {
-	fd, err := syscall.Openat(int(gitDirF.Fd()), "HEAD", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	empty, err := validateConfigsGitHead(gitDirF)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			empty, emptyErr := isDirEmpty(gitDirF)
-			if emptyErr != nil {
-				return "", fmt.Errorf("check configs.git emptiness: %w", emptyErr)
-			}
-			if empty {
-				return "", nil
-			}
-			return "", fmt.Errorf("%w: configs.git is missing HEAD in populated repository", ErrConflict)
-		}
-		return "", fmt.Errorf("check configs.git HEAD: %w", err)
+		return "", err
 	}
-	_ = syscall.Close(fd)
+	if empty {
+		return "", nil
+	}
 
 	out, err := runSnapshotGit(gitDirF, nil, nil, "rev-parse", "--verify", "--quiet", ref)
 	if err != nil {
@@ -1009,29 +1068,17 @@ func resolveGitRef(gitDirF *os.File, ref string) (string, error) {
 }
 
 func createGitCommit(gitDirF *os.File, treeSHA, parentSHA string, createdAt time.Time, message string) (string, error) {
-	ts := createdAt.UTC().Format(time.RFC3339)
-	extraEnv := []string{
-		"GIT_AUTHOR_NAME=Agent Workbench",
-		"GIT_AUTHOR_EMAIL=agw@localhost",
-		"GIT_AUTHOR_DATE=" + ts,
-		"GIT_COMMITTER_NAME=Agent Workbench",
-		"GIT_COMMITTER_EMAIL=agw@localhost",
-		"GIT_COMMITTER_DATE=" + ts,
-	}
-	args := []string{"commit-tree", treeSHA}
+	unixTS := fmt.Sprintf("%d +0000", createdAt.UTC().Unix())
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "tree %s\n", treeSHA)
 	if parentSHA != "" && parentSHA != strings.Repeat("0", 40) {
-		args = append(args, "-p", parentSHA)
+		fmt.Fprintf(&buf, "parent %s\n", parentSHA)
 	}
-	args = append(args, "-m", message)
-	out, err := runSnapshotGit(gitDirF, nil, extraEnv, args...)
-	if err != nil {
-		return "", fmt.Errorf("git commit-tree: %w", err)
-	}
-	sha := strings.TrimSpace(string(out))
-	if len(sha) != 40 {
-		return "", fmt.Errorf("unexpected commit sha %q", sha)
-	}
-	return sha, nil
+	fmt.Fprintf(&buf, "author Agent Workbench <agw@localhost> %s\n", unixTS)
+	fmt.Fprintf(&buf, "committer Agent Workbench <agw@localhost> %s\n\n", unixTS)
+	buf.WriteString(strings.TrimRight(message, "\n"))
+	buf.WriteByte('\n')
+	return writeLooseGitObjectAt(gitDirF, "commit", buf.Bytes())
 }
 
 func runSnapshotGit(gitDirF *os.File, stdin io.Reader, extraEnv []string, args ...string) ([]byte, error) {
@@ -1045,6 +1092,7 @@ func runSnapshotGitWithIO(gitDirF *os.File, stdin io.Reader, extraEnv []string, 
 	fullArgs := []string{
 		"--git-dir=/proc/self/fd/3",
 		"--no-optional-locks",
+		"-c", "core.sharedRepository=0600",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.autocrlf=false",

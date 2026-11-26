@@ -641,3 +641,96 @@ func TestSnapshotMissingHeadFailClosedNonUTF8TokenLeakFreeAndFailPathPermissions
 		t.Fatalf("non-UTF-8 adjacent token leaked into capture_warnings: %v", snap.CaptureWarnings)
 	}
 }
+
+func TestSnapshotReconcileMissingHeadZeroPendingAndGitFsckAndCreationModes(t *testing.T) {
+	oldUmask := syscall.Umask(0o022)
+	defer syscall.Umask(oldUmask)
+
+	base, store, _, svc := setupSnapshotTest(t, "ext4")
+	rootDir := filepath.Join(base, "kiro")
+	if err := os.MkdirAll(filepath.Join(rootDir, "agents", "foo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Include foo-bar, foo/a.md, and executable script to exercise Git's trailing-'/' tree sort and 100755 mode.
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "foo-bar.md"), []byte("bar\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "foo", "a.md"), []byte("nested\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"agents/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 1st snapshot cleanly and verify git fsck --strict passes.
+	snap1, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "fsck-check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReadSnapshotBlob(cfg.ID, snap1.ID, "agents/foo/a.md"); err != nil {
+		t.Fatal(err)
+	}
+	gitDir := filepath.Join(store.StateDir(), "personal", "snapshots", "configs.git")
+	if out, err := exec.Command("git", "--git-dir", gitDir, "fsck", "--strict").CombinedOutput(); err != nil {
+		t.Fatalf("git fsck --strict failed: %v\n%s", err, out)
+	}
+
+	// Verify loose objects & repo dirs created directly under umask 0022 WITHOUT tightenPrivateTreeAt are 0700/0600!
+	rawGitDir := filepath.Join(base, "direct-git")
+	if err := os.MkdirAll(rawGitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitF, err := os.Open(rawGitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gitF.Close()
+	if _, err := runSnapshotGit(gitF, nil, nil, "init", "--bare", "--initial-branch=main", "--shared=0600", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	blobSHA, err := writeGitBlobFromBytes(gitF, []byte("direct\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	treeSHA, err := buildGitTree(gitF, []treeLeaf{{relPath: "a/b.md", mode: "100644", sha: blobSHA}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := createGitCommit(gitF, treeSHA, "", snap1.CreatedAt, "direct commit"); err != nil {
+		t.Fatal(err)
+	}
+	if err := filepath.WalkDir(rawGitDir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		perm := info.Mode().Perm()
+		if d.IsDir() && perm != 0o700 {
+			t.Fatalf("created dir %s has perm %04o under umask 0022, want 0700", p, perm)
+		}
+		if info.Mode().IsRegular() && perm != 0o600 {
+			t.Fatalf("created file %s has perm %04o under umask 0022, want 0600", p, perm)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove configs.git/HEAD with ZERO pending manifests (only published snap1): ReconcileScope must return ErrConflict!
+	if err := os.Remove(filepath.Join(gitDir, "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReconcileScope(project.ScopePersonal); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict from ReconcileScope on populated store missing HEAD with 0 pending manifests, got %v", err)
+	}
+}
