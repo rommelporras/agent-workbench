@@ -25,9 +25,10 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/redaction"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
+	"github.com/agent-workbench/agent-workbench/internal/snapshots"
 )
 
-var version = "0.1.0-m5"
+var version = "0.1.0-m6"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -66,11 +67,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 5")
+	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 6")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
-	fmt.Fprintln(w, "  agw config <list|add|inspect> [flags]")
+	fmt.Fprintln(w, "  agw config <list|add|inspect|snapshot> [flags]")
 	fmt.Fprintln(w, "  agw checkpoint <create|notes> [flags]")
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
@@ -380,7 +381,7 @@ func runProjectInspect(args []string, stdout, stderr io.Writer) int {
 
 func runConfig(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: agw config <list|add|inspect> [flags]")
+		fmt.Fprintln(stderr, "usage: agw config <list|add|inspect|snapshot> [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -390,6 +391,8 @@ func runConfig(args []string, stdout, stderr io.Writer) int {
 		return runConfigAdd(args[1:], stdout, stderr)
 	case "inspect":
 		return runConfigInspect(args[1:], stdout, stderr)
+	case "snapshot":
+		return runConfigSnapshot(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown config subcommand %q\n", args[0])
 		return 2
@@ -580,6 +583,78 @@ func runConfigAdd(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runConfigSnapshot(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config snapshot", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	id := fs.String("id", "", "config root id (cfg_...)")
+	reason := fs.String("reason", "", "optional snapshot reason")
+	listMode := fs.Bool("list", false, "list existing snapshots for --id")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	csSvc, err := configstudio.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	snapSvc, err := snapshots.NewService(store, csSvc)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if *listMode {
+		snaps, err := snapSvc.ListSnapshots(*id)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if *jsonOut {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"snapshots": snaps})
+			return 0
+		}
+		if len(snaps) == 0 {
+			fmt.Fprintln(stdout, "no snapshots recorded")
+			return 0
+		}
+		for _, s := range snaps {
+			fmt.Fprintf(stdout, "%s\tcommit=%s\tfiles=%d\tcomplete=%t\t%s\n",
+				s.ID, s.ImmutableCommitSHA[:min(12, len(s.ImmutableCommitSHA))], len(s.FileManifest), s.ManifestComplete, s.CreatedAt.Format(time.RFC3339))
+		}
+		return 0
+	}
+
+	snap, err := snapSvc.CreateSnapshot(snapshots.CreateSnapshotInput{
+		RootID: *id,
+		Reason: *reason,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(snap)
+		return 0
+	}
+	fmt.Fprintf(stdout, "snapshot %s (root=%s, commit=%s, files=%d, complete=%t)\n",
+		snap.ID, snap.RootID, snap.ImmutableCommitSHA[:min(12, len(snap.ImmutableCommitSHA))], len(snap.FileManifest), snap.ManifestComplete)
+	for _, w := range snap.CaptureWarnings {
+		fmt.Fprintf(stdout, "  warning: %s\n", w)
+	}
+	return 0
+}
+
 func runDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -637,7 +712,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "agw doctor (Milestone 5)\n")
+	fmt.Fprintf(stdout, "agw doctor (Milestone 6)\n")
 	fmt.Fprintf(stdout, "  version          : %s\n", version)
 	fmt.Fprintf(stdout, "  go runtime       : %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(stdout, "  git runtime      : %s\n", gitStatus)

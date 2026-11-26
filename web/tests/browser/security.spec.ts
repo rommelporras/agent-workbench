@@ -500,6 +500,15 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     const cfgXSS = await page.evaluate(() => (window as { __cfgxss?: unknown }).__cfgxss);
     expect(cfgXSS).toBeUndefined();
 
+    const snapPanel = page.getByTestId("config-snapshots-panel");
+    await expect(snapPanel).toBeVisible();
+    await page.getByLabel("Snapshot reason").fill('<img src=x onerror="window.__snapxss=1">');
+    await page.getByRole("button", { name: "Create Snapshot" }).click();
+    await expect(snapPanel).toContainText("snap_");
+    await expect(snapPanel).toContainText('<img src=x onerror="window.__snapxss=1">');
+    const snapXSS = await page.evaluate(() => (window as { __snapxss?: unknown }).__snapxss);
+    expect(snapXSS).toBeUndefined();
+
     for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
       await page.setViewportSize(vp);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);

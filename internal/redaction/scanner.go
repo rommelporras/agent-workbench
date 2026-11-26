@@ -135,49 +135,57 @@ type matchSpan struct {
 	severity string
 }
 
+// ScanText inspects a single named text field against defaultRules, returning
+// deterministic findings with zero raw secret context.
+func ScanText(location, text string) []RedactionFinding {
+	if text == "" {
+		return nil
+	}
+	var spans []matchSpan
+	seen := make(map[string]struct{})
+	for _, rule := range defaultRules {
+		for _, loc := range rule.re.FindAllStringIndex(text, -1) {
+			key := fmt.Sprintf("%s|%d:%d", rule.id, loc[0], loc[1])
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			spans = append(spans, matchSpan{
+				start:    loc[0],
+				end:      loc[1],
+				ruleID:   rule.id,
+				severity: rule.severity,
+			})
+		}
+	}
+	if len(spans) == 0 {
+		return nil
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	findings := make([]RedactionFinding, 0, len(spans))
+	for _, sp := range spans {
+		findings = append(findings, RedactionFinding{
+			RuleID:          sp.ruleID,
+			Severity:        sp.severity,
+			Location:        location,
+			RedactedPreview: "[REDACTED:" + sp.ruleID + "]",
+		})
+	}
+	return findings
+}
+
 // ScanArtifact inspects the full export artifact—body payload, filenames, branch/upstream names,
 // repository metadata, and advisory notes—returning deterministic findings with zero raw context.
 func ScanArtifact(h handoff.Handoff, payload string) []RedactionFinding {
 	findings := []RedactionFinding{}
 
 	scanField := func(location, text string) {
-		if text == "" {
-			return
-		}
-		var spans []matchSpan
-		seen := make(map[string]struct{})
-		for _, rule := range defaultRules {
-			for _, loc := range rule.re.FindAllStringIndex(text, -1) {
-				key := fmt.Sprintf("%s|%d:%d", rule.id, loc[0], loc[1])
-				if _, ok := seen[key]; ok {
-					continue
-				}
-				seen[key] = struct{}{}
-				spans = append(spans, matchSpan{
-					start:    loc[0],
-					end:      loc[1],
-					ruleID:   rule.id,
-					severity: rule.severity,
-				})
-			}
-		}
-		if len(spans) == 0 {
-			return
-		}
-		sort.Slice(spans, func(i, j int) bool {
-			if spans[i].start != spans[j].start {
-				return spans[i].start < spans[j].start
-			}
-			return spans[i].end > spans[j].end
-		})
-		for _, sp := range spans {
-			findings = append(findings, RedactionFinding{
-				RuleID:          sp.ruleID,
-				Severity:        sp.severity,
-				Location:        location,
-				RedactedPreview: "[REDACTED:" + sp.ruleID + "]",
-			})
-		}
+		findings = append(findings, ScanText(location, text)...)
 	}
 
 	scanField("export_payload", payload)

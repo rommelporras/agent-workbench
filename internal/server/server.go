@@ -21,6 +21,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/redaction"
 	"github.com/agent-workbench/agent-workbench/internal/security"
+	"github.com/agent-workbench/agent-workbench/internal/snapshots"
 )
 
 const (
@@ -48,6 +49,7 @@ type Server struct {
 	handoffs     *handoff.Service
 	redactions   *redaction.Service
 	configStudio *configstudio.Service
+	snapshots    *snapshots.Service
 	handler      http.Handler
 }
 
@@ -75,6 +77,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 	var hSvc *handoff.Service
 	var rSvc *redaction.Service
 	var csSvc *configstudio.Service
+	var snapSvc *snapshots.Service
 	if opts.Store != nil {
 		var err error
 		hSvc, err = handoff.NewService(opts.Store)
@@ -86,6 +89,10 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 			return nil, err
 		}
 		csSvc, err = configstudio.NewService(opts.Store)
+		if err != nil {
+			return nil, err
+		}
+		snapSvc, err = snapshots.NewService(opts.Store, csSvc)
 		if err != nil {
 			return nil, err
 		}
@@ -101,6 +108,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		handoffs:     hSvc,
 		redactions:   rSvc,
 		configStudio: csSvc,
+		snapshots:    snapSvc,
 	}
 
 	mux := http.NewServeMux()
@@ -126,6 +134,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		"/api/v1/config-roots":               {http.MethodGet, http.MethodHead},
 		"/api/v1/config-roots/{id}/files":    {http.MethodGet, http.MethodHead},
 		"/api/v1/config-roots/{id}/diff":     {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/snapshots": {http.MethodGet, http.MethodHead, http.MethodPost},
 		"/api/v1/checkpoints":                {http.MethodPost},
 		"/api/v1/checkpoints/{id}/notes":     {http.MethodPut},
 		"/api/v1/handoffs":                   {http.MethodGet, http.MethodHead},
@@ -391,8 +400,53 @@ func (s *Server) handleConfigRootSubroute(w http.ResponseWriter, r *http.Request
 			return
 		}
 		writeJSON(w, r, http.StatusOK, diff)
+	case strings.HasSuffix(rest, "/snapshots"):
+		id := strings.TrimSuffix(rest, "/snapshots")
+		if r.Method == http.MethodPost {
+			var req struct {
+				Reason string `json:"reason"`
+			}
+			if !decodeStrictJSON(w, r, maxSmokeBodyBytes, &req) {
+				return
+			}
+			snap, err := s.snapshots.CreateSnapshot(snapshots.CreateSnapshotInput{
+				RootID: id,
+				Reason: req.Reason,
+			}, scopes...)
+			if err != nil {
+				writeSnapshotError(w, r, err)
+				return
+			}
+			writeJSON(w, r, http.StatusCreated, map[string]any{"snapshot": snap})
+			return
+		}
+		snaps, err := s.snapshots.ListSnapshots(id, scopes...)
+		if err != nil {
+			writeSnapshotError(w, r, err)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, map[string]any{"snapshots": snaps})
 	default:
 		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+	}
+}
+
+func writeSnapshotError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, snapshots.ErrInvalidInput):
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	case errors.Is(err, snapshots.ErrNotFound):
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+	case errors.Is(err, snapshots.ErrConflict), errors.Is(err, snapshots.ErrRootDrift):
+		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "conflict or config root drifted"})
+	case errors.Is(err, snapshots.ErrPolicyDenied), errors.Is(err, snapshots.ErrUnsupportedFS), errors.Is(err, snapshots.ErrNoEligibleFiles):
+		writeJSON(w, r, http.StatusForbidden, map[string]string{"error": "snapshot denied by policy"})
+	case errors.Is(err, snapshots.ErrUnsupportedSchema):
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "schema unsupported"})
+	case errors.Is(err, project.ErrInsecurePermissions):
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "registry integrity error"})
+	default:
+		writeStoreError(w, r, err)
 	}
 }
 
@@ -682,6 +736,8 @@ func safeLogRoute(p string) string {
 		return "/api/v1/config-roots/{id}/files"
 	case strings.HasPrefix(p, "/api/v1/config-roots/") && strings.HasSuffix(p, "/diff"):
 		return "/api/v1/config-roots/{id}/diff"
+	case strings.HasPrefix(p, "/api/v1/config-roots/") && strings.HasSuffix(p, "/snapshots"):
+		return "/api/v1/config-roots/{id}/snapshots"
 	case strings.HasPrefix(p, "/assets/"):
 		return "/assets/*"
 	default:

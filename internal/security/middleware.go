@@ -263,7 +263,7 @@ func lookupAPIRoute(apiRoutes map[string][]string, reqPath string) ([]string, bo
 		}
 	}
 	const cfgPrefix = "/api/v1/config-roots/"
-	for _, suffix := range []string{"/files", "/diff"} {
+	for _, suffix := range []string{"/files", "/diff", "/snapshots"} {
 		if strings.HasPrefix(reqPath, cfgPrefix) && strings.HasSuffix(reqPath, suffix) {
 			id := strings.TrimSuffix(strings.TrimPrefix(reqPath, cfgPrefix), suffix)
 			if !strings.Contains(id, "/") && project.IsValidConfigRootID(id) {

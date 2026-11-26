@@ -305,7 +305,7 @@ func openOrInitLockFile(scopeF *os.File, scope Scope) (*os.File, error) {
 
 // checkPopulatedWithoutLock fails closed when any store partition under scopeF holds entries.
 func checkPopulatedWithoutLock(scopeF *os.File, scope Scope) error {
-	for _, subDir := range []string{registryDirName, "checkpoints", "handoffs", "redactions", "exports"} {
+	for _, subDir := range []string{registryDirName, "checkpoints", "handoffs", "redactions", "exports", "snapshots"} {
 		subF, subSt, subErr := openDirAt(int(scopeF.Fd()), subDir)
 		if subErr != nil {
 			if errors.Is(subErr, os.ErrNotExist) {

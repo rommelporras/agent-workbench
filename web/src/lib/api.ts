@@ -259,3 +259,46 @@ export async function fetchConfigRootDiff(rootID: string, fileID: string): Promi
   );
   return readJSON<ConfigFileDiff>(res, "Config diff read");
 }
+
+export interface SnapshotFileEntry {
+  relative_path: string;
+  sha256: string;
+  mode: string;
+  size_bytes: number;
+}
+
+export interface ConfigSnapshot {
+  schema_version: number;
+  id: string;
+  scope: string;
+  root_id: string;
+  registration_revision: number;
+  immutable_commit_sha: string;
+  capture_policy_revision: string;
+  created_at: string;
+  reason?: string;
+  manifest_complete: boolean;
+  capture_warnings: string[];
+  file_manifest: SnapshotFileEntry[];
+}
+
+export async function fetchConfigRootSnapshots(rootID: string): Promise<ConfigSnapshot[]> {
+  const res = await fetch(`/api/v1/config-roots/${encodeURIComponent(rootID)}/snapshots`, {
+    method: "GET",
+    headers: { "X-AGW-Request": "1" },
+    cache: "no-store",
+  });
+  const data = await readJSON<{ snapshots?: ConfigSnapshot[] }>(res, "Snapshots fetch");
+  return data.snapshots ?? [];
+}
+
+export async function createConfigRootSnapshot(rootID: string, reason: string): Promise<ConfigSnapshot> {
+  const res = await fetch(`/api/v1/config-roots/${encodeURIComponent(rootID)}/snapshots`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-AGW-Request": "1" },
+    body: JSON.stringify({ reason }),
+    cache: "no-store",
+  });
+  const data = await readJSON<{ snapshot: ConfigSnapshot }>(res, "Snapshot create");
+  return data.snapshot;
+}

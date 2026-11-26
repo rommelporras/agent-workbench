@@ -2,6 +2,7 @@ package configstudio
 
 import (
 	"errors"
+	"os"
 
 	"github.com/agent-workbench/agent-workbench/internal/project"
 )
@@ -11,6 +12,10 @@ const (
 	MaxBrowseFileBytes = 256 << 10
 	// MaxWalkEntries caps the number of file entries returned by InspectRoot.
 	MaxWalkEntries = 2000
+	// MaxSnapshotFileBytes caps a single file included in a ConfigSnapshot (512 KiB).
+	MaxSnapshotFileBytes = 512 << 10
+	// MaxSnapshotTotalBytes caps total raw bytes across all files in one ConfigSnapshot (16 MiB).
+	MaxSnapshotTotalBytes = 16 << 20
 )
 
 var (
@@ -122,4 +127,22 @@ type FileDiff struct {
 	HasDiff   bool      `json:"has_diff"`
 	Diff      string    `json:"diff"`
 	Note      string    `json:"note,omitempty"`
+}
+
+// SnapshotCandidate holds a bounded, descriptor-verified regular file buffer ready for snapshot scanning.
+type SnapshotCandidate struct {
+	RelativePath string
+	Mode         os.FileMode
+	SizeBytes    int64
+	SHA256       string
+	Bytes        []byte
+}
+
+// SnapshotCollection holds all snapshot-eligible file buffers collected under root confinement.
+type SnapshotCollection struct {
+	Root             project.ConfigRoot
+	FSType           string
+	ManifestComplete bool
+	Warnings         []string
+	Candidates       []SnapshotCandidate
 }

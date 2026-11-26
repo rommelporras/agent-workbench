@@ -3,6 +3,8 @@ package configstudio
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -312,6 +314,207 @@ func (s *Service) DiffFile(rootID, fileID string, allowedScopes ...project.Scope
 	res.HasDiff = true
 	res.Diff = diffText
 	return res, nil
+}
+
+// CollectSnapshotBuffers walks a registered ConfigRoot using descriptor-confined no-follow opens,
+// enforces mandatory exclusions, snapshot exclusions, and ext4 checks per leaf FD, and returns
+// bounded file buffers ready for secret scanning before Git object creation.
+func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBytes int, allowedScopes ...project.Scope) (SnapshotCollection, error) {
+	if maxFileBytes <= 0 {
+		maxFileBytes = MaxSnapshotFileBytes
+	}
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = MaxSnapshotTotalBytes
+	}
+	cfgRoot, err := s.lookupConfigRoot(rootID, allowedScopes...)
+	if err != nil {
+		return SnapshotCollection{}, err
+	}
+	_, _, missingOptional, isRegularRoot, driftErr := s.inspectRootTopology(cfgRoot)
+	if missingOptional {
+		return SnapshotCollection{}, fmt.Errorf("%w: optional config root is not present on disk", ErrNotFound)
+	}
+	if driftErr != nil {
+		return SnapshotCollection{}, fmt.Errorf("%w: %v", ErrRootDrift, driftErr)
+	}
+
+	out := SnapshotCollection{
+		Root:             cfgRoot,
+		FSType:           "unknown",
+		ManifestComplete: true,
+		Warnings:         []string{},
+		Candidates:       []SnapshotCandidate{},
+	}
+
+	var totalBytes int64
+	readCandidate := func(relPath string, f *os.File, info os.FileInfo) {
+		if info.Size() > int64(maxFileBytes) {
+			out.ManifestComplete = false
+			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped %s: exceeds %d bytes", relPath, maxFileBytes))
+			return
+		}
+		buf, readErr := io.ReadAll(io.LimitReader(f, int64(maxFileBytes)+1))
+		if readErr != nil {
+			out.ManifestComplete = false
+			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped %s: read error: %v", relPath, readErr))
+			return
+		}
+		if len(buf) > maxFileBytes {
+			out.ManifestComplete = false
+			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped %s: exceeds %d bytes", relPath, maxFileBytes))
+			return
+		}
+		if totalBytes+int64(len(buf)) > int64(maxTotalBytes) {
+			out.ManifestComplete = false
+			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped %s: snapshot total exceeds %d bytes", relPath, maxTotalBytes))
+			return
+		}
+		totalBytes += int64(len(buf))
+		sum := sha256.Sum256(buf)
+		out.Candidates = append(out.Candidates, SnapshotCandidate{
+			RelativePath: relPath,
+			Mode:         info.Mode().Perm(),
+			SizeBytes:    int64(len(buf)),
+			SHA256:       "sha256:" + hex.EncodeToString(sum[:]),
+			Bytes:        buf,
+		})
+	}
+
+	if isRegularRoot {
+		f, fileFSType, info, err := s.openRegularRootFile(cfgRoot)
+		if err != nil {
+			return SnapshotCollection{}, err
+		}
+		defer f.Close()
+		out.FSType = fileFSType
+		if IsWindowsMountFS(fileFSType) || !IsLocalExt4FS(fileFSType) {
+			return SnapshotCollection{}, fmt.Errorf("%w: snapshots unsupported on %s", ErrUnsupportedFS, fileFSType)
+		}
+		fileID := filepath.Base(cfgRoot.ExpectedResolvedPath)
+		browseAllowed, snapshotAllowed, reason := evaluateRegularRootEligibility(cfgRoot)
+		snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, fileFSType)
+		if !snapshotAllowed {
+			if reason != "" {
+				out.Warnings = append(out.Warnings, fmt.Sprintf("excluded %s: %s", fileID, reason))
+			}
+			return out, nil
+		}
+		readCandidate(fileID, f, info)
+		return out, nil
+	}
+
+	rootDir, fsType, err := s.openApprovedDirRoot(cfgRoot)
+	if err != nil {
+		return SnapshotCollection{}, err
+	}
+	defer rootDir.Close()
+	out.FSType = fsType
+	if IsWindowsMountFS(fsType) || !IsLocalExt4FS(fsType) {
+		return SnapshotCollection{}, fmt.Errorf("%w: snapshots unsupported on %s", ErrUnsupportedFS, fsType)
+	}
+
+	entriesSeen := 0
+	walkTruncated := false
+	var walk func(dirFile *os.File, relDir string) error
+	walk = func(dirFile *os.File, relDir string) error {
+		if walkTruncated {
+			return nil
+		}
+		entries, readErr := dirFile.ReadDir(-1)
+		if readErr != nil {
+			out.ManifestComplete = false
+			out.Warnings = append(out.Warnings, fmt.Sprintf("unable to read %s: %v", relDir, readErr))
+			return nil
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, ent := range entries {
+			if walkTruncated {
+				return nil
+			}
+			name := ent.Name()
+			if name == ".git" {
+				continue
+			}
+			rel := name
+			if relDir != "." {
+				rel = path.Join(relDir, name)
+			}
+			mode, _, _, lerr := lstatAt(int(dirFile.Fd()), name)
+			if lerr != nil {
+				out.ManifestComplete = false
+				out.Warnings = append(out.Warnings, fmt.Sprintf("inaccessible %s: %v", rel, lerr))
+				continue
+			}
+			if mode&os.ModeSymlink != 0 {
+				out.Warnings = append(out.Warnings, fmt.Sprintf("skipped symlink %s", rel))
+				continue
+			}
+			if mode.IsDir() {
+				if isMandatoryExcluded(rel) || isMandatoryExcluded(path.Join(rel, "_")) {
+					continue
+				}
+				subDir, subErr := openSubdirNoFollow(int(dirFile.Fd()), name)
+				if subErr != nil {
+					out.ManifestComplete = false
+					out.Warnings = append(out.Warnings, fmt.Sprintf("inaccessible directory %s: %v", rel, subErr))
+					continue
+				}
+				walkErr := walk(subDir, rel)
+				_ = subDir.Close()
+				if walkErr != nil {
+					return walkErr
+				}
+				continue
+			}
+			if !mode.IsRegular() {
+				out.Warnings = append(out.Warnings, fmt.Sprintf("skipped special file %s", rel))
+				continue
+			}
+			browseAllowed, snapshotAllowed, reason := EvaluateEligibility(cfgRoot, rel)
+			if !browseAllowed {
+				continue
+			}
+			entriesSeen++
+			if entriesSeen > MaxWalkEntries {
+				walkTruncated = true
+				out.ManifestComplete = false
+				out.Warnings = append(out.Warnings, fmt.Sprintf("snapshot walk truncated at %d entries", MaxWalkEntries))
+				return nil
+			}
+			if !snapshotAllowed {
+				if reason != "" {
+					out.Warnings = append(out.Warnings, fmt.Sprintf("excluded %s: %s", rel, reason))
+				}
+				continue
+			}
+			leafF, leafInfo, leafErr := openLeafRegularNoFollow(int(dirFile.Fd()), name)
+			if leafErr != nil {
+				out.ManifestComplete = false
+				out.Warnings = append(out.Warnings, fmt.Sprintf("inaccessible file %s: %v", rel, leafErr))
+				continue
+			}
+			leafFSType := s.statFSFn(int(leafF.Fd()))
+			snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, leafFSType)
+			if !snapshotAllowed {
+				_ = leafF.Close()
+				if reason != "" {
+					out.Warnings = append(out.Warnings, fmt.Sprintf("excluded %s: %s", rel, reason))
+				}
+				continue
+			}
+			readCandidate(rel, leafF, leafInfo)
+			_ = leafF.Close()
+		}
+		return nil
+	}
+
+	if err := walk(rootDir, "."); err != nil {
+		return SnapshotCollection{}, err
+	}
+	sort.Slice(out.Candidates, func(i, j int) bool {
+		return out.Candidates[i].RelativePath < out.Candidates[j].RelativePath
+	})
+	return out, nil
 }
 
 func (s *Service) topologyReadyForFile(root project.ConfigRoot) (Ownership, bool, bool, error) {

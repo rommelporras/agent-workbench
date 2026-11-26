@@ -481,4 +481,22 @@ func TestCLIConfigInspectWorkflow(t *testing.T) {
 	if !strings.Contains(out.String(), `"# rule\n"`) {
 		t.Fatalf("unexpected config inspect --file output: %s", out.String())
 	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"config", "snapshot", "--id", cfg.ID, "--reason", "cli-test", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("config snapshot failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"snap_`) || !strings.Contains(out.String(), `"agents/rule.md"`) {
+		t.Fatalf("unexpected config snapshot output: %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"config", "snapshot", "--id", cfg.ID, "--list", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("config snapshot --list failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"cli-test"`) {
+		t.Fatalf("unexpected config snapshot --list output: %s", out.String())
+	}
 }

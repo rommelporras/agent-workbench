@@ -833,3 +833,84 @@ func TestConfigStudioMalformedQueryRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigStudioSnapshotsHTTPFlow(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(base, "kiro")
+	if err := os.MkdirAll(filepath.Join(rootDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "rule.md"), []byte("# rule\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"agents/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auth, _ := (security.Config{Port: 47821}).Validate()
+	// Default server with reads disabled denies snapshot access.
+	closedSrv, err := server.NewWithOptions(auth, "test", nil, nil, server.Options{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rClosed := httptest.NewRequest(http.MethodGet, "http://"+auth.ExpectedHost+"/api/v1/config-roots/"+cfg.ID+"/snapshots", nil)
+	rClosed.Host = auth.ExpectedHost
+	rClosed.Header.Set("Sec-Fetch-Site", "same-origin")
+	rClosed.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+	wClosed := httptest.NewRecorder()
+	closedSrv.Handler().ServeHTTP(wClosed, rClosed)
+	if wClosed.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when personal reads disabled, got %d", wClosed.Code)
+	}
+
+	srv, err := server.NewWithOptions(auth, "test", nil, nil, server.Options{Store: store, EnablePersonalReads: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown JSON field rejected strictly.
+	rBad := httptest.NewRequest(http.MethodPost, "http://"+auth.ExpectedHost+"/api/v1/config-roots/"+cfg.ID+"/snapshots", strings.NewReader(`{"reason":"ok","extra":1}`))
+	rBad.Host = auth.ExpectedHost
+	rBad.Header.Set("Origin", auth.CanonicalOrigin)
+	rBad.Header.Set("Sec-Fetch-Site", "same-origin")
+	rBad.Header.Set("Content-Type", "application/json")
+	rBad.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+	wBad := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wBad, rBad)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown field, got %d", wBad.Code)
+	}
+
+	rPost := httptest.NewRequest(http.MethodPost, "http://"+auth.ExpectedHost+"/api/v1/config-roots/"+cfg.ID+"/snapshots", strings.NewReader(`{"reason":"http-snap"}`))
+	rPost.Host = auth.ExpectedHost
+	rPost.Header.Set("Origin", auth.CanonicalOrigin)
+	rPost.Header.Set("Sec-Fetch-Site", "same-origin")
+	rPost.Header.Set("Content-Type", "application/json")
+	rPost.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+	wPost := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wPost, rPost)
+	if wPost.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for snapshot create, got %d (%s)", wPost.Code, wPost.Body.String())
+	}
+
+	rGet := httptest.NewRequest(http.MethodGet, "http://"+auth.ExpectedHost+"/api/v1/config-roots/"+cfg.ID+"/snapshots", nil)
+	rGet.Host = auth.ExpectedHost
+	rGet.Header.Set("Sec-Fetch-Site", "same-origin")
+	rGet.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+	wGet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wGet, rGet)
+	if wGet.Code != http.StatusOK || !strings.Contains(wGet.Body.String(), `"http-snap"`) {
+		t.Fatalf("expected 200 with http-snap, got %d (%s)", wGet.Code, wGet.Body.String())
+	}
+}

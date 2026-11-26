@@ -4,19 +4,25 @@ import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import {
+  createConfigRootSnapshot,
   fetchConfigRootDiff,
   fetchConfigRootFile,
   fetchConfigRootFiles,
+  fetchConfigRootSnapshots,
   fetchConfigRoots,
   type ConfigFileDiff,
   type ConfigRootInspection,
   type ConfigRootSummary,
+  type ConfigSnapshot,
 } from "../lib/api";
 
 export function ConfigStudioCard() {
   const [roots, setRoots] = useState<ConfigRootSummary[]>([]);
   const [selectedRootID, setSelectedRootID] = useState<string>("");
   const [inspection, setInspection] = useState<ConfigRootInspection | null>(null);
+  const [snapshots, setSnapshots] = useState<ConfigSnapshot[]>([]);
+  const [snapshotReason, setSnapshotReason] = useState<string>("");
+  const [creatingSnapshot, setCreatingSnapshot] = useState<boolean>(false);
   const [selectedFileID, setSelectedFileID] = useState<string>("");
   const [fileContent, setFileContent] = useState<string | null>(null);
   const [fileDiff, setFileDiff] = useState<ConfigFileDiff | null>(null);
@@ -33,13 +39,18 @@ export function ConfigStudioCard() {
       if (list.length > 0) {
         const firstID = list[0].id;
         setSelectedRootID(firstID);
-        const insp = await fetchConfigRootFiles(firstID);
+        const [insp, snaps] = await Promise.all([
+          fetchConfigRootFiles(firstID),
+          fetchConfigRootSnapshots(firstID),
+        ]);
         if (seq !== reqSeqRef.current) return;
         setInspection(insp);
+        setSnapshots(snaps);
       }
     } catch (err) {
       if (seq !== reqSeqRef.current) return;
       setInspection(null);
+      setSnapshots([]);
       setError(err instanceof Error ? err.message : "Failed to load config roots");
     }
   }, []);
@@ -55,15 +66,40 @@ export function ConfigStudioCard() {
     setFileContent(null);
     setFileDiff(null);
     setInspection(null);
+    setSnapshots([]);
     try {
-      const insp = await fetchConfigRootFiles(id);
+      const [insp, snaps] = await Promise.all([
+        fetchConfigRootFiles(id),
+        fetchConfigRootSnapshots(id),
+      ]);
       if (seq !== reqSeqRef.current) return;
       setInspection(insp);
+      setSnapshots(snaps);
       setError(null);
     } catch (err) {
       if (seq !== reqSeqRef.current) return;
       setInspection(null);
+      setSnapshots([]);
       setError(err instanceof Error ? err.message : "Failed to inspect config root");
+    }
+  }
+
+  async function handleCreateSnapshot(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedRootID || creatingSnapshot) return;
+    const seq = reqSeqRef.current;
+    setCreatingSnapshot(true);
+    try {
+      const created = await createConfigRootSnapshot(selectedRootID, snapshotReason);
+      if (seq !== reqSeqRef.current) return;
+      setSnapshots((prev) => [created, ...prev]);
+      setSnapshotReason("");
+      setError(null);
+    } catch (err) {
+      if (seq !== reqSeqRef.current) return;
+      setError(err instanceof Error ? err.message : "Failed to create snapshot");
+    } finally {
+      setCreatingSnapshot(false);
     }
   }
 
@@ -122,6 +158,7 @@ export function ConfigStudioCard() {
               </label>
               <select
                 id="config-root-select"
+                disabled={creatingSnapshot}
                 className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-sm text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                 value={selectedRootID}
                 onChange={(e) => void handleSelectRoot(e.target.value)}
@@ -214,6 +251,73 @@ export function ConfigStudioCard() {
                 )}
               </div>
             )}
+
+            <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3" data-testid="config-snapshots-panel">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-zinc-200">Allowlisted Snapshots</div>
+                <Badge variant="outline" className="border-zinc-700 text-zinc-300">
+                  {snapshots.length} snapshots
+                </Badge>
+              </div>
+              <form onSubmit={(e) => void handleCreateSnapshot(e)} className="flex flex-wrap items-center gap-2">
+                <label htmlFor="snapshot-reason-input" className="sr-only">
+                  Snapshot reason
+                </label>
+                <input
+                  id="snapshot-reason-input"
+                  type="text"
+                  value={snapshotReason}
+                  onChange={(e) => setSnapshotReason(e.target.value)}
+                  placeholder="Optional snapshot reason"
+                  maxLength={512}
+                  className="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                />
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  disabled={
+                    creatingSnapshot ||
+                    !inspection ||
+                    inspection.fs_type !== "ext4" ||
+                    inspection.root_ownership.drift_status !== "expected"
+                  }
+                >
+                  {creatingSnapshot ? "Snapshotting..." : "Create Snapshot"}
+                </Button>
+              </form>
+              {snapshots.length === 0 ? (
+                <div className="text-xs text-zinc-500">No snapshots recorded for this root yet.</div>
+              ) : (
+                <div className="space-y-1.5">
+                  {snapshots.map((snap) => (
+                    <div key={snap.id} className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono text-zinc-200">{snap.id}</span>
+                        <div className="flex flex-wrap gap-1">
+                          <Badge variant="outline" className="border-zinc-800 text-zinc-400">
+                            {snap.immutable_commit_sha.slice(0, 12)}
+                          </Badge>
+                          <Badge variant="outline" className="border-zinc-800 text-zinc-400">
+                            {snap.file_manifest.length} files
+                          </Badge>
+                          <Badge variant="outline" className="border-zinc-800 text-zinc-400">
+                            {snap.manifest_complete ? "complete" : "partial"}
+                          </Badge>
+                        </div>
+                      </div>
+                      {snap.reason && <div className="mt-1 text-zinc-400 break-words">{snap.reason}</div>}
+                      {snap.capture_warnings.length > 0 && (
+                        <div className="mt-1 space-y-0.5 text-[11px] text-amber-300">
+                          {snap.capture_warnings.map((w, idx) => (
+                            <div key={idx}>{w}</div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </>
         )}
       </CardContent>
