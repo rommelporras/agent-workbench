@@ -262,5 +262,15 @@ func lookupAPIRoute(apiRoutes map[string][]string, reqPath string) ([]string, bo
 			return methods, ok
 		}
 	}
+	const cfgPrefix = "/api/v1/config-roots/"
+	for _, suffix := range []string{"/files", "/diff"} {
+		if strings.HasPrefix(reqPath, cfgPrefix) && strings.HasSuffix(reqPath, suffix) {
+			id := strings.TrimSuffix(strings.TrimPrefix(reqPath, cfgPrefix), suffix)
+			if !strings.Contains(id, "/") && project.IsValidConfigRootID(id) {
+				methods, ok := apiRoutes["/api/v1/config-roots/{id}"+suffix]
+				return methods, ok
+			}
+		}
+	}
 	return nil, false
 }

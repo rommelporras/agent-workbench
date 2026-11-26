@@ -270,6 +270,16 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       { env: cliEnv, encoding: "utf8" },
     );
 
+    const cfgDir = path.join(tmpRoot, "cfg-root");
+    fs.mkdirSync(path.join(cfgDir, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, "agents", "rule.md"), "# Config\n<script>window.__cfgxss=1</script>\n", "utf8");
+    fs.writeFileSync(path.join(cfgDir, ".env"), "SECRET=abc\n", "utf8");
+    execFileSync(
+      binPath,
+      ["config", "add", "--scope", "personal", "--tool", "kiro-cli", "--path", cfgDir, "--include-glob", "**", "--json"],
+      { env: cliEnv, encoding: "utf8" },
+    );
+
     const stderrChunks: string[] = [];
     m3Proc = spawn(binPath, ["serve", "--port", String(m3Port), "--enable-personal-reads"], {
       env: cliEnv,
@@ -309,9 +319,9 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
 
-    await expect(page.locator("h1")).toHaveText("Local Control Plane — Milestone 4");
+    await expect(page.locator("h1")).toHaveText("Local Control Plane — Milestone 5");
     await expect(page.getByText("Opt-In HTTP Scope (personal)")).toBeVisible();
-    await expect(page.locator("aside")).toContainText("M4");
+    await expect(page.locator("aside")).toContainText("M5");
 
     const preview = page.getByTestId("safe-markdown-preview");
     await expect(preview).toBeVisible();
@@ -458,6 +468,38 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await expect(page.getByLabel("Objective", { exact: true })).toHaveValue("Edited via CLI");
 
     // 3. Layout at desktop and split viewports.
+    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+      await page.setViewportSize(vp);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+      expect(overflow, `horizontal overflow at ${vp.width}`).toBe(false);
+    }
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
+  test("Config Studio renders read-only root ownership, blocks mandatory exclusions, and displays file content inertly", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    const filesList = page.getByTestId("config-studio-files");
+    await expect(filesList).toBeVisible();
+    await expect(filesList).toContainText("agents/rule.md");
+    await expect(filesList).toContainText(".env");
+    await expect(filesList).toContainText("excluded by mandatory runtime/secret policy");
+
+    await page.getByRole("button", { name: "Inspect" }).first().click();
+    const contentPre = page.getByTestId("config-file-content");
+    await expect(contentPre).toBeVisible();
+    await expect(contentPre).toContainText("<script>window.__cfgxss=1</script>");
+    const cfgXSS = await page.evaluate(() => (window as { __cfgxss?: unknown }).__cfgxss);
+    expect(cfgXSS).toBeUndefined();
+
     for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
       await page.setViewportSize(vp);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);

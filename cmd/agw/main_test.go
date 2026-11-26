@@ -441,3 +441,44 @@ func TestClipboardHelperFailureDiscardsOutput(t *testing.T) {
 		t.Fatalf("clipboard error leaked helper stdout/stderr: %v", err)
 	}
 }
+
+func TestCLIConfigInspectWorkflow(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("AGW_STATE_DIR", filepath.Join(base, "state"))
+	cfgDir := filepath.Join(base, "cfg-cli")
+	if err := os.MkdirAll(filepath.Join(cfgDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "agents", "rule.md"), []byte("# rule\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{
+		"config", "add", "--scope", "personal", "--tool", "kiro-cli", "--path", cfgDir, "--include-glob", "**", "--json",
+	}, &out, &errBuf); code != 0 {
+		t.Fatalf("config add failed (%d): %s", code, errBuf.String())
+	}
+	var cfg project.ConfigRoot
+	if err := json.Unmarshal(out.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"config", "inspect", "--id", cfg.ID, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("config inspect failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"agents/rule.md"`) {
+		t.Fatalf("unexpected config inspect output: %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"config", "inspect", "--id", cfg.ID, "--file", "agents/rule.md", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("config inspect --file failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"# rule\n"`) {
+		t.Fatalf("unexpected config inspect --file output: %s", out.String())
+	}
+}

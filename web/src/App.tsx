@@ -14,6 +14,7 @@ import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./components/ui/card";
 import { CheckpointNotesCard } from "./components/CheckpointNotesCard";
+import { ConfigStudioCard } from "./components/ConfigStudioCard";
 import { SafeMarkdownPreview } from "./components/SafeMarkdownPreview";
 import {
   fetchHandoffs,
@@ -107,7 +108,7 @@ export default function App() {
               variant={scopeUnknown ? "secondary" : hasEnabledReads ? "outline" : "success"}
               className={hasEnabledReads ? "border-amber-500/40 bg-amber-500/15 text-amber-300" : undefined}
             >
-              {scopeUnknown ? (loadingHealth ? "..." : "ERR") : hasEnabledReads ? (health?.milestone ?? "m4").toUpperCase() : "M0"}
+              {scopeUnknown ? (loadingHealth ? "..." : "ERR") : hasEnabledReads ? (health?.milestone ?? "m5").toUpperCase() : "M0"}
             </Badge>
           </div>
 
@@ -179,7 +180,7 @@ export default function App() {
           <header className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 pb-5">
             <div className="min-w-0">
               <h1 className="text-xl font-semibold tracking-tight">
-                Local Control Plane — {hasEnabledReads ? "Milestone 4" : "Milestone 0"}
+                Local Control Plane — {hasEnabledReads ? "Milestone 5" : "Milestone 0"}
               </h1>
               <p className="text-sm text-zinc-400 mt-0.5">
                 Foreground WSL2 baseline with browser-isolation &amp; single-port authority checks.
@@ -291,6 +292,7 @@ export default function App() {
           </div>
 
           {hasEnabledReads && <CheckpointNotesCard />}
+          {hasEnabledReads && <ConfigStudioCard />}
 
           {/* Private Handoff Previews (only shown when HTTP read scopes are opted in) */}
           {hasEnabledReads && (

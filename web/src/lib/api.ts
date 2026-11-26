@@ -169,3 +169,93 @@ export async function updateCheckpointNotes(
   const data = await readJSON<{ checkpoint: CheckpointSummary }>(res, "Notes update");
   return data.checkpoint;
 }
+
+export interface ConfigRootSummary {
+  id: string;
+  tool: string;
+  surface: string;
+  scope: string;
+  logical_path: string;
+  optional: boolean;
+}
+
+export interface FileOwnership {
+  fs_kind: string;
+  resolution_status: string;
+  git_provenance: string;
+  config_provenance: string;
+  drift_status: string;
+  write_policy: string;
+  ui_badge: string;
+}
+
+export interface ConfigFileEntry {
+  file_id: string;
+  size_bytes: number;
+  fs_type: string;
+  browse_allowed: boolean;
+  snapshot_allowed: boolean;
+  exclude_reason?: string;
+  ownership: FileOwnership;
+}
+
+export interface ConfigRootInspection {
+  root: ConfigRootSummary;
+  fs_type: string;
+  root_ownership: FileOwnership;
+  files: ConfigFileEntry[];
+  files_total: number;
+  files_truncated: boolean;
+  warnings: string[];
+}
+
+export interface ConfigFileContent {
+  root_id: string;
+  file_id: string;
+  size_bytes: number;
+  fs_type: string;
+  ownership: FileOwnership;
+  content: string;
+}
+
+export interface ConfigFileDiff {
+  root_id: string;
+  file_id: string;
+  fs_type: string;
+  ownership: FileOwnership;
+  has_diff: boolean;
+  diff: string;
+  note?: string;
+}
+
+export async function fetchConfigRoots(): Promise<ConfigRootSummary[]> {
+  const res = await fetch("/api/v1/config-roots", { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" });
+  const data = await readJSON<{ config_roots?: ConfigRootSummary[] }>(res, "Config roots fetch");
+  return data.config_roots ?? [];
+}
+
+export async function fetchConfigRootFiles(rootID: string): Promise<ConfigRootInspection> {
+  const res = await fetch(`/api/v1/config-roots/${encodeURIComponent(rootID)}/files`, {
+    method: "GET",
+    headers: { "X-AGW-Request": "1" },
+    cache: "no-store",
+  });
+  return readJSON<ConfigRootInspection>(res, "Config root inspection");
+}
+
+export async function fetchConfigRootFile(rootID: string, fileID: string): Promise<ConfigFileContent> {
+  const res = await fetch(
+    `/api/v1/config-roots/${encodeURIComponent(rootID)}/files?file_id=${encodeURIComponent(fileID)}`,
+    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" },
+  );
+  const data = await readJSON<{ file: ConfigFileContent }>(res, "Config file read");
+  return data.file;
+}
+
+export async function fetchConfigRootDiff(rootID: string, fileID: string): Promise<ConfigFileDiff> {
+  const res = await fetch(
+    `/api/v1/config-roots/${encodeURIComponent(rootID)}/diff?file_id=${encodeURIComponent(fileID)}`,
+    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" },
+  );
+  return readJSON<ConfigFileDiff>(res, "Config diff read");
+}

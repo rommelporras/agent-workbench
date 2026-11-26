@@ -1,0 +1,359 @@
+package configstudio
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/agent-workbench/agent-workbench/internal/project"
+)
+
+func runGitTest(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func TestMandatoryExclusionsSymlinksSpecialFilesAndTraversal(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc = svc.WithStatFS(func(int) string { return "ext4" })
+
+	rootDir := filepath.Join(base, "kiro-home")
+	for _, d := range []string{"agents", "sessions", "logs"} {
+		if err := os.MkdirAll(filepath.Join(rootDir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "helper.md"), []byte("# helper\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "settings.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "sessions", "s1.json"), []byte("secret-session\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, ".env"), []byte("TOKEN=123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Outside file + escaping symlink + symlink cycle + dangling symlink + FIFO.
+	outside := filepath.Join(base, "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(rootDir, "agents", "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("cycle-b.md", filepath.Join(rootDir, "agents", "cycle-a.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("cycle-a.md", filepath.Join(rootDir, "agents", "cycle-b.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "missing-target"), filepath.Join(rootDir, "agents", "dangling.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(rootDir, "agents", "pipe.fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"**"}, // Intentionally broad; mandatory exclusions must still win!
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	insp, err := svc.InspectRoot(cfg.ID)
+	if err != nil {
+		t.Fatalf("InspectRoot: %v", err)
+	}
+	byID := make(map[string]FileEntry, len(insp.Files))
+	for _, f := range insp.Files {
+		byID[f.FileID] = f
+	}
+	if f := byID["agents/helper.md"]; !f.BrowseAllowed || f.Ownership.WritePolicy != PolicyEligibleForRestore {
+		t.Fatalf("expected eligible agents/helper.md, got %+v", f)
+	}
+	if f := byID["agents/settings.json"]; !f.BrowseAllowed || f.Ownership.WritePolicy != PolicyReadOnly {
+		t.Fatalf("expected read_only settings.json, got %+v", f)
+	}
+	for _, blocked := range []string{"sessions/s1.json", ".env", "agents/escape.md", "agents/cycle-a.md", "agents/dangling.md", "agents/pipe.fifo"} {
+		f, ok := byID[blocked]
+		if !ok {
+			t.Fatalf("missing entry %s", blocked)
+		}
+		if f.BrowseAllowed || f.Ownership.WritePolicy != PolicyBlocked {
+			t.Fatalf("expected %s blocked, got %+v", blocked, f)
+		}
+	}
+
+	// ReadFile & DiffFile must reject mandatory exclusions, symlinks, FIFOs, and traversal.
+	for _, tc := range []struct {
+		fileID string
+		want   error
+	}{
+		{"sessions/s1.json", ErrExcluded},
+		{".env", ErrExcluded},
+		{"agents/escape.md", ErrPathEscape},
+		{"agents/cycle-a.md", ErrPathEscape},
+		{"agents/dangling.md", ErrPathEscape},
+		{"agents/pipe.fifo", ErrUnsupportedFile},
+		{"../outside.txt", ErrPathEscape},
+	} {
+		if _, err := svc.ReadFile(cfg.ID, tc.fileID); !errors.Is(err, tc.want) {
+			t.Fatalf("ReadFile(%s) err = %v, want %v", tc.fileID, err, tc.want)
+		}
+		if _, err := svc.DiffFile(cfg.ID, tc.fileID); !errors.Is(err, tc.want) {
+			t.Fatalf("DiffFile(%s) err = %v, want %v", tc.fileID, err, tc.want)
+		}
+	}
+
+	// Valid read succeeds.
+	content, err := svc.ReadFile(cfg.ID, "agents/helper.md")
+	if err != nil || content.Content != "# helper\n" {
+		t.Fatalf("ReadFile(agents/helper.md) = (%+v, %v)", content, err)
+	}
+}
+
+func TestWindowsMountFSTypeGitDiffSizeCapAndOptionalMissingRoot(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Tracked git config dir with modified file and oversize file.
+	gitDir := filepath.Join(base, "git-cfg")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, gitDir, "init", "-b", "main")
+	runGitTest(t, gitDir, "config", "user.name", "Test")
+	runGitTest(t, gitDir, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(gitDir, "prompt.md"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, gitDir, "add", "prompt.md")
+	runGitTest(t, gitDir, "commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(gitDir, "prompt.md"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "huge.md"), []byte(strings.Repeat("a", MaxBrowseFileBytes+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "codex-cli",
+		Surface:      project.SurfaceWindowsDesktop,
+		Path:         gitDir,
+		IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate 9p mount: files must be read_only, never eligible_for_restore.
+	winSvc := svc.WithStatFS(func(int) string { return "9p" })
+	insp, err := winSvc.InspectRoot(cfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if insp.FSType != "9p" {
+		t.Fatalf("FSType = %q, want 9p", insp.FSType)
+	}
+	if insp.Files[0].Ownership.WritePolicy != PolicyReadOnly {
+		t.Fatalf("9p file WritePolicy = %q, want read_only", insp.Files[0].Ownership.WritePolicy)
+	}
+
+	// Tracked file diff works cleanly.
+	diff, err := winSvc.DiffFile(cfg.ID, "prompt.md")
+	if err != nil || !diff.HasDiff || !strings.Contains(diff.Diff, "+v2") {
+		t.Fatalf("DiffFile = (%+v, %v)", diff, err)
+	}
+
+	// Oversize file fails closed with ErrLimitExceeded.
+	if _, err := winSvc.ReadFile(cfg.ID, "huge.md"); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("oversize ReadFile err = %v, want ErrLimitExceeded", err)
+	}
+
+	// 2. Missing optional root yields missing-optional badge without error.
+	optPath := filepath.Join(base, "absent-optional")
+	optCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:    project.ScopePersonal,
+		Tool:     "claude-code",
+		Surface:  project.SurfaceWSLCLI,
+		Path:     optPath,
+		Optional: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optInsp, err := svc.InspectRoot(optCfg.ID)
+	if err != nil || optInsp.RootOwnership.UIBadge != BadgeMissingOptional {
+		t.Fatalf("optional absent root = (%+v, %v)", optInsp, err)
+	}
+}
+
+func TestAuditFixesCaseInsensitiveDirsRegularRootsEscapeStatusAndFilterHardening(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc = svc.WithStatFS(func(int) string { return "ext4" })
+
+	// 1. Subdirectories like secrets/, credentials/, tokens/, .ENV, Credentials.JSON, and escaping symlink resolution_status.
+	rootDir := filepath.Join(base, "hardened-root")
+	for _, d := range []string{"secrets", "credentials", "tokens", "ok"} {
+		if err := os.MkdirAll(filepath.Join(rootDir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "secrets", "api.json"), []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "credentials", "aws.json"), []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "tokens", "oauth.json"), []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "ok", "Credentials.JSON"), []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "ok", ".ENV"), []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "ok", "good.md"), []byte("good\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside.md")
+	if err := os.WriteFile(outside, []byte("outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(rootDir, "ok", "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: rootDir, IncludeGlobs: []string{"**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty IncludeGlobs & ".." must be rejected by EvaluateEligibility.
+	if ok, _, _ := EvaluateEligibility(project.ConfigRoot{}, "ok/good.md"); ok {
+		t.Fatalf("empty IncludeGlobs must not allow browse")
+	}
+	if ok, _, _ := EvaluateEligibility(cfg, ".."); ok {
+		t.Fatalf("EvaluateEligibility must reject '..'")
+	}
+
+	insp, err := svc.InspectRoot(cfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]FileEntry, len(insp.Files))
+	for _, f := range insp.Files {
+		byID[f.FileID] = f
+	}
+	if got := byID["ok/escape.md"].Ownership.ResolutionStatus; got != ResolutionOutsideRoot {
+		t.Fatalf("escaping symlink ResolutionStatus = %q, want %q", got, ResolutionOutsideRoot)
+	}
+	for _, blocked := range []string{"secrets/api.json", "credentials/aws.json", "tokens/oauth.json", "ok/Credentials.JSON", "ok/.ENV"} {
+		if byID[blocked].BrowseAllowed {
+			t.Fatalf("expected %s blocked", blocked)
+		}
+		if _, err := svc.ReadFile(cfg.ID, blocked); !errors.Is(err, ErrExcluded) {
+			t.Fatalf("ReadFile(%s) err = %v, want ErrExcluded", blocked, err)
+		}
+	}
+
+	// 2. Single regular_file ConfigRoot must inspect and read cleanly.
+	regFile := filepath.Join(base, "single.json")
+	if err := os.WriteFile(regFile, []byte(`{"ok":true}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	regCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "codex-cli", Surface: project.SurfaceWSLCLI,
+		Path: regFile, IncludeGlobs: []string{"*.json"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	regInsp, err := svc.InspectRoot(regCfg.ID)
+	if err != nil || len(regInsp.Files) != 1 || regInsp.Files[0].FileID != "single.json" {
+		t.Fatalf("regular_file InspectRoot = (%+v, %v)", regInsp, err)
+	}
+	regContent, err := svc.ReadFile(regCfg.ID, "single.json")
+	if err != nil || !strings.Contains(regContent.Content, `"ok":true`) {
+		t.Fatalf("regular_file ReadFile = (%+v, %v)", regContent, err)
+	}
+
+	// 3. Git diff must ignore configured custom filter drivers (never execute them).
+	gitRoot := filepath.Join(base, "filter-repo")
+	if err := os.MkdirAll(gitRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, gitRoot, "init", "-b", "main")
+	runGitTest(t, gitRoot, "config", "user.name", "Test")
+	runGitTest(t, gitRoot, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(gitRoot, "cfg.md"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, gitRoot, "add", "cfg.md")
+	runGitTest(t, gitRoot, "commit", "-m", "init")
+	marker := filepath.Join(base, "filter-ran")
+	runGitTest(t, gitRoot, "config", "filter.evil.clean", "touch "+marker)
+	runGitTest(t, gitRoot, "config", "filter.evil.smudge", "touch "+marker)
+	if err := os.WriteFile(filepath.Join(gitRoot, ".gitattributes"), []byte("*.md filter=evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitRoot, "cfg.md"), []byte("b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: gitRoot, IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.DiffFile(gitCfg.ID, "cfg.md"); err != nil {
+		t.Fatalf("DiffFile with filter config: %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("git filter driver executed unexpectedly during DiffFile!")
+	}
+}

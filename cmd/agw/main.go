@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/configstudio"
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
@@ -26,7 +27,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/server"
 )
 
-var version = "0.1.0-m4"
+var version = "0.1.0-m5"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -65,11 +66,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 4")
+	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 5")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
-	fmt.Fprintln(w, "  agw config <list|add> [flags]")
+	fmt.Fprintln(w, "  agw config <list|add|inspect> [flags]")
 	fmt.Fprintln(w, "  agw checkpoint <create|notes> [flags]")
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
@@ -379,7 +380,7 @@ func runProjectInspect(args []string, stdout, stderr io.Writer) int {
 
 func runConfig(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: agw config <list|add> [flags]")
+		fmt.Fprintln(stderr, "usage: agw config <list|add|inspect> [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -387,6 +388,8 @@ func runConfig(args []string, stdout, stderr io.Writer) int {
 		return runConfigList(args[1:], stdout, stderr)
 	case "add":
 		return runConfigAdd(args[1:], stdout, stderr)
+	case "inspect":
+		return runConfigInspect(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown config subcommand %q\n", args[0])
 		return 2
@@ -440,6 +443,91 @@ func runConfigList(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, r := range roots {
 		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\toptional=%t\t%s\n", r.ID, r.Scope, r.Tool, r.Surface, r.Optional, r.LogicalPath)
+	}
+	return 0
+}
+
+func runConfigInspect(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config inspect", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	id := fs.String("id", "", "config root id (cfg_...)")
+	fileID := fs.String("file", "", "relative file_id to read or diff")
+	diffMode := fs.Bool("diff", false, "show git diff for --file")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	svc, err := configstudio.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if *diffMode && *fileID == "" {
+		fmt.Fprintln(stderr, "error: --diff requires --file")
+		return 2
+	}
+
+	if *fileID != "" {
+		if *diffMode {
+			res, err := svc.DiffFile(*id, *fileID)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			if *jsonOut {
+				_ = json.NewEncoder(stdout).Encode(res)
+				return 0
+			}
+			if res.Note != "" {
+				fmt.Fprintln(stdout, res.Note)
+			}
+			fmt.Fprint(stdout, res.Diff)
+			return 0
+		}
+		res, err := svc.ReadFile(*id, *fileID)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if *jsonOut {
+			_ = json.NewEncoder(stdout).Encode(res)
+			return 0
+		}
+		fmt.Fprint(stdout, res.Content)
+		return 0
+	}
+
+	insp, err := svc.InspectRoot(*id)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(insp)
+		return 0
+	}
+	fmt.Fprintf(stdout, "%s\tfs=%s\tbadge=%s\tfiles=%d (truncated=%t)\n",
+		insp.Root.ID, insp.FSType, insp.RootOwnership.UIBadge, insp.FilesTotal, insp.FilesTruncated)
+	for _, w := range insp.Warnings {
+		fmt.Fprintf(stdout, "  warning: %s\n", w)
+	}
+	for _, f := range insp.Files {
+		fmt.Fprintf(stdout, "  %s\tbrowse=%t\tpolicy=%s\tbadge=%s\n",
+			f.FileID, f.BrowseAllowed, f.Ownership.WritePolicy, f.Ownership.UIBadge)
+	}
+	if insp.RootOwnership.DriftStatus != configstudio.DriftExpected && insp.RootOwnership.UIBadge != configstudio.BadgeMissingOptional {
+		return 1
 	}
 	return 0
 }
@@ -549,7 +637,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "agw doctor (Milestone 4)\n")
+	fmt.Fprintf(stdout, "agw doctor (Milestone 5)\n")
 	fmt.Fprintf(stdout, "  version          : %s\n", version)
 	fmt.Fprintf(stdout, "  go runtime       : %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(stdout, "  git runtime      : %s\n", gitStatus)

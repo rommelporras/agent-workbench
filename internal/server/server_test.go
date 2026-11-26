@@ -658,3 +658,133 @@ func TestGatedHandoffAndCheckpointHTTPFlow(t *testing.T) {
 		t.Fatalf("unsafe log output: %s", logs)
 	}
 }
+
+func TestGatedConfigStudioReadAndExclusionAPIs(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := filepath.Join(base, "cfg-root")
+	if err := os.MkdirAll(filepath.Join(cfgDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "agents", "ok.md"), []byte("hello config\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         cfgDir,
+		IncludeGlobs: []string{"**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auth, _ := (security.Config{Port: 47821}).Validate()
+	srv, err := server.NewWithOptions(auth, "test", testStaticFS(), nil, server.Options{
+		Store:               store,
+		EnablePersonalReads: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	get := func(target string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "http://"+auth.ExpectedHost+target, nil)
+		r.Host = auth.ExpectedHost
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		return w
+	}
+
+	if w := get("/api/v1/config-roots/" + cfg.ID + "/files"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "agents/ok.md") {
+		t.Fatalf("GET files = %d: %s", w.Code, w.Body.String())
+	}
+	if w := get("/api/v1/config-roots/" + cfg.ID + "/files?file_id=agents/ok.md"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "hello config") {
+		t.Fatalf("GET file = %d: %s", w.Code, w.Body.String())
+	}
+	if w := get("/api/v1/config-roots/" + cfg.ID + "/files?file_id=.env"); w.Code != http.StatusForbidden {
+		t.Fatalf("GET excluded .env = %d, want 403", w.Code)
+	}
+	if w := get("/api/v1/config-roots/" + cfg.ID + "/files?file_id=../secret"); w.Code != http.StatusForbidden {
+		t.Fatalf("GET traversal = %d, want 403", w.Code)
+	}
+	if w := get("/api/v1/config-roots/" + cfg.ID + "/diff?file_id=agents/ok.md"); w.Code != http.StatusOK {
+		t.Fatalf("GET diff = %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestConfigStudioServerGatesErrorsAndLogHygiene(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wDir := filepath.Join(base, "work-cfg")
+	if err := os.MkdirAll(wDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wDir, "big.md"), []byte(strings.Repeat("x", 256<<10+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopeWork, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: wDir, IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auth, _ := (security.Config{Port: 47821}).Validate()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	// Default server disables both scopes -> 403.
+	defSrv, _ := server.NewWithOptions(auth, "test", testStaticFS(), logger, server.Options{Store: store})
+	// Personal-only server returns 404 for work config root.
+	pSrv, _ := server.NewWithOptions(auth, "test", testStaticFS(), logger, server.Options{Store: store, EnablePersonalReads: true})
+	// Work-enabled server covers 400/413/409/log-masking.
+	wSrv, _ := server.NewWithOptions(auth, "test", testStaticFS(), logger, server.Options{Store: store, EnableWorkReads: true})
+
+	call := func(s *server.Server, target string) int {
+		r := httptest.NewRequest(http.MethodGet, "http://"+auth.ExpectedHost+target, nil)
+		r.Host = auth.ExpectedHost
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w.Code
+	}
+
+	if code := call(defSrv, "/api/v1/config-roots/"+wCfg.ID+"/files"); code != http.StatusForbidden {
+		t.Fatalf("default server files = %d, want 403", code)
+	}
+	if code := call(pSrv, "/api/v1/config-roots/"+wCfg.ID+"/files"); code != http.StatusNotFound {
+		t.Fatalf("personal server work cfg = %d, want 404", code)
+	}
+	if code := call(wSrv, "/api/v1/config-roots/"+wCfg.ID+"/files?file_id="); code != http.StatusBadRequest {
+		t.Fatalf("empty file_id = %d, want 400", code)
+	}
+	if code := call(wSrv, "/api/v1/config-roots/"+wCfg.ID+"/files?file_id=a&file_id=b"); code != http.StatusBadRequest {
+		t.Fatalf("duplicate file_id = %d, want 400", code)
+	}
+	if code := call(wSrv, "/api/v1/config-roots/"+wCfg.ID+"/diff"); code != http.StatusBadRequest {
+		t.Fatalf("missing diff file_id = %d, want 400", code)
+	}
+	if code := call(wSrv, "/api/v1/config-roots/"+wCfg.ID+"/files?file_id=big.md"); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize file = %d, want 413", code)
+	}
+
+	logs := logBuf.String()
+	if strings.Contains(logs, wCfg.ID) || strings.Contains(logs, "big.md") || !strings.Contains(logs, "/api/v1/config-roots/{id}/files") {
+		t.Fatalf("unsafe config-studio log output: %s", logs)
+	}
+}

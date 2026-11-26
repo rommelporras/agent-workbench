@@ -402,7 +402,9 @@ func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
 		"/api/v1/projects":             {http.MethodGet, http.MethodHead},
 		"/api/v1/projects/{id}":        {http.MethodGet, http.MethodHead},
 		"/api/v1/config-roots":         {http.MethodGet, http.MethodHead},
-		"/api/v1/checkpoints/{id}/notes": {http.MethodPut},
+		"/api/v1/checkpoints/{id}/notes":  {http.MethodPut},
+		"/api/v1/config-roots/{id}/files": {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/diff":  {http.MethodGet, http.MethodHead},
 	}
 	handler := security.Wrap(auth, routes, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -421,6 +423,10 @@ func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
 		{"valid checkpoint notes id", http.MethodPut, "/api/v1/checkpoints/chk_0123456789abcdef/notes", http.StatusOK},
 		{"literal template checkpoint {id} rejected", http.MethodPut, "/api/v1/checkpoints/{id}/notes", http.StatusNotFound},
 		{"invalid checkpoint id rejected", http.MethodPut, "/api/v1/checkpoints/bad-chk/notes", http.StatusNotFound},
+		{"valid config-root files id", http.MethodGet, "/api/v1/config-roots/cfg_0123456789abcdef/files", http.StatusOK},
+		{"valid config-root diff id", http.MethodGet, "/api/v1/config-roots/cfg_0123456789abcdef/diff", http.StatusOK},
+		{"literal template config-root {id} rejected", http.MethodGet, "/api/v1/config-roots/{id}/files", http.StatusNotFound},
+		{"invalid config-root id rejected", http.MethodGet, "/api/v1/config-roots/bad-cfg/files", http.StatusNotFound},
 		{"POST projects disallowed", http.MethodPost, "/api/v1/projects", http.StatusMethodNotAllowed},
 		{"POST config-roots disallowed", http.MethodPost, "/api/v1/config-roots", http.StatusMethodNotAllowed},
 	}
