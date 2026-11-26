@@ -840,3 +840,131 @@ mkdir /proc/self/fd/3/probe-dir
 		t.Fatalf("parent umask mutated to %04o, want 0022", curParentUmask)
 	}
 }
+
+func TestSnapshotReconcileClearsStaleRefLocksAndRejectsSpecialFiles(t *testing.T) {
+	base, store, _, svc := setupSnapshotTest(t, "ext4")
+	rootDir := filepath.Join(base, "cfg")
+	if err := os.MkdirAll(filepath.Join(rootDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "rule.md"), []byte("# v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap1, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "baseline"})
+	if err != nil {
+		t.Fatalf("baseline CreateSnapshot: %v", err)
+	}
+
+	gitDir := filepath.Join(base, "state", "personal", "snapshots", "configs.git")
+	manifestDir := filepath.Join(base, "state", "personal", "snapshots", "manifests", cfg.ID)
+
+	// 1. Stale ref locks + uncommitted pending manifest must be cleared automatically by next CreateSnapshot.
+	branchLock := filepath.Join(gitDir, "refs", "heads", "roots", cfg.ID+".lock")
+	snapLockDir := filepath.Join(gitDir, "refs", "agw", "snapshots", cfg.ID)
+	if err := os.MkdirAll(filepath.Dir(branchLock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(snapLockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snapLock := filepath.Join(snapLockDir, "snap_deadbeef00000002.lock")
+	if err := os.WriteFile(branchLock, []byte(snap1.ImmutableCommitSHA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snapLock, []byte(snap1.ImmutableCommitSHA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pendingManifest := filepath.Join(manifestDir, ".pending-snap_deadbeef00000002.json")
+	pendingJSON := fmt.Sprintf(`{"schema_version":1,"id":"snap_deadbeef00000002","scope":"personal","root_id":%q,"registration_revision":1,"immutable_commit_sha":%q,"created_at":"2026-11-26T00:00:00Z","manifest_complete":true,"capture_warnings":[],"file_manifest":[]}`+"\n", cfg.ID, strings.Repeat("a", 40))
+	if err := os.WriteFile(pendingManifest, []byte(pendingJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "rule.md"), []byte("# v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "after-crash"})
+	if err != nil {
+		t.Fatalf("CreateSnapshot with stale ref locks failed: %v", err)
+	}
+	if _, err := os.Lstat(branchLock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale branch lock remained: %v", err)
+	}
+	if _, err := os.Lstat(snapLock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale snapshot lock remained: %v", err)
+	}
+	if _, err := os.Lstat(pendingManifest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("uncommitted pending manifest remained: %v", err)
+	}
+	fsck := exec.Command("git", "--git-dir", gitDir, "fsck", "--strict")
+	if out, err := fsck.CombinedOutput(); err != nil {
+		t.Fatalf("git fsck --strict failed: %v\n%s", err, out)
+	}
+
+	// 2. FIFO or symlink inside configs.git must fail closed promptly (no hang, ErrInsecurePermissions).
+	runBounded := func(fn func() error) error {
+		ch := make(chan error, 1)
+		go func() { ch <- fn() }()
+		select {
+		case err := <-ch:
+			return err
+		case <-time.After(3 * time.Second):
+			t.Fatalf("snapshot operation blocked on special file in configs.git")
+			return nil
+		}
+	}
+
+	rogueFIFO := filepath.Join(gitDir, "refs", "rogue.fifo")
+	if err := syscall.Mkfifo(rogueFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runBounded(func() error { return svc.ReconcileScope(project.ScopePersonal) }); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("ReconcileScope on FIFO in configs.git/refs err = %v, want ErrInsecurePermissions", err)
+	}
+	if err := runBounded(func() error {
+		_, e := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "blocked-by-fifo"})
+		return e
+	}); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("CreateSnapshot on FIFO in configs.git/refs err = %v, want ErrInsecurePermissions", err)
+	}
+	_ = os.Remove(rogueFIFO)
+
+	rogueLink := filepath.Join(gitDir, "refs", "rogue.link")
+	if err := os.Symlink(filepath.Join(base, "outside"), rogueLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := runBounded(func() error { return svc.ReconcileScope(project.ScopePersonal) }); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("ReconcileScope on symlink in configs.git/refs err = %v, want ErrInsecurePermissions", err)
+	}
+	_ = os.Remove(rogueLink)
+
+	headPath := filepath.Join(gitDir, "HEAD")
+	headBytes, err := os.ReadFile(headPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(headPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(headPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runBounded(func() error { return svc.ReconcileScope(project.ScopePersonal) }); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("ReconcileScope on FIFO HEAD err = %v, want ErrInsecurePermissions", err)
+	}
+	_ = os.Remove(headPath)
+	if err := os.WriteFile(headPath, headBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = snap2
+}

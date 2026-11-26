@@ -360,6 +360,7 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 		snapRef := "refs/agw/snapshots/" + cfgRoot.ID + "/" + snapID
 		refUpdates := fmt.Sprintf("create %s %s\nupdate %s %s %s\n", snapRef, commitSHA, rootBranchRef, commitSHA, oldHead)
 		if _, updateErr := runSnapshotGit(gitDirF, strings.NewReader(refUpdates), nil, "update-ref", "--stdin"); updateErr != nil {
+			_ = cleanStaleGitRefLocksAt(gitDirF)
 			// Only remove pending manifest if we can confirm the ref did not land.
 			if resolved, checkErr := resolveGitRef(gitDirF, snapRef); checkErr == nil && resolved == "" {
 				_ = syscall.Unlinkat(int(rootManifestDir.Fd()), pendingName)
@@ -418,8 +419,14 @@ func (s *Service) ReconcileScope(scope project.Scope) error {
 			return err
 		}
 		if !mOK {
-			_, err := validateConfigsGitHead(gitDirF)
-			return err
+			empty, err := validateConfigsGitHead(gitDirF)
+			if err != nil || empty {
+				return err
+			}
+			if err := tightenPrivateTreeAt(gitDirF); err != nil {
+				return err
+			}
+			return cleanStaleGitRefLocksAt(gitDirF)
 		}
 		defer manifestsDir.Close()
 
@@ -685,12 +692,21 @@ func (s *Service) lookupConfigRoot(rootID string, allowedScopes ...project.Scope
 }
 
 func reconcileScopeLocked(scope project.Scope, gitDirF *os.File, manifestsDir *os.File) error {
+	empty, err := validateConfigsGitHead(gitDirF)
+	if err != nil {
+		return err
+	}
+	if !empty {
+		if err := tightenPrivateTreeAt(gitDirF); err != nil {
+			return err
+		}
+		if err := cleanStaleGitRefLocksAt(gitDirF); err != nil {
+			return err
+		}
+	}
 	defer func() {
 		_, _ = reconcileErrOrTighten(gitDirF)
 	}()
-	if _, err := validateConfigsGitHead(gitDirF); err != nil {
-		return err
-	}
 	rootDirs, err := manifestsDir.ReadDir(-1)
 	if err != nil {
 		return err
@@ -899,11 +915,14 @@ func tightenPrivateTreeAt(dirF *os.File) error {
 	for _, ent := range entries {
 		name := ent.Name()
 		if ent.Type()&os.ModeSymlink != 0 {
-			continue
+			return fmt.Errorf("%w: symlink %q is not permitted in snapshot store", project.ErrInsecurePermissions, name)
 		}
 		if ent.IsDir() {
 			subFD, openErr := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 			if openErr != nil {
+				if errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, syscall.ENOTDIR) {
+					return fmt.Errorf("%w: %q in snapshot store must be a directory: %v", project.ErrInsecurePermissions, name, openErr)
+				}
 				return openErr
 			}
 			subF := os.NewFile(uintptr(subFD), name)
@@ -919,19 +938,138 @@ func tightenPrivateTreeAt(dirF *os.File) error {
 			if errors.Is(openErr, os.ErrNotExist) {
 				continue
 			}
+			if errors.Is(openErr, syscall.ELOOP) {
+				return fmt.Errorf("%w: symlink %q is not permitted in snapshot store", project.ErrInsecurePermissions, name)
+			}
 			return openErr
 		}
 		f := os.NewFile(uintptr(fd), name)
 		var st syscall.Stat_t
-		if statErr := syscall.Fstat(fd, &st); statErr == nil && st.Mode&syscall.S_IFMT == syscall.S_IFREG {
-			if chmodErr := f.Chmod(0o600); chmodErr != nil {
-				_ = f.Close()
-				return chmodErr
-			}
+		if statErr := syscall.Fstat(fd, &st); statErr != nil {
+			_ = f.Close()
+			return fmt.Errorf("fstat snapshot store entry %q: %w", name, statErr)
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+			_ = f.Close()
+			return fmt.Errorf("%w: snapshot store entry %q must be a regular file", project.ErrInsecurePermissions, name)
+		}
+		if chmodErr := f.Chmod(0o600); chmodErr != nil {
+			_ = f.Close()
+			return chmodErr
 		}
 		_ = f.Close()
 	}
 	return nil
+}
+
+// cleanStaleGitRefLocksAt removes leftover Git .lock files from interrupted updates while holding the scope write lock.
+func cleanStaleGitRefLocksAt(gitDirF *os.File) error {
+	rootRemoved := false
+	for _, lockName := range []string{"HEAD.lock", "packed-refs.lock"} {
+		unlinked, err := unlinkRegularLockAt(int(gitDirF.Fd()), lockName)
+		if err != nil {
+			return err
+		}
+		if unlinked {
+			rootRemoved = true
+		}
+	}
+	if rootRemoved {
+		if err := gitDirF.Sync(); err != nil {
+			return err
+		}
+	}
+
+	refsFD, err := syscall.Openat(int(gitDirF.Fd()), "refs", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return fmt.Errorf("%w: configs.git refs must be a directory: %v", project.ErrInsecurePermissions, err)
+		}
+		return fmt.Errorf("open configs.git refs: %w", err)
+	}
+	refsF := os.NewFile(uintptr(refsFD), "refs")
+	defer refsF.Close()
+
+	return cleanStaleLocksInDirAt(refsF)
+}
+
+func cleanStaleLocksInDirAt(dirF *os.File) error {
+	if _, err := dirF.Seek(0, 0); err != nil {
+		return err
+	}
+	entries, err := dirF.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	parentFD := int(dirF.Fd())
+	removed := false
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q is not permitted in snapshot refs", project.ErrInsecurePermissions, name)
+		}
+		if ent.IsDir() {
+			subFD, openErr := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+			if openErr != nil {
+				if errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, syscall.ENOTDIR) {
+					return fmt.Errorf("%w: %q in snapshot refs must be a directory: %v", project.ErrInsecurePermissions, name, openErr)
+				}
+				return openErr
+			}
+			subF := os.NewFile(uintptr(subFD), name)
+			subErr := cleanStaleLocksInDirAt(subF)
+			_ = subF.Close()
+			if subErr != nil {
+				return subErr
+			}
+			continue
+		}
+		if strings.HasSuffix(name, ".lock") {
+			unlinked, err := unlinkRegularLockAt(parentFD, name)
+			if err != nil {
+				return err
+			}
+			if unlinked {
+				removed = true
+			}
+		}
+	}
+	if removed {
+		return dirF.Sync()
+	}
+	return nil
+}
+
+func unlinkRegularLockAt(parentFD int, name string) (bool, error) {
+	fd, err := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return false, fmt.Errorf("%w: lock %q must not be a symlink", project.ErrInsecurePermissions, name)
+		}
+		return false, fmt.Errorf("open lock %q: %w", name, err)
+	}
+	var st syscall.Stat_t
+	statErr := syscall.Fstat(fd, &st)
+	_ = syscall.Close(fd)
+	if statErr != nil {
+		return false, fmt.Errorf("fstat lock %q: %w", name, statErr)
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return false, fmt.Errorf("%w: lock %q must be a regular file", project.ErrInsecurePermissions, name)
+	}
+	if err := syscall.Unlinkat(parentFD, name); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("unlink stale lock %q: %w", name, err)
+	}
+	return true, nil
 }
 
 func writeLooseGitObjectAt(gitDirF *os.File, objType string, payload []byte) (string, error) {

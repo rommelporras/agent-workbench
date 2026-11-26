@@ -450,23 +450,22 @@ sleep 30
 		t.Fatalf("git child %d remained alive after SIGKILL", gitPID)
 	}
 
-	// Verify the interrupted configs.git tree still holds .lock files and every entry is 0700/0600.
+	// Verify the interrupted configs.git tree still holds live .lock files and every entry is 0700/0600,
+	// WITHOUT deleting those lock files manually before production recovery runs.
 	if remainingLocks := findLockFiles(); len(remainingLocks) == 0 {
-		t.Fatalf("expected interrupted .lock files inside %s before cleanup", gitDir)
-	} else {
-		assertPrivateTreeModes(t, gitDir)
-		for _, lf := range remainingLocks {
-			if err := os.Remove(lf); err != nil {
-				t.Fatalf("cleanup stale lock %s: %v", lf, err)
-			}
-		}
+		t.Fatalf("expected interrupted .lock files inside %s before recovery", gitDir)
 	}
+	assertPrivateTreeModes(t, gitDir)
 
-	// Subsequent snapshot reconciles any interrupted pending/ref state and keeps fsck clean.
+	// Subsequent snapshot must recover cleanly from the intact interrupted store (clearing stale locks & pending state) and pass fsck.
 	runAGWMust(t, stateDir, "config", "snapshot", "--id", cfgRoot.ID, "--json")
+	if remLocks := findLockFiles(); len(remLocks) != 0 {
+		t.Fatalf("expected reconciling snapshot to clear stale ref locks, remaining=%v", remLocks)
+	}
 	if remPending := findPendingManifests(); len(remPending) != 0 {
 		t.Fatalf("expected reconciling snapshot to clear pending manifests, remaining=%v", remPending)
 	}
+	assertPrivateTreeModes(t, gitDir)
 	runGitFsckStrict(t, gitDir)
 
 	// 4. Missing configs.git/HEAD fails closed with conflict and preserves existing manifests.
