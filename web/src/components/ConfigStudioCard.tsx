@@ -5,6 +5,7 @@ import { Button } from "./ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import {
   createConfigRootSnapshot,
+  createRestorePreview,
   fetchConfigRootDiff,
   fetchConfigRootFile,
   fetchConfigRootFiles,
@@ -14,6 +15,7 @@ import {
   type ConfigRootInspection,
   type ConfigRootSummary,
   type ConfigSnapshot,
+  type RestorePreview,
 } from "../lib/api";
 
 export function ConfigStudioCard() {
@@ -26,14 +28,20 @@ export function ConfigStudioCard() {
   const [selectedFileID, setSelectedFileID] = useState<string>("");
   const [fileContent, setFileContent] = useState<string | null>(null);
   const [fileDiff, setFileDiff] = useState<ConfigFileDiff | null>(null);
+  const [restoreSourceStore, setRestoreSourceStore] = useState<string>("private_configs_git");
+  const [restoreSnapshotID, setRestoreSnapshotID] = useState<string>("");
+  const [restoreCommitSHA, setRestoreCommitSHA] = useState<string>("HEAD");
+  const [restorePreview, setRestorePreview] = useState<RestorePreview | null>(null);
+  const [creatingRestorePreview, setCreatingRestorePreview] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const reqSeqRef = useRef(0);
+  const rootSeqRef = useRef(0);
+  const fileSeqRef = useRef(0);
 
   const loadRoots = useCallback(async () => {
-    const seq = ++reqSeqRef.current;
+    const seq = ++rootSeqRef.current;
     try {
       const list = await fetchConfigRoots();
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== rootSeqRef.current) return;
       setRoots(list);
       setError(null);
       if (list.length > 0) {
@@ -43,12 +51,13 @@ export function ConfigStudioCard() {
           fetchConfigRootFiles(firstID),
           fetchConfigRootSnapshots(firstID),
         ]);
-        if (seq !== reqSeqRef.current) return;
+        if (seq !== rootSeqRef.current) return;
         setInspection(insp);
         setSnapshots(snaps);
+        if (snaps.length > 0) setRestoreSnapshotID(snaps[0].id);
       }
     } catch (err) {
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== rootSeqRef.current) return;
       setInspection(null);
       setSnapshots([]);
       setError(err instanceof Error ? err.message : "Failed to load config roots");
@@ -60,11 +69,14 @@ export function ConfigStudioCard() {
   }, [loadRoots]);
 
   async function handleSelectRoot(id: string) {
-    const seq = ++reqSeqRef.current;
+    const seq = ++rootSeqRef.current;
+    ++fileSeqRef.current;
     setSelectedRootID(id);
     setSelectedFileID("");
     setFileContent(null);
     setFileDiff(null);
+    setRestorePreview(null);
+    setRestoreSnapshotID("");
     setInspection(null);
     setSnapshots([]);
     try {
@@ -72,12 +84,13 @@ export function ConfigStudioCard() {
         fetchConfigRootFiles(id),
         fetchConfigRootSnapshots(id),
       ]);
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== rootSeqRef.current) return;
       setInspection(insp);
       setSnapshots(snaps);
+      if (snaps.length > 0) setRestoreSnapshotID(snaps[0].id);
       setError(null);
     } catch (err) {
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== rootSeqRef.current) return;
       setInspection(null);
       setSnapshots([]);
       setError(err instanceof Error ? err.message : "Failed to inspect config root");
@@ -87,16 +100,17 @@ export function ConfigStudioCard() {
   async function handleCreateSnapshot(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedRootID || creatingSnapshot) return;
-    const seq = reqSeqRef.current;
+    const seq = rootSeqRef.current;
     setCreatingSnapshot(true);
     try {
       const created = await createConfigRootSnapshot(selectedRootID, snapshotReason);
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== rootSeqRef.current) return;
       setSnapshots((prev) => [created, ...prev]);
+      setRestoreSnapshotID(created.id);
       setSnapshotReason("");
       setError(null);
     } catch (err) {
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== rootSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to create snapshot");
     } finally {
       setCreatingSnapshot(false);
@@ -105,22 +119,51 @@ export function ConfigStudioCard() {
 
   async function handleInspectFile(fileID: string) {
     if (!selectedRootID) return;
-    const seq = ++reqSeqRef.current;
+    const rSeq = rootSeqRef.current;
+    const fSeq = ++fileSeqRef.current;
     setSelectedFileID(fileID);
+    setFileContent(null);
+    setFileDiff(null);
+    setRestorePreview(null);
     try {
       const [f, d] = await Promise.all([
         fetchConfigRootFile(selectedRootID, fileID),
         fetchConfigRootDiff(selectedRootID, fileID),
       ]);
-      if (seq !== reqSeqRef.current) return;
+      if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current) return;
       setFileContent(f.content);
       setFileDiff(d);
       setError(null);
     } catch (err) {
-      if (seq !== reqSeqRef.current) return;
+      if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current) return;
       setFileContent(null);
       setFileDiff(null);
       setError(err instanceof Error ? err.message : "Failed to read config file");
+    }
+  }
+
+  async function handleCreateRestorePreview(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedRootID || !selectedFileID || creatingRestorePreview) return;
+    const rSeq = rootSeqRef.current;
+    const fSeq = fileSeqRef.current;
+    setCreatingRestorePreview(true);
+    try {
+      const preview = await createRestorePreview(selectedRootID, {
+        file_id: selectedFileID,
+        source_store: restoreSourceStore,
+        snapshot_id: restoreSourceStore === "private_configs_git" ? restoreSnapshotID : undefined,
+        commit_sha: restoreSourceStore === "native_repo_git" ? restoreCommitSHA : undefined,
+      });
+      if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current) return;
+      setRestorePreview(preview);
+      setError(null);
+    } catch (err) {
+      if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current) return;
+      setRestorePreview(null);
+      setError(err instanceof Error ? err.message : "Failed to create restore preview");
+    } finally {
+      setCreatingRestorePreview(false);
     }
   }
 
@@ -248,6 +291,99 @@ export function ConfigStudioCard() {
                 )}
                 {fileDiff && !fileDiff.has_diff && fileDiff.note && (
                   <div className="text-[11px] text-zinc-400">{fileDiff.note}</div>
+                )}
+                {fileDiff && fileDiff.ownership.write_policy === "eligible_for_restore" && fileDiff.fs_type === "ext4" && (
+                  <div className="space-y-2 border-t border-zinc-800 pt-2" data-testid="config-restore-preview-panel">
+                    <div className="text-xs font-medium text-zinc-200">Restore Preview (CLI Execution Only)</div>
+                    <form onSubmit={(e) => void handleCreateRestorePreview(e)} className="flex flex-wrap items-center gap-2">
+                      <label htmlFor="restore-source-select" className="sr-only">
+                        Restore source store
+                      </label>
+                      <select
+                        id="restore-source-select"
+                        value={restoreSourceStore}
+                        onChange={(e) => {
+                          setRestoreSourceStore(e.target.value);
+                          setRestorePreview(null);
+                        }}
+                        className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                      >
+                        <option value="private_configs_git">private_configs_git</option>
+                        <option value="native_repo_git">native_repo_git</option>
+                      </select>
+                      {restoreSourceStore === "private_configs_git" ? (
+                        <>
+                          <label htmlFor="restore-snapshot-select" className="sr-only">
+                            Snapshot ID
+                          </label>
+                          <select
+                            id="restore-snapshot-select"
+                            value={restoreSnapshotID}
+                            onChange={(e) => setRestoreSnapshotID(e.target.value)}
+                            className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                          >
+                            {snapshots.length === 0 ? (
+                              <option value="">No snapshots available</option>
+                            ) : (
+                              snapshots.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.id} ({s.immutable_commit_sha.slice(0, 8)})
+                                </option>
+                              ))
+                            )}
+                          </select>
+                        </>
+                      ) : (
+                        <>
+                          <label htmlFor="restore-commit-input" className="sr-only">
+                            Commit SHA
+                          </label>
+                          <input
+                            id="restore-commit-input"
+                            type="text"
+                            value={restoreCommitSHA}
+                            onChange={(e) => setRestoreCommitSHA(e.target.value)}
+                            placeholder="HEAD"
+                            className="w-32 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                          />
+                        </>
+                      )}
+                      <Button
+                        type="submit"
+                        variant="secondary"
+                        disabled={
+                          creatingRestorePreview ||
+                          (restoreSourceStore === "private_configs_git" && !restoreSnapshotID)
+                        }
+                      >
+                        {creatingRestorePreview ? "Preparing..." : "Preview Restore"}
+                      </Button>
+                    </form>
+                    {restorePreview && (
+                      <div className="space-y-1.5 rounded border border-zinc-800 bg-zinc-950 p-2 text-[11px]" data-testid="config-restore-preview-result">
+                        <div className="font-mono text-emerald-300">
+                          {restorePreview.preview_id} · {restorePreview.source_store} · reg_rev:{restorePreview.registration_revision}
+                        </div>
+                        <div className="font-mono text-zinc-400 break-all">
+                          target: {restorePreview.target_resolved_path}
+                        </div>
+                        <div className="font-mono text-zinc-400 break-all">
+                          source: {restorePreview.source_repo_or_root_id} · {restorePreview.source_manifest_entry} · commit:{restorePreview.snapshot_commit_sha.slice(0, 12)}
+                        </div>
+                        <div className="font-mono text-zinc-400 break-all">
+                          current: {restorePreview.expected_current_sha256} · replacement: {restorePreview.replacement_sha256} · expires: {restorePreview.expires_at}
+                        </div>
+                        <div className="text-zinc-400 break-all">
+                          CLI: <code>agw config restore --execute --preview-id {restorePreview.preview_id} --confirm-agent-stopped</code>
+                        </div>
+                        {restorePreview.has_diff && (
+                          <pre className="overflow-x-auto rounded border border-zinc-800 p-2 font-mono text-[11px] text-amber-300">
+                            <code>{restorePreview.diff}</code>
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             )}

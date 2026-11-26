@@ -499,4 +499,46 @@ func TestCLIConfigInspectWorkflow(t *testing.T) {
 	if !strings.Contains(out.String(), `"cli-test"`) {
 		t.Fatalf("unexpected config snapshot --list output: %s", out.String())
 	}
+
+	var listResp struct {
+		Snapshots []struct {
+			ID string `json:"id"`
+		} `json:"snapshots"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &listResp); err != nil || len(listResp.Snapshots) == 0 {
+		t.Fatalf("parse snapshots: %v %+v", err, listResp)
+	}
+	snapID := listResp.Snapshots[0].ID
+
+	// Modify file, create restore preview, and execute restore via CLI.
+	if err := os.WriteFile(filepath.Join(cfgDir, "agents", "rule.md"), []byte("# modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"config", "restore", "--preview", "--id", cfg.ID, "--file", "agents/rule.md", "--source", "private_configs_git", "--snapshot", snapID, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("config restore --preview failed (%d): %s", code, errBuf.String())
+	}
+	var prevResp struct {
+		PreviewID string `json:"preview_id"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &prevResp); err != nil || !strings.HasPrefix(prevResp.PreviewID, "rst_") {
+		t.Fatalf("unexpected restore preview output: %v %s", err, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"config", "restore", "--execute", "--preview-id", prevResp.PreviewID, "--confirm-agent-stopped", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("config restore --execute failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"post_write_verified":true`) {
+		t.Fatalf("unexpected restore execute output: %s", out.String())
+	}
+	restoredBytes, err := os.ReadFile(filepath.Join(cfgDir, "agents", "rule.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(restoredBytes) != "# rule\n" {
+		t.Fatalf("restored bytes = %q, want # rule", restoredBytes)
+	}
 }

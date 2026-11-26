@@ -1148,6 +1148,18 @@ func isMutableSettingsFile(relPath string) bool {
 	return low == "settings.json" || low == "settings.local.json" || low == "state.json"
 }
 
+// ValidateRelativeFileID validates a relative slash-separated file_id without normalizing traversal segments.
+func ValidateRelativeFileID(fileID string) (string, error) {
+	clean, err := validateRelFileID(fileID)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.ValidString(clean) {
+		return "", fmt.Errorf("%w: file_id must be valid UTF-8", ErrInvalidInput)
+	}
+	return clean, nil
+}
+
 func validateRelFileID(fileID string) (string, error) {
 	if fileID == "" || strings.ContainsAny(fileID, "\\\x00\r\n") || strings.HasPrefix(fileID, "/") {
 		return "", fmt.Errorf("%w: invalid file_id %q", ErrInvalidInput, fileID)
@@ -1402,6 +1414,10 @@ func splitLinesKeepNL(s string) []string {
 }
 
 func runGitReadOnly(dir string, files []*os.File, extraEnv []string, args ...string) ([]byte, error) {
+	return runGitReadOnlyBounded(dir, files, extraEnv, MaxBrowseFileBytes, args...)
+}
+
+func runGitReadOnlyBounded(dir string, files []*os.File, extraEnv []string, maxBytes int, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
 	defer cancel()
 
@@ -1435,13 +1451,13 @@ func runGitReadOnly(dir string, files []*os.File, extraEnv []string, args ...str
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	cmd.Stdout = &limitedWriter{buf: &stdout, limit: MaxBrowseFileBytes + 1}
+	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxBytes + 1}
 	cmd.Stderr = &limitedWriter{buf: &stderr, limit: 8192}
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("%w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
-	if stdout.Len() > MaxBrowseFileBytes {
-		return nil, fmt.Errorf("%w: git output exceeded %d bytes", ErrLimitExceeded, MaxBrowseFileBytes)
+	if stdout.Len() > maxBytes {
+		return nil, fmt.Errorf("%w: git output exceeded %d bytes", ErrLimitExceeded, maxBytes)
 	}
 	return stdout.Bytes(), nil
 }

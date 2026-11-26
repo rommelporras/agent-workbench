@@ -28,7 +28,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/snapshots"
 )
 
-var version = "0.1.0-m6"
+var version = "0.2.0-m7"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -67,11 +67,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 6")
+	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 7")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
-	fmt.Fprintln(w, "  agw config <list|add|inspect|snapshot> [flags]")
+	fmt.Fprintln(w, "  agw config <list|add|inspect|snapshot|restore> [flags]")
 	fmt.Fprintln(w, "  agw checkpoint <create|notes> [flags]")
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
@@ -381,7 +381,7 @@ func runProjectInspect(args []string, stdout, stderr io.Writer) int {
 
 func runConfig(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: agw config <list|add|inspect|snapshot> [flags]")
+		fmt.Fprintln(stderr, "usage: agw config <list|add|inspect|snapshot|restore> [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -393,6 +393,8 @@ func runConfig(args []string, stdout, stderr io.Writer) int {
 		return runConfigInspect(args[1:], stdout, stderr)
 	case "snapshot":
 		return runConfigSnapshot(args[1:], stdout, stderr)
+	case "restore":
+		return runConfigRestore(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown config subcommand %q\n", args[0])
 		return 2
@@ -655,6 +657,102 @@ func runConfigSnapshot(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runConfigRestore(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config restore", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	previewMode := fs.Bool("preview", false, "create a single-file RestorePreview")
+	executeMode := fs.Bool("execute", false, "execute a single-file restore from --preview-id")
+	id := fs.String("id", "", "config root id (cfg_...) for --preview")
+	fileID := fs.String("file", "", "relative file_id for --preview")
+	source := fs.String("source", configstudio.SourceStorePrivateConfigsGit, "source store (private_configs_git|native_repo_git)")
+	snapshotID := fs.String("snapshot", "", "snapshot id (snap_...) for private_configs_git")
+	commitSHA := fs.String("commit", "", "commit SHA/ref for native_repo_git (default HEAD)")
+	previewID := fs.String("preview-id", "", "restore preview id (rst_...) for --execute")
+	confirmStopped := fs.Bool("confirm-agent-stopped", false, "confirm target AI agent is stopped before restore")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	if *previewMode == *executeMode {
+		fmt.Fprintln(stderr, "error: pass exactly one of --preview or --execute")
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	csSvc, err := configstudio.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	snapSvc, err := snapshots.NewService(store, csSvc)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	restoreSvc, err := configstudio.NewRestoreService(store, csSvc, snapSvc.AsRestoreSnapshotStore())
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if *previewMode {
+		prev, err := restoreSvc.CreateRestorePreview(configstudio.CreateRestorePreviewInput{
+			RootID:      *id,
+			FileID:      *fileID,
+			SourceStore: *source,
+			SnapshotID:  *snapshotID,
+			CommitSHA:   *commitSHA,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if *jsonOut {
+			_ = json.NewEncoder(stdout).Encode(prev)
+			return 0
+		}
+		fmt.Fprintf(stdout, "preview %s (root=%s, reg_rev=%d, file=%s, target=%s, source=%s, entry=%s, commit=%s, current=%s, replacement=%s, expires=%s)\n",
+			prev.PreviewID, prev.RootID, prev.RegistrationRevision, prev.FileID, prev.TargetResolvedPath,
+			prev.SourceStore, prev.SourceManifestEntry, prev.SnapshotCommitSHA, prev.ExpectedCurrentSHA256, prev.ReplacementSHA256, prev.ExpiresAt.Format(time.RFC3339))
+		if prev.HasDiff {
+			fmt.Fprint(stdout, prev.Diff)
+		}
+		fmt.Fprintf(stdout, "execute: agw config restore --execute --preview-id %s --confirm-agent-stopped\n", prev.PreviewID)
+		return 0
+	}
+
+	res, err := restoreSvc.ExecuteRestore(configstudio.ExecuteRestoreInput{
+		PreviewID:                 *previewID,
+		ConfirmTargetAgentStopped: *confirmStopped,
+	})
+	if err != nil {
+		if *jsonOut && res.Renamed {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"result": res, "error": err.Error()})
+			return 1
+		}
+		if res.BackupSnapshotID != "" {
+			fmt.Fprintf(stderr, "backup: %s (renamed=%t)\n", res.BackupSnapshotID, res.Renamed)
+		}
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(res)
+		return 0
+	}
+	fmt.Fprintf(stdout, "restored %s (backup=%s, renamed=%t, verified=%t, sha256=%s)\n",
+		res.TargetResolvedPath, res.BackupSnapshotID, res.Renamed, res.PostWriteVerified, res.AppliedSHA256)
+	return 0
+}
+
 func runDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -712,7 +810,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "agw doctor (Milestone 6)\n")
+	fmt.Fprintf(stdout, "agw doctor (Milestone 7)\n")
 	fmt.Fprintf(stdout, "  version          : %s\n", version)
 	fmt.Fprintf(stdout, "  go runtime       : %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(stdout, "  git runtime      : %s\n", gitStatus)

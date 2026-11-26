@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path"
 	"sort"
 	"strings"
 	"syscall"
@@ -114,11 +113,128 @@ func (s *Service) CreateSnapshot(input CreateSnapshotInput, allowedScopes ...pro
 		}
 	}
 
+	return s.commitCandidates(coll.Root, clean, reason, manifestComplete, warnings)
+}
+
+// GetSnapshot returns a single ConfigSnapshot for rootID.
+func (s *Service) GetSnapshot(rootID, snapshotID string, allowedScopes ...project.Scope) (ConfigSnapshot, error) {
+	if !IsValidSnapshotID(snapshotID) {
+		return ConfigSnapshot{}, fmt.Errorf("%w: invalid snapshot_id %q", ErrInvalidInput, snapshotID)
+	}
+	snaps, err := s.ListSnapshots(rootID, allowedScopes...)
+	if err != nil {
+		return ConfigSnapshot{}, err
+	}
+	for _, snap := range snaps {
+		if snap.ID == snapshotID {
+			return snap, nil
+		}
+	}
+	return ConfigSnapshot{}, fmt.Errorf("%w: snapshot %s not found", ErrNotFound, snapshotID)
+}
+
+// BackupSingleFileBuffer secret-scans the exact preimage buffer and commits it to configs.git
+// under the scope write lock without re-reading from disk.
+func (s *Service) BackupSingleFileBuffer(cfgRoot project.ConfigRoot, relPath string, mode os.FileMode, buf []byte, reason string) (ConfigSnapshot, error) {
+	if !project.IsValidConfigRootID(cfgRoot.ID) {
+		return ConfigSnapshot{}, fmt.Errorf("%w: invalid config_root_id %q", ErrInvalidInput, cfgRoot.ID)
+	}
+	cleanRel, err := configstudio.ValidateRelativeFileID(relPath)
+	if err != nil {
+		return ConfigSnapshot{}, mapConfigStudioErr(err)
+	}
+	if len(buf) > configstudio.MaxSnapshotFileBytes {
+		return ConfigSnapshot{}, fmt.Errorf("%w: backup buffer exceeds %d bytes", ErrInvalidInput, configstudio.MaxSnapshotFileBytes)
+	}
+	validReason, err := validateReason(reason)
+	if err != nil {
+		return ConfigSnapshot{}, err
+	}
+	if len(redaction.ScanText("reason", validReason)) > 0 {
+		return ConfigSnapshot{}, fmt.Errorf("%w: backup reason matched secret rule", ErrPolicyDenied)
+	}
+	if len(redaction.ScanText("relative_path", cleanRel)) > 0 || len(redaction.ScanText("file_content", string(buf))) > 0 {
+		return ConfigSnapshot{}, fmt.Errorf("%w: pre-restore backup aborted because target file matched secret rule", ErrPolicyDenied)
+	}
+	sum := sha256.Sum256(buf)
+	cand := configstudio.SnapshotCandidate{
+		RelativePath: cleanRel,
+		Mode:         mode.Perm(),
+		SizeBytes:    int64(len(buf)),
+		SHA256:       "sha256:" + hex.EncodeToString(sum[:]),
+		Bytes:        buf,
+	}
+	return s.commitCandidates(cfgRoot, []configstudio.SnapshotCandidate{cand}, validReason, true, []string{})
+}
+
+type restoreSnapshotAdapter struct {
+	svc *Service
+}
+
+// AsRestoreSnapshotStore returns a configstudio.SnapshotStore backed by s.
+func (s *Service) AsRestoreSnapshotStore() configstudio.SnapshotStore {
+	return &restoreSnapshotAdapter{svc: s}
+}
+
+func (a *restoreSnapshotAdapter) GetSnapshot(rootID, snapshotID string, allowedScopes ...project.Scope) (configstudio.SnapshotRecord, error) {
+	snap, err := a.svc.GetSnapshot(rootID, snapshotID, allowedScopes...)
+	if err != nil {
+		return configstudio.SnapshotRecord{}, mapSnapshotErrToConfigStudio(err)
+	}
+	return configstudio.SnapshotRecord{
+		ID:                 snap.ID,
+		ImmutableCommitSHA: snap.ImmutableCommitSHA,
+		CreatedAt:          snap.CreatedAt,
+	}, nil
+}
+
+func (a *restoreSnapshotAdapter) ReadSnapshotBlob(rootID, snapshotID, relPath string, allowedScopes ...project.Scope) ([]byte, error) {
+	data, err := a.svc.ReadSnapshotBlob(rootID, snapshotID, relPath, allowedScopes...)
+	if err != nil {
+		return nil, mapSnapshotErrToConfigStudio(err)
+	}
+	return data, nil
+}
+
+func (a *restoreSnapshotAdapter) BackupSingleFileBuffer(cfgRoot project.ConfigRoot, relPath string, mode os.FileMode, buf []byte, reason string) (configstudio.SnapshotRecord, error) {
+	snap, err := a.svc.BackupSingleFileBuffer(cfgRoot, relPath, mode, buf, reason)
+	if err != nil {
+		return configstudio.SnapshotRecord{}, mapSnapshotErrToConfigStudio(err)
+	}
+	return configstudio.SnapshotRecord{
+		ID:                 snap.ID,
+		ImmutableCommitSHA: snap.ImmutableCommitSHA,
+		CreatedAt:          snap.CreatedAt,
+	}, nil
+}
+
+func mapSnapshotErrToConfigStudio(err error) error {
+	switch {
+	case errors.Is(err, ErrInvalidInput):
+		return fmt.Errorf("%w: %v", configstudio.ErrInvalidInput, err)
+	case errors.Is(err, ErrNotFound):
+		return fmt.Errorf("%w: %v", configstudio.ErrNotFound, err)
+	case errors.Is(err, ErrConflict):
+		return fmt.Errorf("%w: %v", configstudio.ErrConflict, err)
+	case errors.Is(err, ErrPolicyDenied), errors.Is(err, ErrNoEligibleFiles):
+		return fmt.Errorf("%w: %v", configstudio.ErrPolicyDenied, err)
+	case errors.Is(err, ErrUnsupportedSchema):
+		return fmt.Errorf("%w: %v", configstudio.ErrUnsupportedSchema, err)
+	case errors.Is(err, ErrRootDrift):
+		return fmt.Errorf("%w: %v", configstudio.ErrRootDrift, err)
+	case errors.Is(err, ErrUnsupportedFS):
+		return fmt.Errorf("%w: %v", configstudio.ErrUnsupportedFS, err)
+	default:
+		return err
+	}
+}
+
+func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstudio.SnapshotCandidate, reason string, manifestComplete bool, warnings []string) (ConfigSnapshot, error) {
 	snapID := newSnapshotID()
 	createdAt := time.Now().UTC()
 	var published ConfigSnapshot
 
-	lockErr := s.store.WithScopeWriteLock(coll.Root.Scope, func(scopeDir *os.File) error {
+	lockErr := s.store.WithScopeWriteLock(cfgRoot.Scope, func(scopeDir *os.File) error {
 		snapshotsDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "snapshots")
 		if err != nil {
 			return err
@@ -137,23 +253,23 @@ func (s *Service) CreateSnapshot(input CreateSnapshotInput, allowedScopes ...pro
 		}
 		defer manifestsDir.Close()
 
-		rootManifestDir, err := project.EnsurePrivateDirAt(int(manifestsDir.Fd()), coll.Root.ID)
+		rootManifestDir, err := project.EnsurePrivateDirAt(int(manifestsDir.Fd()), cfgRoot.ID)
 		if err != nil {
 			return err
 		}
 		defer rootManifestDir.Close()
 
-		if err := reconcileScopeLocked(coll.Root.Scope, gitDirF, manifestsDir); err != nil {
+		if err := reconcileScopeLocked(cfgRoot.Scope, gitDirF, manifestsDir); err != nil {
 			return err
 		}
 
 		// Re-verify registered ConfigRoot under lock using O_NOFOLLOW + 0700/0600 checks.
-		lockedRoot, err := readLockedConfigRoot(scopeDir, coll.Root.ID)
+		lockedRoot, err := readLockedConfigRoot(scopeDir, cfgRoot.ID)
 		if err != nil {
 			return err
 		}
-		if lockedRoot.RegistrationRevision != coll.Root.RegistrationRevision ||
-			lockedRoot.ExpectedResolvedPath != coll.Root.ExpectedResolvedPath {
+		if lockedRoot.RegistrationRevision != cfgRoot.RegistrationRevision ||
+			lockedRoot.ExpectedResolvedPath != cfgRoot.ExpectedResolvedPath {
 			return fmt.Errorf("%w: config root registration changed during snapshot", ErrConflict)
 		}
 
@@ -190,7 +306,7 @@ func (s *Service) CreateSnapshot(input CreateSnapshotInput, allowedScopes ...pro
 			return err
 		}
 
-		rootBranchRef := "refs/heads/roots/" + coll.Root.ID
+		rootBranchRef := "refs/heads/roots/" + cfgRoot.ID
 		oldHead, err := resolveGitRef(gitDirF, rootBranchRef)
 		if err != nil {
 			return err
@@ -199,7 +315,7 @@ func (s *Service) CreateSnapshot(input CreateSnapshotInput, allowedScopes ...pro
 			oldHead = strings.Repeat("0", 40)
 		}
 
-		commitMsg := fmt.Sprintf("agw snapshot %s for %s", snapID, coll.Root.ID)
+		commitMsg := fmt.Sprintf("agw snapshot %s for %s", snapID, cfgRoot.ID)
 		commitSHA, err := createGitCommit(gitDirF, rootTreeSHA, oldHead, createdAt, commitMsg)
 		if err != nil {
 			return err
@@ -208,11 +324,11 @@ func (s *Service) CreateSnapshot(input CreateSnapshotInput, allowedScopes ...pro
 		snap := ConfigSnapshot{
 			SchemaVersion:         SchemaVersion,
 			ID:                    snapID,
-			Scope:                 coll.Root.Scope,
-			RootID:                coll.Root.ID,
-			RegistrationRevision:  coll.Root.RegistrationRevision,
+			Scope:                 cfgRoot.Scope,
+			RootID:                cfgRoot.ID,
+			RegistrationRevision:  cfgRoot.RegistrationRevision,
 			ImmutableCommitSHA:    commitSHA,
-			CapturePolicyRevision: fmt.Sprintf("reg:%d|scanner:%d", coll.Root.RegistrationRevision, redaction.DefaultScannerRevision),
+			CapturePolicyRevision: fmt.Sprintf("reg:%d|scanner:%d", cfgRoot.RegistrationRevision, redaction.DefaultScannerRevision),
 			CreatedAt:             createdAt,
 			Reason:                reason,
 			ManifestComplete:      manifestComplete,
@@ -227,7 +343,7 @@ func (s *Service) CreateSnapshot(input CreateSnapshotInput, allowedScopes ...pro
 			return err
 		}
 
-		snapRef := "refs/agw/snapshots/" + coll.Root.ID + "/" + snapID
+		snapRef := "refs/agw/snapshots/" + cfgRoot.ID + "/" + snapID
 		refUpdates := fmt.Sprintf("create %s %s\nupdate %s %s %s\n", snapRef, commitSHA, rootBranchRef, commitSHA, oldHead)
 		if _, updateErr := runSnapshotGit(gitDirF, strings.NewReader(refUpdates), nil, "update-ref", "--stdin"); updateErr != nil {
 			// Only remove pending manifest if we can confirm the ref did not land.
@@ -412,9 +528,9 @@ func (s *Service) ReadSnapshotBlob(rootID, snapshotID, relPath string, allowedSc
 	if !project.IsValidConfigRootID(rootID) || !IsValidSnapshotID(snapshotID) {
 		return nil, fmt.Errorf("%w: invalid root_id or snapshot_id", ErrInvalidInput)
 	}
-	cleanRel := path.Clean(strings.TrimPrefix(relPath, "./"))
-	if cleanRel == "." || cleanRel == ".." || cleanRel == "" || strings.HasPrefix(cleanRel, "../") || path.IsAbs(cleanRel) || !utf8.ValidString(cleanRel) {
-		return nil, fmt.Errorf("%w: invalid relative path %q", ErrInvalidInput, relPath)
+	cleanRel, err := configstudio.ValidateRelativeFileID(relPath)
+	if err != nil {
+		return nil, mapConfigStudioErr(err)
 	}
 
 	snaps, err := s.ListSnapshots(rootID, allowedScopes...)

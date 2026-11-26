@@ -914,3 +914,153 @@ func TestConfigStudioSnapshotsHTTPFlow(t *testing.T) {
 		t.Fatalf("expected 200 with http-snap, got %d (%s)", wGet.Code, wGet.Body.String())
 	}
 }
+
+func TestConfigStudioRestorePreviewHTTPFlowAndNoDirectRestoreRoute(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(base, "kiro")
+	if err := os.MkdirAll(filepath.Join(rootDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(rootDir, "agents", "rule.md")
+	if err := os.WriteFile(target, []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"agents/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auth, _ := (security.Config{Port: 47821}).Validate()
+	srv, err := server.NewWithOptions(auth, "test", nil, nil, server.Options{Store: store, EnablePersonalReads: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create snapshot v1 first.
+	rSnap := httptest.NewRequest(http.MethodPost, "http://"+auth.ExpectedHost+"/api/v1/config-roots/"+cfg.ID+"/snapshots", strings.NewReader(`{"reason":"v1"}`))
+	rSnap.Host = auth.ExpectedHost
+	rSnap.Header.Set("Origin", auth.CanonicalOrigin)
+	rSnap.Header.Set("Sec-Fetch-Site", "same-origin")
+	rSnap.Header.Set("Content-Type", "application/json")
+	rSnap.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+	wSnap := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wSnap, rSnap)
+	if wSnap.Code != http.StatusCreated {
+		t.Fatalf("snapshot create = %d (%s)", wSnap.Code, wSnap.Body.String())
+	}
+	var snapResp struct {
+		Snapshot struct {
+			ID string `json:"id"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal(wSnap.Body.Bytes(), &snapResp); err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify file to v2, then request restore-preview over HTTP.
+	if err := os.WriteFile(target, []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rPrev := httptest.NewRequest(http.MethodPost, "http://"+auth.ExpectedHost+"/api/v1/config-roots/"+cfg.ID+"/restore-preview",
+		strings.NewReader(`{"file_id":"agents/rule.md","source_store":"private_configs_git","snapshot_id":"`+snapResp.Snapshot.ID+`"}`))
+	rPrev.Host = auth.ExpectedHost
+	rPrev.Header.Set("Origin", auth.CanonicalOrigin)
+	rPrev.Header.Set("Sec-Fetch-Site", "same-origin")
+	rPrev.Header.Set("Content-Type", "application/json")
+	rPrev.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+	wPrev := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wPrev, rPrev)
+	if wPrev.Code != http.StatusCreated || !strings.Contains(wPrev.Body.String(), `"rst_`) {
+		t.Fatalf("restore-preview = %d (%s)", wPrev.Code, wPrev.Body.String())
+	}
+
+	// Direct /restore HTTP endpoint must not exist (CLI-only).
+	rExec := httptest.NewRequest(http.MethodPost, "http://"+auth.ExpectedHost+"/api/v1/config-roots/"+cfg.ID+"/restore", strings.NewReader(`{}`))
+	rExec.Host = auth.ExpectedHost
+	rExec.Header.Set("Origin", auth.CanonicalOrigin)
+	rExec.Header.Set("Sec-Fetch-Site", "same-origin")
+	rExec.Header.Set("Content-Type", "application/json")
+	rExec.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+	wExec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wExec, rExec)
+	if wExec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on direct HTTP restore, got %d", wExec.Code)
+	}
+}
+
+func TestConfigStudioRestorePreviewHTTPErrorMapping(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(base, "kiro")
+	if err := os.MkdirAll(filepath.Join(rootDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "rule.md"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"agents/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, _ := (security.Config{Port: 47821}).Validate()
+	srv, err := server.NewWithOptions(auth, "test", nil, nil, server.Options{Store: store, EnablePersonalReads: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(method, body string) int {
+		r := httptest.NewRequest(method, "http://"+auth.ExpectedHost+"/api/v1/config-roots/"+cfg.ID+"/restore-preview", strings.NewReader(body))
+		r.Host = auth.ExpectedHost
+		r.Header.Set("Origin", auth.CanonicalOrigin)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := send(http.MethodGet, ""); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET restore-preview = %d, want 405", code)
+	}
+	if code := send(http.MethodPost, `{"file_id":"agents/rule.md","source_store":"private_configs_git","snapshot_id":"bad"}`); code != http.StatusBadRequest {
+		t.Fatalf("invalid snapshot_id = %d, want 400", code)
+	}
+	if code := send(http.MethodPost, `{"file_id":"agents/rule.md","source_store":"private_configs_git","snapshot_id":"snap_0123456789abcdef"}`); code != http.StatusNotFound {
+		t.Fatalf("unknown snapshot_id = %d, want 404", code)
+	}
+
+	closedSrv, err := server.NewWithOptions(auth, "test", nil, nil, server.Options{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rClosed := httptest.NewRequest(http.MethodPost, "http://"+auth.ExpectedHost+"/api/v1/config-roots/"+cfg.ID+"/restore-preview",
+		strings.NewReader(`{"file_id":"agents/rule.md","source_store":"private_configs_git","snapshot_id":"snap_0123456789abcdef"}`))
+	rClosed.Host = auth.ExpectedHost
+	rClosed.Header.Set("Origin", auth.CanonicalOrigin)
+	rClosed.Header.Set("Sec-Fetch-Site", "same-origin")
+	rClosed.Header.Set("Content-Type", "application/json")
+	rClosed.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+	wClosed := httptest.NewRecorder()
+	closedSrv.Handler().ServeHTTP(wClosed, rClosed)
+	if wClosed.Code != http.StatusForbidden {
+		t.Fatalf("disabled personal reads = %d, want 403", wClosed.Code)
+	}
+}

@@ -509,6 +509,14 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     const snapXSS = await page.evaluate(() => (window as { __snapxss?: unknown }).__snapxss);
     expect(snapXSS).toBeUndefined();
 
+    const restorePanel = page.getByTestId("config-restore-preview-panel");
+    await expect(restorePanel).toBeVisible();
+    await page.getByRole("button", { name: "Preview Restore" }).click();
+    const restoreRes = page.getByTestId("config-restore-preview-result");
+    await expect(restoreRes).toBeVisible();
+    await expect(restoreRes).toContainText("rst_");
+    await expect(restoreRes).toContainText("agw config restore --execute --preview-id");
+
     for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
       await page.setViewportSize(vp);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);

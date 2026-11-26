@@ -302,3 +302,40 @@ export async function createConfigRootSnapshot(rootID: string, reason: string): 
   const data = await readJSON<{ snapshot: ConfigSnapshot }>(res, "Snapshot create");
   return data.snapshot;
 }
+
+export interface RestorePreview {
+  schema_version: number;
+  preview_id: string;
+  scope: string;
+  root_id: string;
+  registration_revision: number;
+  file_id: string;
+  tool: string;
+  surface: string;
+  logical_path: string;
+  target_resolved_path: string;
+  source_store: string;
+  source_repo_or_root_id: string;
+  source_manifest_entry: string;
+  snapshot_commit_sha: string;
+  expected_current_sha256: string;
+  replacement_sha256: string;
+  has_diff: boolean;
+  diff: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export async function createRestorePreview(
+  rootID: string,
+  payload: { file_id: string; source_store: string; snapshot_id?: string; commit_sha?: string },
+): Promise<RestorePreview> {
+  const res = await fetch(`/api/v1/config-roots/${encodeURIComponent(rootID)}/restore-preview`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-AGW-Request": "1" },
+    body: JSON.stringify(payload),
+    cache: "no-store",
+  });
+  const data = await readJSON<{ restore_preview: RestorePreview }>(res, "Restore preview");
+  return data.restore_preview;
+}

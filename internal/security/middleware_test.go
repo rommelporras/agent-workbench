@@ -403,9 +403,10 @@ func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
 		"/api/v1/projects/{id}":        {http.MethodGet, http.MethodHead},
 		"/api/v1/config-roots":         {http.MethodGet, http.MethodHead},
 		"/api/v1/checkpoints/{id}/notes":  {http.MethodPut},
-		"/api/v1/config-roots/{id}/files":     {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/diff":      {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/snapshots": {http.MethodGet, http.MethodHead, http.MethodPost},
+		"/api/v1/config-roots/{id}/files":           {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/diff":            {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/snapshots":       {http.MethodGet, http.MethodHead, http.MethodPost},
+		"/api/v1/config-roots/{id}/restore-preview": {http.MethodPost},
 	}
 	handler := security.Wrap(auth, routes, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -429,6 +430,8 @@ func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
 		{"valid config-root snapshots get", http.MethodGet, "/api/v1/config-roots/cfg_0123456789abcdef/snapshots", http.StatusOK},
 		{"valid config-root snapshots post", http.MethodPost, "/api/v1/config-roots/cfg_0123456789abcdef/snapshots", http.StatusOK},
 		{"invalid config-root snapshots id", http.MethodPost, "/api/v1/config-roots/bad-cfg/snapshots", http.StatusNotFound},
+		{"valid config-root restore-preview post", http.MethodPost, "/api/v1/config-roots/cfg_0123456789abcdef/restore-preview", http.StatusOK},
+		{"config-root direct restore stays 404", http.MethodPost, "/api/v1/config-roots/cfg_0123456789abcdef/restore", http.StatusNotFound},
 		{"literal template config-root {id} rejected", http.MethodGet, "/api/v1/config-roots/{id}/files", http.StatusNotFound},
 		{"invalid config-root id rejected", http.MethodGet, "/api/v1/config-roots/bad-cfg/files", http.StatusNotFound},
 		{"POST projects disallowed", http.MethodPost, "/api/v1/projects", http.StatusMethodNotAllowed},

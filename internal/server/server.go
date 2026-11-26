@@ -50,6 +50,7 @@ type Server struct {
 	redactions   *redaction.Service
 	configStudio *configstudio.Service
 	snapshots    *snapshots.Service
+	restores     *configstudio.RestoreService
 	handler      http.Handler
 }
 
@@ -78,6 +79,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 	var rSvc *redaction.Service
 	var csSvc *configstudio.Service
 	var snapSvc *snapshots.Service
+	var restoreSvc *configstudio.RestoreService
 	if opts.Store != nil {
 		var err error
 		hSvc, err = handoff.NewService(opts.Store)
@@ -96,6 +98,10 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		if err != nil {
 			return nil, err
 		}
+		restoreSvc, err = configstudio.NewRestoreService(opts.Store, csSvc, snapSvc.AsRestoreSnapshotStore())
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	s := &Server{
@@ -109,6 +115,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		redactions:   rSvc,
 		configStudio: csSvc,
 		snapshots:    snapSvc,
+		restores:     restoreSvc,
 	}
 
 	mux := http.NewServeMux()
@@ -131,10 +138,11 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		"/api/v1/smoke":                      {http.MethodPost},
 		"/api/v1/projects":                   {http.MethodGet, http.MethodHead},
 		"/api/v1/projects/{id}":              {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots":               {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/files":    {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/diff":     {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/snapshots": {http.MethodGet, http.MethodHead, http.MethodPost},
+		"/api/v1/config-roots":                  {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/files":       {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/diff":        {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/snapshots":   {http.MethodGet, http.MethodHead, http.MethodPost},
+		"/api/v1/config-roots/{id}/restore-preview": {http.MethodPost},
 		"/api/v1/checkpoints":                {http.MethodPost},
 		"/api/v1/checkpoints/{id}/notes":     {http.MethodPut},
 		"/api/v1/handoffs":                   {http.MethodGet, http.MethodHead},
@@ -426,6 +434,29 @@ func (s *Server) handleConfigRootSubroute(w http.ResponseWriter, r *http.Request
 			return
 		}
 		writeJSON(w, r, http.StatusOK, map[string]any{"snapshots": snaps})
+	case strings.HasSuffix(rest, "/restore-preview"):
+		id := strings.TrimSuffix(rest, "/restore-preview")
+		var req struct {
+			FileID      string `json:"file_id"`
+			SourceStore string `json:"source_store"`
+			SnapshotID  string `json:"snapshot_id"`
+			CommitSHA   string `json:"commit_sha"`
+		}
+		if !decodeStrictJSON(w, r, maxSmokeBodyBytes, &req) {
+			return
+		}
+		preview, err := s.restores.CreateRestorePreview(configstudio.CreateRestorePreviewInput{
+			RootID:      id,
+			FileID:      req.FileID,
+			SourceStore: req.SourceStore,
+			SnapshotID:  req.SnapshotID,
+			CommitSHA:   req.CommitSHA,
+		}, scopes...)
+		if err != nil {
+			writeConfigStudioError(w, r, err)
+			return
+		}
+		writeJSON(w, r, http.StatusCreated, map[string]any{"restore_preview": preview})
 	default:
 		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
 	}
@@ -457,12 +488,16 @@ func writeConfigStudioError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, configstudio.ErrNotFound):
 		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
 	case errors.Is(err, configstudio.ErrPathEscape), errors.Is(err, configstudio.ErrExcluded),
-		errors.Is(err, configstudio.ErrUnsupportedFile), errors.Is(err, configstudio.ErrUnsupportedFS):
+		errors.Is(err, configstudio.ErrUnsupportedFile), errors.Is(err, configstudio.ErrUnsupportedFS),
+		errors.Is(err, configstudio.ErrRestoreIneligible), errors.Is(err, configstudio.ErrPolicyDenied):
 		writeJSON(w, r, http.StatusForbidden, map[string]string{"error": "access denied by config policy"})
-	case errors.Is(err, configstudio.ErrRootDrift):
-		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "config root drifted"})
+	case errors.Is(err, configstudio.ErrRootDrift), errors.Is(err, configstudio.ErrConflict),
+		errors.Is(err, configstudio.ErrPreviewExpired), errors.Is(err, configstudio.ErrPreviewConsumed):
+		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "config root drifted or conflict"})
 	case errors.Is(err, configstudio.ErrLimitExceeded):
 		writeJSON(w, r, http.StatusRequestEntityTooLarge, map[string]string{"error": "file exceeds size limit"})
+	case errors.Is(err, configstudio.ErrUnsupportedSchema):
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "schema unsupported"})
 	default:
 		writeStoreError(w, r, err)
 	}
@@ -738,6 +773,8 @@ func safeLogRoute(p string) string {
 		return "/api/v1/config-roots/{id}/diff"
 	case strings.HasPrefix(p, "/api/v1/config-roots/") && strings.HasSuffix(p, "/snapshots"):
 		return "/api/v1/config-roots/{id}/snapshots"
+	case strings.HasPrefix(p, "/api/v1/config-roots/") && strings.HasSuffix(p, "/restore-preview"):
+		return "/api/v1/config-roots/{id}/restore-preview"
 	case strings.HasPrefix(p, "/assets/"):
 		return "/assets/*"
 	default:
