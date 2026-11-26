@@ -1102,7 +1102,14 @@ func runSnapshotGitWithIO(gitDirF *os.File, stdin io.Reader, extraEnv []string, 
 	}
 	fullArgs = append(fullArgs, args...)
 
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		return nil, fmt.Errorf("locate git: %w", err)
+	}
+	shArgs := make([]string, 0, len(fullArgs)+4)
+	shArgs = append(shArgs, "-c", `umask 077 && exec "$@"`, "agw-git", gitPath)
+	shArgs = append(shArgs, fullArgs...)
+	cmd := exec.CommandContext(ctx, "/bin/sh", shArgs...)
 	cmd.Dir = "/"
 	cmd.ExtraFiles = []*os.File{gitDirF}
 	cmd.Stdin = stdin

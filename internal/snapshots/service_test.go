@@ -3,12 +3,14 @@ package snapshots
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/agent-workbench/agent-workbench/internal/configstudio"
 	"github.com/agent-workbench/agent-workbench/internal/project"
@@ -703,10 +705,27 @@ func TestSnapshotReconcileMissingHeadZeroPendingAndGitFsckAndCreationModes(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := createGitCommit(gitF, treeSHA, "", snap1.CreatedAt, "direct commit"); err != nil {
+	commitSHA, err := createGitCommit(gitF, treeSHA, "", snap1.CreatedAt, "direct commit")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := filepath.WalkDir(rawGitDir, func(p string, d os.DirEntry, walkErr error) error {
+	if _, err := runSnapshotGit(gitF, strings.NewReader(fmt.Sprintf("create refs/agw/test/snap1 %s\n", commitSHA)), nil, "update-ref", "--stdin"); err != nil {
+		t.Fatal(err)
+	}
+	assertPrivateTreeModes(t, rawGitDir)
+
+	// Remove configs.git/HEAD with ZERO pending manifests (only published snap1): ReconcileScope must return ErrConflict!
+	if err := os.Remove(filepath.Join(gitDir, "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReconcileScope(project.ScopePersonal); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict from ReconcileScope on populated store missing HEAD with 0 pending manifests, got %v", err)
+	}
+}
+
+func assertPrivateTreeModes(t *testing.T, root string) {
+	t.Helper()
+	if err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -725,12 +744,99 @@ func TestSnapshotReconcileMissingHeadZeroPendingAndGitFsckAndCreationModes(t *te
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
 
-	// Remove configs.git/HEAD with ZERO pending manifests (only published snap1): ReconcileScope must return ErrConflict!
-	if err := os.Remove(filepath.Join(gitDir, "HEAD")); err != nil {
+func TestSnapshotGitChildUmaskBeforeCreation(t *testing.T) {
+	oldUmask := syscall.Umask(0o022)
+	defer syscall.Umask(oldUmask)
+
+	base := t.TempDir()
+
+	// Part B: real git init and update-ref with core.sharedRepository=false (no post-creation chmod)
+	// must still create every directory as 0700 and every file as 0600 solely via child umask 0077.
+	realGitDir := filepath.Join(base, "real-git")
+	if err := os.MkdirAll(realGitDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.ReconcileScope(project.ScopePersonal); !errors.Is(err, ErrConflict) {
-		t.Fatalf("expected ErrConflict from ReconcileScope on populated store missing HEAD with 0 pending manifests, got %v", err)
+	realGitF, err := os.Open(realGitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realGitF.Close()
+
+	if _, err := runSnapshotGit(realGitF, nil, nil, "-c", "core.sharedRepository=false", "init", "--bare", "--initial-branch=main", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	blobSHA, err := writeGitBlobFromBytes(realGitF, []byte("umask-check\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	treeSHA, err := buildGitTree(realGitF, []treeLeaf{{relPath: "agents/test.md", mode: "100644", sha: blobSHA}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	commitSHA, err := createGitCommit(realGitF, treeSHA, "", now, "umask test commit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runSnapshotGit(realGitF, strings.NewReader(fmt.Sprintf("create refs/agw/umask-test/s1 %s\n", commitSHA)), nil, "-c", "core.sharedRepository=false", "update-ref", "--stdin"); err != nil {
+		t.Fatal(err)
+	}
+	assertPrivateTreeModes(t, realGitDir)
+
+	// Part A: intercept PATH git to verify child Umask is 0077 before any entry creation,
+	// without any chmod cleanup, while parent umask remains 0022.
+	binDir := filepath.Join(base, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	probeGitDir := filepath.Join(base, "probe-git")
+	if err := os.MkdirAll(probeGitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	probeGitF, err := os.Open(probeGitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probeGitF.Close()
+
+	fakeGit := filepath.Join(binDir, "git")
+	script := `#!/bin/sh
+set -eu
+grep '^Umask:' /proc/self/status
+mkdir /proc/self/fd/3/probe-dir
+: > /proc/self/fd/3/probe-dir/probe.lock
+`
+	if err := os.WriteFile(fakeGit, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	out, err := runSnapshotGit(probeGitF, nil, nil, "status")
+	if err != nil {
+		t.Fatalf("probe runSnapshotGit failed: %v", err)
+	}
+	if !strings.Contains(string(out), "Umask:\t0077") {
+		t.Fatalf("expected child /proc/self/status Umask:\\t0077, got %q", string(out))
+	}
+	dirInfo, err := os.Stat(filepath.Join(probeGitDir, "probe-dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("probe-dir perm = %04o, want 0700", perm)
+	}
+	fileInfo, err := os.Stat(filepath.Join(probeGitDir, "probe-dir", "probe.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("probe.lock perm = %04o, want 0600", perm)
+	}
+	curParentUmask := syscall.Umask(0o022)
+	syscall.Umask(curParentUmask)
+	if curParentUmask != 0o022 {
+		t.Fatalf("parent umask mutated to %04o, want 0022", curParentUmask)
 	}
 }
