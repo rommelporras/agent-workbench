@@ -29,6 +29,7 @@ function getFreePort(): Promise<number> {
 
 async function waitForHealthz(port: number, proc: ChildProcess, logChunks: string[]): Promise<void> {
   const deadline = Date.now() + 10_000;
+  let lastProbe = "none";
   while (Date.now() < deadline) {
     if (proc.exitCode !== null) {
       throw new Error(`agw exited early (${proc.exitCode}): ${logChunks.join("")}`);
@@ -44,6 +45,7 @@ async function waitForHealthz(port: number, proc: ChildProcess, logChunks: strin
         };
         const req = http.request(
           {
+            agent: false,
             host: "127.0.0.1",
             port,
             path: "/healthz",
@@ -51,24 +53,29 @@ async function waitForHealthz(port: number, proc: ChildProcess, logChunks: strin
             headers: { Host: `localhost:${port}` },
           },
           (res) => {
+            lastProbe = `status:${res.statusCode ?? "unknown"}`;
             res.resume();
             finish(res.statusCode === 200);
           },
         );
         req.setTimeout(1000, () => {
+          lastProbe = "timeout";
           req.destroy();
           finish(false);
         });
-        req.on("error", () => finish(false));
+        req.on("error", (err) => {
+          lastProbe = `error:${err.message}`;
+          finish(false);
+        });
         req.end();
       });
       if (ok) return;
-    } catch {
-      // retry
+    } catch (err) {
+      lastProbe = `throw:${err instanceof Error ? err.message : String(err)}`;
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  throw new Error(`agw did not become ready on port ${port}: ${logChunks.join("")}`);
+  throw new Error(`agw did not become ready on port ${port} (lastProbe=${lastProbe}): ${logChunks.join("")}`);
 }
 
 test.describe("Milestone 0 browser isolation against compiled embedded SPA", () => {

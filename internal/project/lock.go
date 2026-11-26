@@ -33,7 +33,7 @@ func (l *scopeLock) release() {
 		return
 	}
 	if l.lockFile != nil {
-		_ = syscall.Flock(int(l.lockFile.Fd()), syscall.LOCK_UN)
+		// Close without LOCK_UN so the kernel preserves flock across any still-live inherited child fds.
 		_ = l.lockFile.Close()
 		l.lockFile = nil
 	}

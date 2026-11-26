@@ -322,10 +322,10 @@ rm -f "$in_fifo" "$out_file"
 mkfifo -m 0600 "$in_fifo"
 %q "$@" < "$in_fifo" > "$out_file" 2>&1 &
 git_pid=$!
-exec 4>"$in_fifo"
-printf 'start\n' >&4
-cat >&4
-printf 'prepare\n' >&4
+exec 9>"$in_fifo"
+printf 'start\n' >&9
+cat >&9
+printf 'prepare\n' >&9
 i=0
 while [ "$i" -lt 200 ]; do
   if grep -q 'prepare: ok' "$out_file" 2>/dev/null; then
@@ -486,4 +486,257 @@ sleep 30
 	if err := os.WriteFile(headPath, headBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestParentOnlyCrashPreservesScopeLockThroughGitPublication(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	cfgDir := filepath.Join(base, "cfg")
+	if err := os.MkdirAll(filepath.Join(cfgDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rulePath := filepath.Join(cfgDir, "agents", "rule.md")
+	if err := os.WriteFile(rulePath, []byte("# v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfgRoot struct {
+		ID string `json:"id"`
+	}
+	mustUnmarshalJSON(t, runAGWMust(t, stateDir, "config", "add", "--scope", "personal", "--tool", "kiro-cli", "--path", cfgDir, "--include-glob", "**", "--json"), &cfgRoot)
+	var snap1 struct {
+		ID string `json:"id"`
+	}
+	mustUnmarshalJSON(t, runAGWMust(t, stateDir, "config", "snapshot", "--id", cfgRoot.ID, "--reason", "baseline", "--json"), &snap1)
+
+	if err := os.WriteFile(rulePath, []byte("# v2-orphan-commit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("locate git: %v", err)
+	}
+	wrapDir := filepath.Join(base, "git-wrap")
+	waitDir := filepath.Join(base, "git-wait")
+	if err := os.MkdirAll(wrapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(waitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(waitDir, "git.pid")
+	commitTrigger := filepath.Join(waitDir, "commit.go")
+	wrapScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+is_update_ref=0
+for arg in "$@"; do
+  if [ "$arg" = "update-ref" ]; then
+    is_update_ref=1
+    break
+  fi
+done
+if [ "$is_update_ref" -eq 0 ]; then
+  exec %q "$@"
+fi
+in_fifo=%q
+out_file=%q
+rm -f "$in_fifo" "$out_file"
+mkfifo -m 0600 "$in_fifo"
+%q "$@" < "$in_fifo" > "$out_file" 2>&1 &
+git_pid=$!
+exec 4>&- 2>/dev/null || true
+exec 9>"$in_fifo"
+printf 'start\n' >&9
+cat >&9
+printf 'prepare\n' >&9
+i=0
+while [ "$i" -lt 200 ]; do
+  if grep -q 'prepare: ok' "$out_file" 2>/dev/null; then
+    break
+  fi
+  sleep 0.01
+  i=$((i + 1))
+done
+printf '%%s\n' "$git_pid" > %q
+mv %q %q
+j=0
+while [ "$j" -lt 1000 ]; do
+  if [ -e %q ]; then
+    break
+  fi
+  sleep 0.01
+  j=$((j + 1))
+done
+printf 'commit\n' >&9
+exec 9>&-
+wait "$git_pid"
+`, realGit, filepath.Join(waitDir, "git.in"), filepath.Join(waitDir, "git.out"), realGit, pidFile+".tmp", pidFile+".tmp", pidFile, commitTrigger)
+	if err := os.WriteFile(filepath.Join(wrapDir, "git"), []byte(wrapScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gitDir := filepath.Join(stateDir, "personal", "snapshots", "configs.git")
+	manifestDir := filepath.Join(stateDir, "personal", "snapshots", "manifests", cfgRoot.ID)
+	findLockFiles := func() []string {
+		var locks []string
+		_ = filepath.WalkDir(filepath.Join(gitDir, "refs"), func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".lock") {
+				locks = append(locks, p)
+			}
+			return nil
+		})
+		return locks
+	}
+	findPendingManifests := func() []string {
+		ents, err := os.ReadDir(manifestDir)
+		if err != nil {
+			return nil
+		}
+		var out []string
+		for _, ent := range ents {
+			if strings.HasPrefix(ent.Name(), ".pending-") && strings.HasSuffix(ent.Name(), ".json") {
+				out = append(out, filepath.Join(manifestDir, ent.Name()))
+			}
+		}
+		return out
+	}
+
+	// Start snapshot #1 with update-ref wrapper; wait until real git child is paused at prepare: ok.
+	cmd1 := exec.Command(agwBinPath, "config", "snapshot", "--id", cfgRoot.ID, "--reason", "parent-killed", "--json")
+	cmd1.Env = append(os.Environ(),
+		"AGW_STATE_DIR="+stateDir,
+		"PATH="+wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+	cmd1.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	cmd1Done := make(chan error, 1)
+	go func() {
+		cmd1Done <- cmd1.Wait()
+	}()
+
+	var gitPID int
+	var lockFiles []string
+	var pendingFiles []string
+	syncDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(syncDeadline) {
+		select {
+		case waitErr := <-cmd1Done:
+			t.Fatalf("agw #1 exited before pausing update-ref (%v)", waitErr)
+		default:
+		}
+		if rawPID, err := os.ReadFile(pidFile); err == nil {
+			if parsed, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); convErr == nil && parsed > 0 {
+				lockFiles = findLockFiles()
+				pendingFiles = findPendingManifests()
+				if len(lockFiles) > 0 && len(pendingFiles) > 0 {
+					gitPID = parsed
+					break
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gitPID == 0 || len(lockFiles) == 0 || len(pendingFiles) == 0 {
+		if cmd1.Process != nil {
+			_ = syscall.Kill(-cmd1.Process.Pid, syscall.SIGKILL)
+		}
+		<-cmd1Done
+		t.Fatalf("failed to synchronize parent-only crash window (gitPID=%d, locks=%v, pending=%v)", gitPID, lockFiles, pendingFiles)
+	}
+	defer func() {
+		if gitPID > 0 {
+			_ = syscall.Kill(gitPID, syscall.SIGKILL)
+		}
+	}()
+
+	// Kill ONLY agw #1's process group, leaving the real git update-ref child alive in its own process group.
+	_ = syscall.Kill(-cmd1.Process.Pid, syscall.SIGKILL)
+	waitErr1 := <-cmd1Done
+	var exitErr1 *exec.ExitError
+	if !errors.As(waitErr1, &exitErr1) {
+		t.Fatalf("expected agw #1 to exit by signal, got %v", waitErr1)
+	}
+	if ws, ok := exitErr1.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("expected SIGKILL on agw #1, got %v", exitErr1.Sys())
+	}
+	if err := syscall.Kill(gitPID, 0); err != nil {
+		t.Fatalf("expected orphaned git child %d to remain alive after agw #1 exited: %v", gitPID, err)
+	}
+
+	// Launch concurrent retry agw #2 while orphaned git child is still holding prepare: ok.
+	if err := os.WriteFile(rulePath, []byte("# v3-retry\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.Command(agwBinPath, "config", "snapshot", "--id", cfgRoot.ID, "--reason", "concurrent-retry", "--json")
+	cmd2.Env = append(os.Environ(), "AGW_STATE_DIR="+stateDir)
+	var out2, err2 safeBuffer
+	cmd2.Stdout = &out2
+	cmd2.Stderr = &err2
+	if err := cmd2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	cmd2Done := make(chan error, 1)
+	go func() {
+		cmd2Done <- cmd2.Wait()
+	}()
+
+	// Retry MUST stay blocked on scope lock while orphaned git child is still live, leaving live .lock & .pending intact.
+	select {
+	case err := <-cmd2Done:
+		_ = os.WriteFile(commitTrigger, []byte("go\n"), 0o600)
+		t.Fatalf("retry agw #2 finished prematurely while orphaned git child %d was still alive (err=%v, out=%s, errOut=%s)", gitPID, err, out2.String(), err2.String())
+	case <-time.After(300 * time.Millisecond):
+	}
+	if len(findLockFiles()) == 0 {
+		_ = os.WriteFile(commitTrigger, []byte("go\n"), 0o600)
+		<-cmd2Done
+		t.Fatalf("concurrent retry deleted live .lock files while orphaned git child %d was still active", gitPID)
+	}
+	if len(findPendingManifests()) == 0 {
+		_ = os.WriteFile(commitTrigger, []byte("go\n"), 0o600)
+		<-cmd2Done
+		t.Fatalf("concurrent retry deleted .pending manifest while orphaned git child %d was still active", gitPID)
+	}
+
+	// Let orphaned git child finish committing and exit; agw #2 should then acquire the lock, roll forward, and succeed.
+	if err := os.WriteFile(commitTrigger, []byte("go\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-cmd2Done:
+		if err != nil {
+			t.Fatalf("retry agw #2 failed after orphaned git child finished: %v\nstdout:\n%s\nstderr:\n%s", err, out2.String(), err2.String())
+		}
+	case <-time.After(10 * time.Second):
+		if cmd2.Process != nil {
+			_ = cmd2.Process.Kill()
+		}
+		<-cmd2Done
+		t.Fatalf("retry agw #2 deadlocked after orphaned git child exited")
+	}
+	gitPID = 0
+
+	if remLocks := findLockFiles(); len(remLocks) != 0 {
+		t.Fatalf("unexpected leftover lock files after completion: %v", remLocks)
+	}
+	if remPending := findPendingManifests(); len(remPending) != 0 {
+		t.Fatalf("unexpected leftover pending manifests after completion: %v", remPending)
+	}
+
+	var listed struct {
+		Snapshots []struct {
+			ID     string `json:"id"`
+			Reason string `json:"reason"`
+		} `json:"snapshots"`
+	}
+	mustUnmarshalJSON(t, runAGWMust(t, stateDir, "config", "snapshot", "--id", cfgRoot.ID, "--list", "--json"), &listed)
+	if len(listed.Snapshots) != 3 {
+		t.Fatalf("expected 3 snapshots (baseline, parent-killed rolled forward, concurrent-retry), got %d: %+v", len(listed.Snapshots), listed.Snapshots)
+	}
+
+	assertPrivateTreeModes(t, gitDir)
+	runGitFsckStrict(t, gitDir)
 }

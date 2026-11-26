@@ -968,3 +968,49 @@ func TestSnapshotReconcileClearsStaleRefLocksAndRejectsSpecialFiles(t *testing.T
 	}
 	_ = snap2
 }
+
+func TestSnapshotWriteLockInheritedByGitChild(t *testing.T) {
+	base, store, _, _ := setupSnapshotTest(t, "ext4")
+	binDir := filepath.Join(base, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeGit := filepath.Join(binDir, "git")
+	script := `#!/bin/sh
+set -eu
+test -e /proc/self/fd/4
+ls -l /proc/self/fd/4
+`
+	if err := os.WriteFile(fakeGit, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	err := store.WithScopeWriteLockFD(project.ScopePersonal, func(scopeDir, lockFile *os.File) error {
+		if lockFile == nil {
+			t.Fatal("expected non-nil lockFile from WithScopeWriteLockFD")
+		}
+		snapsDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "snapshots")
+		if err != nil {
+			return err
+		}
+		defer snapsDir.Close()
+		gitDirF, err := project.EnsurePrivateDirAt(int(snapsDir.Fd()), "configs.git")
+		if err != nil {
+			return err
+		}
+		defer gitDirF.Close()
+
+		out, err := runSnapshotGitLocked(gitDirF, lockFile, nil, nil, "status")
+		if err != nil {
+			return fmt.Errorf("runSnapshotGitLocked failed: %w", err)
+		}
+		if !strings.Contains(string(out), "/personal/.lock") {
+			return fmt.Errorf("expected /proc/self/fd/4 -> /personal/.lock, got %q", string(out))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

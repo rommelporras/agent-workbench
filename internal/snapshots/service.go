@@ -244,7 +244,7 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 	createdAt := time.Now().UTC()
 	var published ConfigSnapshot
 
-	lockErr := s.store.WithScopeWriteLock(cfgRoot.Scope, func(scopeDir *os.File) error {
+	lockErr := s.store.WithScopeWriteLockFD(cfgRoot.Scope, func(scopeDir, lockFile *os.File) error {
 		snapshotsDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "snapshots")
 		if err != nil {
 			return err
@@ -269,7 +269,7 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 		}
 		defer rootManifestDir.Close()
 
-		if err := reconcileScopeLocked(cfgRoot.Scope, gitDirF, manifestsDir); err != nil {
+		if err := reconcileScopeLocked(cfgRoot.Scope, gitDirF, lockFile, manifestsDir); err != nil {
 			return err
 		}
 
@@ -283,7 +283,7 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 			return fmt.Errorf("%w: config root registration changed during snapshot", ErrConflict)
 		}
 
-		if err := ensureBareGitRepo(gitDirF); err != nil {
+		if err := ensureBareGitRepo(gitDirF, lockFile); err != nil {
 			return err
 		}
 		// Always normalize permissions inside configs.git even if a later step returns an error.
@@ -321,7 +321,7 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 		}
 
 		rootBranchRef := "refs/heads/roots/" + cfgRoot.ID
-		oldHead, err := resolveGitRef(gitDirF, rootBranchRef)
+		oldHead, err := resolveGitRef(gitDirF, lockFile, rootBranchRef)
 		if err != nil {
 			return err
 		}
@@ -359,10 +359,10 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 
 		snapRef := "refs/agw/snapshots/" + cfgRoot.ID + "/" + snapID
 		refUpdates := fmt.Sprintf("create %s %s\nupdate %s %s %s\n", snapRef, commitSHA, rootBranchRef, commitSHA, oldHead)
-		if _, updateErr := runSnapshotGit(gitDirF, strings.NewReader(refUpdates), nil, "update-ref", "--stdin"); updateErr != nil {
+		if _, updateErr := runSnapshotGitLocked(gitDirF, lockFile, strings.NewReader(refUpdates), nil, "update-ref", "--stdin"); updateErr != nil {
 			_ = cleanStaleGitRefLocksAt(gitDirF)
 			// Only remove pending manifest if we can confirm the ref did not land.
-			if resolved, checkErr := resolveGitRef(gitDirF, snapRef); checkErr == nil && resolved == "" {
+			if resolved, checkErr := resolveGitRef(gitDirF, lockFile, snapRef); checkErr == nil && resolved == "" {
 				_ = syscall.Unlinkat(int(rootManifestDir.Fd()), pendingName)
 				_ = rootManifestDir.Sync()
 			}
@@ -401,7 +401,7 @@ func (s *Service) ReconcileScope(scope project.Scope) error {
 	if !project.ValidScope(scope) {
 		return fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
 	}
-	return s.store.WithScopeWriteLock(scope, func(scopeDir *os.File) error {
+	return s.store.WithScopeWriteLockFD(scope, func(scopeDir, lockFile *os.File) error {
 		snapshotsDir, ok, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), "snapshots")
 		if err != nil || !ok {
 			return err
@@ -430,7 +430,7 @@ func (s *Service) ReconcileScope(scope project.Scope) error {
 		}
 		defer manifestsDir.Close()
 
-		return reconcileScopeLocked(scope, gitDirF, manifestsDir)
+		return reconcileScopeLocked(scope, gitDirF, lockFile, manifestsDir)
 	})
 }
 
@@ -498,7 +498,7 @@ func (s *Service) ListSnapshots(rootID string, allowedScopes ...project.Scope) (
 				if !gitOK {
 					return fmt.Errorf("%w: configs.git missing for published snapshot %s", ErrConflict, snap.ID)
 				}
-				resolved, err := resolveGitRef(gitDirF, "refs/agw/snapshots/"+cfgRoot.ID+"/"+snap.ID)
+				resolved, err := resolveGitRef(gitDirF, nil, "refs/agw/snapshots/"+cfgRoot.ID+"/"+snap.ID)
 				if err != nil {
 					return err
 				}
@@ -520,7 +520,7 @@ func (s *Service) ListSnapshots(rootID string, allowedScopes ...project.Scope) (
 				if !gitOK {
 					continue
 				}
-				resolved, err := resolveGitRef(gitDirF, "refs/agw/snapshots/"+cfgRoot.ID+"/"+snap.ID)
+				resolved, err := resolveGitRef(gitDirF, nil, "refs/agw/snapshots/"+cfgRoot.ID+"/"+snap.ID)
 				if err != nil {
 					return err
 				}
@@ -637,7 +637,7 @@ func (s *Service) readSnapshotBlob(rootID, snapshotID, expectedCommitSHA, relPat
 		if expectedCommitSHA != "" && target.ImmutableCommitSHA != expectedCommitSHA {
 			return fmt.Errorf("%w: snapshot %s commit %s != expected %s", ErrConflict, target.ID, target.ImmutableCommitSHA, expectedCommitSHA)
 		}
-		resolved, err := resolveGitRef(gitDirF, "refs/agw/snapshots/"+cfgRoot.ID+"/"+target.ID)
+		resolved, err := resolveGitRef(gitDirF, nil, "refs/agw/snapshots/"+cfgRoot.ID+"/"+target.ID)
 		if err != nil {
 			return err
 		}
@@ -691,7 +691,7 @@ func (s *Service) lookupConfigRoot(rootID string, allowedScopes ...project.Scope
 	return project.ConfigRoot{}, fmt.Errorf("%w: config root %s not found", ErrNotFound, rootID)
 }
 
-func reconcileScopeLocked(scope project.Scope, gitDirF *os.File, manifestsDir *os.File) error {
+func reconcileScopeLocked(scope project.Scope, gitDirF, lockFile, manifestsDir *os.File) error {
 	empty, err := validateConfigsGitHead(gitDirF)
 	if err != nil {
 		return err
@@ -742,7 +742,7 @@ func reconcileScopeLocked(scope project.Scope, gitDirF *os.File, manifestsDir *o
 				return fmt.Errorf("%w: pending manifest %s root/scope mismatch", ErrConflict, name)
 			}
 			ref := "refs/agw/snapshots/" + snap.RootID + "/" + snap.ID
-			resolved, err := resolveGitRef(gitDirF, ref)
+			resolved, err := resolveGitRef(gitDirF, lockFile, ref)
 			if err != nil {
 				_ = rootDirF.Close()
 				return err
@@ -872,7 +872,7 @@ func validateConfigsGitHead(gitDirF *os.File) (bool, error) {
 	return true, nil
 }
 
-func ensureBareGitRepo(gitDirF *os.File) error {
+func ensureBareGitRepo(gitDirF, lockFile *os.File) error {
 	empty, err := validateConfigsGitHead(gitDirF)
 	if err != nil {
 		return err
@@ -883,7 +883,7 @@ func ensureBareGitRepo(gitDirF *os.File) error {
 	defer func() {
 		_, _ = reconcileErrOrTighten(gitDirF)
 	}()
-	if _, err := runSnapshotGit(gitDirF, nil, nil, "init", "--bare", "--initial-branch=main", "--shared=0600", "--template="); err != nil {
+	if _, err := runSnapshotGitLocked(gitDirF, lockFile, nil, nil, "init", "--bare", "--initial-branch=main", "--shared=0600", "--template="); err != nil {
 		return err
 	}
 	return tightenPrivateTreeAt(gitDirF)
@@ -1202,7 +1202,7 @@ func buildGitTree(gitDirF *os.File, leaves []treeLeaf) (string, error) {
 	return writeLooseGitObjectAt(gitDirF, "tree", buf.Bytes())
 }
 
-func resolveGitRef(gitDirF *os.File, ref string) (string, error) {
+func resolveGitRef(gitDirF, lockFile *os.File, ref string) (string, error) {
 	empty, err := validateConfigsGitHead(gitDirF)
 	if err != nil {
 		return "", err
@@ -1211,7 +1211,7 @@ func resolveGitRef(gitDirF *os.File, ref string) (string, error) {
 		return "", nil
 	}
 
-	out, err := runSnapshotGit(gitDirF, nil, nil, "rev-parse", "--verify", "--quiet", ref)
+	out, err := runSnapshotGitLocked(gitDirF, lockFile, nil, nil, "rev-parse", "--verify", "--quiet", ref)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
@@ -1237,10 +1237,14 @@ func createGitCommit(gitDirF *os.File, treeSHA, parentSHA string, createdAt time
 }
 
 func runSnapshotGit(gitDirF *os.File, stdin io.Reader, extraEnv []string, args ...string) ([]byte, error) {
-	return runSnapshotGitWithIO(gitDirF, stdin, extraEnv, 64<<10, args...)
+	return runSnapshotGitWithIO(gitDirF, nil, stdin, extraEnv, 64<<10, args...)
 }
 
-func runSnapshotGitWithIO(gitDirF *os.File, stdin io.Reader, extraEnv []string, maxOutBytes int, args ...string) ([]byte, error) {
+func runSnapshotGitLocked(gitDirF, lockFile *os.File, stdin io.Reader, extraEnv []string, args ...string) ([]byte, error) {
+	return runSnapshotGitWithIO(gitDirF, lockFile, stdin, extraEnv, 64<<10, args...)
+}
+
+func runSnapshotGitWithIO(gitDirF, lockFile *os.File, stdin io.Reader, extraEnv []string, maxOutBytes int, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), snapshotGitTimeout)
 	defer cancel()
 
@@ -1266,7 +1270,12 @@ func runSnapshotGitWithIO(gitDirF *os.File, stdin io.Reader, extraEnv []string, 
 	shArgs = append(shArgs, fullArgs...)
 	cmd := exec.CommandContext(ctx, "/bin/sh", shArgs...)
 	cmd.Dir = "/"
-	cmd.ExtraFiles = []*os.File{gitDirF}
+	extraFiles := []*os.File{gitDirF}
+	if lockFile != nil {
+		// Pass the locked .lock open file description on fd 4 so the kernel preserves LOCK_EX until child exit.
+		extraFiles = append(extraFiles, lockFile)
+	}
+	cmd.ExtraFiles = extraFiles
 	cmd.Stdin = stdin
 	cmd.Env = append(sanitizedSnapshotGitEnv(), extraEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -1291,7 +1300,7 @@ func runSnapshotGitWithIO(gitDirF *os.File, stdin io.Reader, extraEnv []string, 
 }
 
 func runSnapshotGitBounded(gitDirF *os.File, maxOutBytes int, args ...string) ([]byte, error) {
-	return runSnapshotGitWithIO(gitDirF, nil, nil, maxOutBytes, args...)
+	return runSnapshotGitWithIO(gitDirF, nil, nil, nil, maxOutBytes, args...)
 }
 
 type limitedWriter struct {
