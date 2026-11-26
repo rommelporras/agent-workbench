@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
@@ -241,11 +240,14 @@ func mapSnapshotErrToConfigStudio(err error) error {
 }
 
 func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstudio.SnapshotCandidate, reason string, manifestComplete bool, warnings []string) (ConfigSnapshot, error) {
-	snapID := newSnapshotID()
+	snapID, err := project.NewOpaqueID("snap_")
+	if err != nil {
+		return ConfigSnapshot{}, err
+	}
 	createdAt := time.Now().UTC()
 	var published ConfigSnapshot
 
-	lockErr := s.store.WithScopeWriteLockFD(cfgRoot.Scope, func(scopeDir, lockFile *os.File) error {
+	lockErr := s.store.WithScopeWriteLockFD(cfgRoot.Scope, func(scopeDir, lockFile *os.File) (retErr error) {
 		snapshotsDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "snapshots")
 		if err != nil {
 			return err
@@ -287,9 +289,16 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 		if err := ensureBareGitRepo(gitDirF, lockFile); err != nil {
 			return err
 		}
-		// Always normalize permissions inside configs.git even if a later step returns an error.
+		// Always normalize permissions inside configs.git even if a later step returns an error,
+		// and propagate any normalization or symlink violation back to the caller.
 		defer func() {
-			_ = tightenPrivateTreeAt(gitDirF)
+			if tErr := tightenPrivateTreeAt(gitDirF); tErr != nil {
+				if retErr == nil {
+					retErr = tErr
+				} else if errors.Is(tErr, project.ErrInsecurePermissions) {
+					retErr = errors.Join(retErr, tErr)
+				}
+			}
 		}()
 
 		treeLeaves := make([]treeLeaf, 0, len(clean))
@@ -860,6 +869,9 @@ func validateConfigsGitHead(gitDirF *os.File) (bool, error) {
 		}
 		return false, nil
 	}
+	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) {
+		return false, fmt.Errorf("%w: unsafe configs.git HEAD (%v)", project.ErrInsecurePermissions, err)
+	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("check configs.git HEAD: %w", err)
 	}
@@ -921,7 +933,7 @@ func tightenPrivateTreeAt(dirF *os.File) error {
 		if ent.IsDir() {
 			subFD, openErr := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 			if openErr != nil {
-				if errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, syscall.ENOTDIR) {
+				if errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, syscall.ENOTDIR) || errors.Is(openErr, syscall.ENXIO) {
 					return fmt.Errorf("%w: %q in snapshot store must be a directory: %v", project.ErrInsecurePermissions, name, openErr)
 				}
 				return openErr
@@ -939,8 +951,8 @@ func tightenPrivateTreeAt(dirF *os.File) error {
 			if errors.Is(openErr, os.ErrNotExist) {
 				continue
 			}
-			if errors.Is(openErr, syscall.ELOOP) {
-				return fmt.Errorf("%w: symlink %q is not permitted in snapshot store", project.ErrInsecurePermissions, name)
+			if errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, syscall.ENXIO) {
+				return fmt.Errorf("%w: unsafe entry %q is not permitted in snapshot store: %v", project.ErrInsecurePermissions, name, openErr)
 			}
 			return openErr
 		}
@@ -1073,12 +1085,16 @@ func unlinkRegularLockAt(parentFD int, name string) (bool, error) {
 	return true, nil
 }
 
+// writeLooseGitObjectAt writes an unpacked Git loose object directly into configs.git/objects
+// using Git's required SHA-1 object format, verifying content integrity before reusing an existing
+// object file and enforcing 0600 permissions under the scope write lock.
 func writeLooseGitObjectAt(gitDirF *os.File, objType string, payload []byte) (string, error) {
 	header := fmt.Sprintf("%s %d\x00", objType, len(payload))
 	raw := make([]byte, 0, len(header)+len(payload))
 	raw = append(raw, header...)
 	raw = append(raw, payload...)
 
+	// SHA-1 is required here because Git loose object paths and pack/tree headers use SHA-1 object IDs.
 	sum := sha1.Sum(raw)
 	sha := hex.EncodeToString(sum[:])
 
@@ -1120,9 +1136,33 @@ func writeLooseGitObjectAt(gitDirF *os.File, objType string, payload []byte) (st
 			_ = existing.Close()
 			return "", fmt.Errorf("%w: loose object %s must be a regular file", project.ErrInsecurePermissions, sha)
 		}
-		_ = existing.Chmod(0o600)
-		_ = existing.Close()
+		const maxCompressedLooseObjectBytes = 64 * 1024 * 1024
+		if st.Size < 0 || st.Size > maxCompressedLooseObjectBytes {
+			_ = existing.Close()
+			return "", fmt.Errorf("%w: existing loose object %s exceeds bounded size", ErrConflict, sha)
+		}
+		zr, zErr := zlib.NewReader(io.LimitReader(existing, maxCompressedLooseObjectBytes+1))
+		if zErr != nil {
+			_ = existing.Close()
+			return "", fmt.Errorf("%w: existing loose object %s is corrupt: %v", ErrConflict, sha, zErr)
+		}
+		decoded, readErr := io.ReadAll(io.LimitReader(zr, int64(len(raw))+1))
+		closeZErr := zr.Close()
+		if readErr != nil || closeZErr != nil || !bytes.Equal(decoded, raw) {
+			_ = existing.Close()
+			return "", fmt.Errorf("%w: existing loose object %s content mismatch or corrupt", ErrConflict, sha)
+		}
+		if chmodErr := existing.Chmod(0o600); chmodErr != nil {
+			_ = existing.Close()
+			return "", fmt.Errorf("%w: chmod loose object %s: %v", project.ErrInsecurePermissions, sha, chmodErr)
+		}
+		if closeErr := existing.Close(); closeErr != nil {
+			return "", fmt.Errorf("close loose object %s: %w", sha, closeErr)
+		}
 		return sha, nil
+	}
+	if errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, syscall.ENXIO) {
+		return "", fmt.Errorf("%w: unsafe loose object %s: %v", project.ErrInsecurePermissions, sha, openErr)
 	}
 	if !errors.Is(openErr, os.ErrNotExist) {
 		return "", fmt.Errorf("check loose object %s: %w", sha, openErr)
@@ -1313,14 +1353,6 @@ func validateReason(raw string) (string, error) {
 		}
 	}
 	return trimmed, nil
-}
-
-func newSnapshotID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("snap_%016x", time.Now().UnixNano())
-	}
-	return "snap_" + hex.EncodeToString(b[:])
 }
 
 func mapConfigStudioErr(err error) error {

@@ -230,7 +230,7 @@ func TestSensitivePolicyBlockingApprovalInvalidationAndAtomicExport(t *testing.T
 		t.Fatalf("expected target agent mismatch error")
 	}
 	// Scanner revision bump -> ErrApprovalInvalid.
-	if _, err := redSvc.WithScannerRevision(2).ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID}); !errors.Is(err, ErrApprovalInvalid) {
+	if _, err := redSvc.WithScannerRevision(DefaultScannerRevision + 1).ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID}); !errors.Is(err, ErrApprovalInvalid) {
 		t.Fatalf("scanner revision drift err = %v, want ErrApprovalInvalid", err)
 	}
 	// Expired approval -> ErrApprovalInvalid.
@@ -703,6 +703,114 @@ func TestEmptyHistoricalHandoffClassificationFailsClosedInRedaction(t *testing.T
 	}
 	if tasksAfter.Tasks[0].ClassificationHistoryChecked || tasksAfter.Tasks[0].Classification != "" {
 		t.Fatalf("tasks.json mutated after fail-closed redaction preview: %+v", tasksAfter.Tasks[0])
+	}
+}
+
+func TestScannerRevision2RulesObservedTestsAndPriorApprovalInvalidation(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hofSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redSvc, err := NewService(store, hofSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Standalone 12-digit AWS account IDs redact only the digit span without matching Git SHAs or >12 digit numbers.
+	// Concatenated literals keep privacy-scan.sh clean on tracked test files.
+	acct1 := "123456" + "789012"
+	acct2 := "111122" + "223333"
+	acct3 := "444455" + "556666"
+	fakeSHA := "012345" + "678901abcdef9876543210987654321012"
+	longNum := "123456" + "7890123"
+	red := RedactText("acct-" + acct1 + " ids " + acct2 + "," + acct3 + " sha=" + fakeSHA + " long=" + longNum)
+	if !strings.Contains(red, "acct-[REDACTED:aws_account_id] ids [REDACTED:aws_account_id],[REDACTED:aws_account_id]") {
+		t.Fatalf("unexpected 12-digit redaction result: %q", red)
+	}
+	if !strings.Contains(red, "sha="+fakeSHA) {
+		t.Fatalf("Git SHA falsely redacted as aws_account_id: %q", red)
+	}
+	if !strings.Contains(red, "long="+longNum) {
+		t.Fatalf("13-digit number falsely redacted as aws_account_id: %q", red)
+	}
+
+	// 2. Quoted generic_secret_assignment catches secrets containing spaces and symbols.
+	quotedFindings := ScanText("notes", `password="p@ss word! #42" api_key='tok$n space 1'`)
+	if len(quotedFindings) != 2 || quotedFindings[0].RuleID != "generic_secret_assignment" || quotedFindings[1].RuleID != "generic_secret_assignment" {
+		t.Fatalf("expected 2 generic_secret_assignment findings, got %+v", quotedFindings)
+	}
+
+	// 3. ObservedTests[].CommandRef is scanned even under quick byte budget where Markdown omits ObservedTests.
+	fakeAWS := "AKIA" + "IOSFODNN7EXAMPLE"
+	hQuick := handoff.Handoff{
+		Mode: handoff.ModeQuick,
+		AdvisoryAgentNotes: handoff.AdvisoryNotes{
+			Objective: "verify observed test command_ref scan under tight budget",
+		},
+		MachineVerified: handoff.MachineVerifiedState{
+			RepoPath:             "/tmp/repo",
+			GitCommonDir:         "/tmp/repo/.git",
+			RegistrationRevision: 1,
+			DiffStat:             strings.Repeat("d", handoff.QuickMaxBytes),
+			ObservedTests: []handoff.ObservedTest{{
+				CommandRef: "AWS_ACCESS_KEY_ID=" + fakeAWS + " go test ./...",
+				Status:     "passed",
+			}},
+		},
+	}
+	_, payloadQuick, _ := BuildExportPayload(hQuick, "internal", "kiro-cli")
+	if strings.Contains(payloadQuick, fakeAWS) {
+		t.Fatalf("expected quick-budget markdown to omit ObservedTests secret, got %q", payloadQuick)
+	}
+	quickFindings := ScanArtifact(hQuick, payloadQuick)
+	foundCmdRef := false
+	for _, f := range quickFindings {
+		if f.Location == "machine_verified.observed_tests[0].command_ref" && f.RuleID == "aws_access_key" {
+			foundCmdRef = true
+			break
+		}
+	}
+	if !foundCmdRef {
+		t.Fatalf("expected ScanArtifact finding for ObservedTests[0].CommandRef under quick mode, got %+v", quickFindings)
+	}
+
+	// 4. Persisted scanner_revision=1 approval fails export under DefaultScannerRevision=2.
+	repo := initTestRepo(t, filepath.Join(base, "repo"))
+	proj, err := store.AddProject(project.AddProjectInput{
+		Scope: project.ScopeWork, Name: "rev-drift", RepoPath: repo,
+		AllowedAgents: []string{"kiro-cli"}, DefaultClassification: "internal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chk, err := hofSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: proj.ID, TaskRef: "REV-2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hof, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "REV-2", SourceCheckpointID: chk.ID,
+		SourceAgent: "kiro-cli", TargetAgent: "kiro-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repV1, err := redSvc.WithScannerRevision(1).PreviewRedaction(PreviewInput{HandoffID: hof.ID, DeliveryChannel: ChannelFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redSvc.WithScannerRevision(1).ApproveRedaction(ApproveInput{ReportID: repV1.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redSvc.ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: repV1.ID}); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("exporting rev=1 approval under rev=%d err = %v, want ErrApprovalInvalid", DefaultScannerRevision, err)
 	}
 }
 

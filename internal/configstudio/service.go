@@ -141,6 +141,14 @@ func (s *Service) inspectRegularRoot(cfgRoot project.ConfigRoot, out *RootInspec
 	snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, fileFSType)
 	nlink := statNlink(info)
 	own := classifyRegularFile(cfgRoot, fileID, cfgRoot.ExpectedResolvedPath, fileFSType, nlink, browseAllowed, gitTop, gitTracked, gitIgnored, gitErr != nil)
+	if cfgRoot.ExpectedKind == "symlink" && own.WritePolicy != PolicyBlocked {
+		logicalBase := filepath.Base(cfgRoot.LogicalPath)
+		if isGeneratedOrMutableFile(logicalBase) || isMutableSettingsFile(logicalBase) {
+			own.ConfigProvenance = ConfigGenerated
+			own.WritePolicy = PolicyReadOnly
+			own.UIBadge = BadgeSymlinkToMaterialized
+		}
+	}
 	if gitErr == nil {
 		out.RootOwnership.GitProvenance = own.GitProvenance
 	}
@@ -1146,7 +1154,7 @@ func isGeneratedOrMutableFile(relPath string) bool {
 
 func isMutableSettingsFile(relPath string) bool {
 	low := strings.ToLower(path.Base(relPath))
-	return low == "settings.json" || low == "settings.local.json" || low == "state.json"
+	return low == "settings.json" || low == "settings.local.json" || low == "state.json" || low == "cli.json"
 }
 
 // ValidateRelativeFileID validates a relative slash-separated file_id without normalizing traversal segments.

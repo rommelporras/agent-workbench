@@ -12,8 +12,8 @@ import (
 const (
 	// SchemaVersion is the Milestone 4 RedactionReport JSON schema version.
 	SchemaVersion = 1
-	// DefaultScannerRevision is the initial deterministic scanner ruleset revision.
-	DefaultScannerRevision = 1
+	// DefaultScannerRevision is the deterministic scanner ruleset revision.
+	DefaultScannerRevision = 2
 	// DefaultApprovalTTL bounds how long an export approval remains valid.
 	DefaultApprovalTTL = 15 * time.Minute
 

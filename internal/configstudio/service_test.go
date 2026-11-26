@@ -672,3 +672,61 @@ func TestLinkedWorktreeDiffUsesOpenedIndex(t *testing.T) {
 		t.Fatal("expected index replacement to invalidate the diff")
 	}
 }
+
+func TestCLISettingsJSONAlwaysReadOnlyOnRegularAndSymlinkRoots(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc = svc.WithStatFS(func(int) string { return "ext4" })
+
+	regularCLI := filepath.Join(base, "cli.json")
+	if err := os.WriteFile(regularCLI, []byte(`{"ok":true}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: regularCLI, IncludeGlobs: []string{"*"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	regInsp, err := svc.InspectRoot(regCfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if regInsp.RootOwnership.WritePolicy != PolicyReadOnly {
+		t.Fatalf("regular cli.json WritePolicy = %q, want %q", regInsp.RootOwnership.WritePolicy, PolicyReadOnly)
+	}
+
+	targetFile := filepath.Join(base, "custom-target.json")
+	if err := os.WriteFile(targetFile, []byte(`{"ok":true}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkCLI := filepath.Join(base, "alias-dir", "cli.json")
+	if err := os.MkdirAll(filepath.Dir(symlinkCLI), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetFile, symlinkCLI); err != nil {
+		t.Fatal(err)
+	}
+	symCfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: symlinkCLI, IncludeGlobs: []string{"*"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	symInsp, err := svc.InspectRoot(symCfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if symInsp.RootOwnership.WritePolicy != PolicyReadOnly || symInsp.RootOwnership.ConfigProvenance != ConfigGenerated || symInsp.RootOwnership.UIBadge != BadgeSymlinkToMaterialized {
+		t.Fatalf("symlink cli.json RootOwnership = %+v, want read_only/generated/symlink badge", symInsp.RootOwnership)
+	}
+}

@@ -109,10 +109,14 @@ func (rs *RestoreService) CreateRestorePreview(input CreateRestorePreviewInput, 
 		}
 	}
 
+	previewID, err := project.NewOpaqueID("rst_")
+	if err != nil {
+		return RestorePreview{}, err
+	}
 	now := rs.nowFn()
 	preview := RestorePreview{
 		SchemaVersion:         RestoreSchemaVersion,
-		PreviewID:             newRestorePreviewID(),
+		PreviewID:             previewID,
 		Scope:                 cfgRoot.Scope,
 		RootID:                cfgRoot.ID,
 		RegistrationRevision:  cfgRoot.RegistrationRevision,
@@ -829,12 +833,4 @@ func mapOpenTargetErr(err error) error {
 		return fmt.Errorf("%w: target path contains a symlink", ErrPathEscape)
 	}
 	return err
-}
-
-func newRestorePreviewID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("rst_%016x", time.Now().UnixNano())
-	}
-	return "rst_" + hex.EncodeToString(b[:])
 }

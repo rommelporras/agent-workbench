@@ -1014,3 +1014,91 @@ ls -l /proc/self/fd/4
 		t.Fatal(err)
 	}
 }
+
+func TestSnapshotHEADSymlinkCorruptLooseObjectAndTightenError(t *testing.T) {
+	base, store, _, svc := setupSnapshotTest(t, "ext4")
+	rootDir := filepath.Join(base, "root")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rulePath := filepath.Join(rootDir, "rule.md")
+	if err := os.WriteFile(rulePath, []byte("hello snapshot\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: rootDir, IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Seed a snapshot, then inject a symlink into configs.git via hook to verify tightenPrivateTreeAt error propagates.
+	if _, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "seed"}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	gitDir := filepath.Join(base, "state", "personal", "snapshots", "configs.git")
+
+	svc.beforeManifestPublishHook = func() error {
+		return os.Symlink("/etc/passwd", filepath.Join(gitDir, "badlink"))
+	}
+	if err := os.WriteFile(rulePath, []byte("hello snapshot v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "symlink-tighten"}, project.ScopePersonal)
+	svc.beforeManifestPublishHook = nil
+	if !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("CreateSnapshot with injected symlink err = %v, want ErrInsecurePermissions", err)
+	}
+	_ = os.Remove(filepath.Join(gitDir, "badlink"))
+
+	// 2. Corrupt existing loose object file for identical payload -> ErrConflict rather than silent reuse.
+	err = store.WithScopeWriteLockFD(project.ScopePersonal, func(scopeDir, _ *os.File) error {
+		snapsDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "snapshots")
+		if err != nil {
+			return err
+		}
+		defer snapsDir.Close()
+		gitDirF, err := project.EnsurePrivateDirAt(int(snapsDir.Fd()), "configs.git")
+		if err != nil {
+			return err
+		}
+		defer gitDirF.Close()
+		sha, err := writeLooseGitObjectAt(gitDirF, "blob", []byte("corrupt-check\n"))
+		if err != nil {
+			return err
+		}
+		targetObj := filepath.Join(gitDir, "objects", sha[:2], sha[2:])
+		if err := os.Chmod(targetObj, 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(targetObj, []byte("not-zlib"), 0o600); err != nil {
+			return err
+		}
+		if _, err := writeLooseGitObjectAt(gitDirF, "blob", []byte("corrupt-check\n")); !errors.Is(err, ErrConflict) {
+			return fmt.Errorf("expected ErrConflict on corrupt loose object, got %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. HEAD symlink triggers ErrInsecurePermissions (ELOOP).
+	headPath := filepath.Join(gitDir, "HEAD")
+	headBytes, err := os.ReadFile(headPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(headPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", headPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReconcileScope(project.ScopePersonal); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("ReconcileScope on HEAD symlink err = %v, want ErrInsecurePermissions", err)
+	}
+	_ = os.Remove(headPath)
+	_ = os.WriteFile(headPath, headBytes, 0o600)
+}

@@ -34,6 +34,11 @@ var defaultRules = []scanRule{
 		re:       regexp.MustCompile(`\barn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:[0-9]{12}:[^\s` + "`" + `"'<>]+`),
 	},
 	{
+		id:       "aws_account_id",
+		severity: "medium",
+		re:       regexp.MustCompile(`(?:^|[^0-9a-fA-F])([0-9]{12})(?:$|[^0-9a-fA-F])`),
+	},
+	{
 		id:       "github_token",
 		severity: "high",
 		re:       regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9_]{20,}\b`),
@@ -71,7 +76,7 @@ var defaultRules = []scanRule{
 	{
 		id:       "generic_secret_assignment",
 		severity: "medium",
-		re:       regexp.MustCompile(`(?i)\b(?:[a-z0-9_]*_)?(?:api[_-]?key|secret[_-]?key|secret_access_key|access[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret)\b\s*[:=]\s*["']?[A-Za-z0-9/+._=-]{8,}["']?`),
+		re:       regexp.MustCompile(`(?i)\b(?:[a-z0-9_]*_)?(?:api[_-]?key|secret[_-]?key|secret_access_key|access[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret)\b["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|[A-Za-z0-9/+._=!@#$%^*()-]{8,})`),
 	},
 }
 
@@ -135,23 +140,50 @@ type matchSpan struct {
 	severity string
 }
 
-// RedactText replaces every matched secret span in text with [REDACTED:<rule_id>].
-func RedactText(text string) string {
+func collectMatchSpans(text string, dedup bool) []matchSpan {
 	if text == "" {
-		return ""
+		return nil
 	}
 	var spans []matchSpan
+	var seen map[string]struct{}
+	if dedup {
+		seen = make(map[string]struct{})
+	}
 	for _, rule := range defaultRules {
-		for _, loc := range rule.re.FindAllStringIndex(text, -1) {
+		for offset := 0; offset <= len(text); {
+			loc := rule.re.FindStringSubmatchIndex(text[offset:])
+			if loc == nil {
+				break
+			}
+			// Rules with capture group 1 isolate the sensitive span from boundary characters.
+			startOff, endOff := loc[0], loc[1]
+			if len(loc) >= 4 && loc[2] >= 0 {
+				startOff, endOff = loc[2], loc[3]
+			}
+			start, end := offset+startOff, offset+endOff
+			if dedup {
+				key := fmt.Sprintf("%s|%d:%d", rule.id, start, end)
+				if _, ok := seen[key]; ok {
+					goto advance
+				}
+				seen[key] = struct{}{}
+			}
 			spans = append(spans, matchSpan{
-				start:  loc[0],
-				end:    loc[1],
-				ruleID: rule.id,
+				start:    start,
+				end:      end,
+				ruleID:   rule.id,
+				severity: rule.severity,
 			})
+		advance:
+			if end <= offset {
+				offset++
+			} else {
+				offset = end
+			}
 		}
 	}
 	if len(spans) == 0 {
-		return text
+		return nil
 	}
 	sort.Slice(spans, func(i, j int) bool {
 		if spans[i].start != spans[j].start {
@@ -159,6 +191,15 @@ func RedactText(text string) string {
 		}
 		return spans[i].end > spans[j].end
 	})
+	return spans
+}
+
+// RedactText replaces every matched secret span in text with [REDACTED:<rule_id>].
+func RedactText(text string) string {
+	spans := collectMatchSpans(text, false)
+	if len(spans) == 0 {
+		return text
+	}
 	var b strings.Builder
 	cursor := 0
 	for _, sp := range spans {
@@ -176,35 +217,10 @@ func RedactText(text string) string {
 // ScanText inspects a single named text field against defaultRules, returning
 // deterministic findings with zero raw secret context.
 func ScanText(location, text string) []RedactionFinding {
-	if text == "" {
-		return nil
-	}
-	var spans []matchSpan
-	seen := make(map[string]struct{})
-	for _, rule := range defaultRules {
-		for _, loc := range rule.re.FindAllStringIndex(text, -1) {
-			key := fmt.Sprintf("%s|%d:%d", rule.id, loc[0], loc[1])
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			spans = append(spans, matchSpan{
-				start:    loc[0],
-				end:      loc[1],
-				ruleID:   rule.id,
-				severity: rule.severity,
-			})
-		}
-	}
+	spans := collectMatchSpans(text, true)
 	if len(spans) == 0 {
 		return nil
 	}
-	sort.Slice(spans, func(i, j int) bool {
-		if spans[i].start != spans[j].start {
-			return spans[i].start < spans[j].start
-		}
-		return spans[i].end > spans[j].end
-	})
 	findings := make([]RedactionFinding, 0, len(spans))
 	for _, sp := range spans {
 		findings = append(findings, RedactionFinding{
@@ -235,6 +251,9 @@ func ScanArtifact(h handoff.Handoff, payload string) []RedactionFinding {
 	scanField("machine_verified.diff_stat", h.MachineVerified.DiffStat)
 	for i, cf := range h.MachineVerified.ChangedFiles {
 		scanField(fmt.Sprintf("machine_verified.changed_files[%d].path", i), cf.Path)
+	}
+	for i, ot := range h.MachineVerified.ObservedTests {
+		scanField(fmt.Sprintf("machine_verified.observed_tests[%d].command_ref", i), ot.CommandRef)
 	}
 	for i, w := range h.CaptureWarnings {
 		scanField(fmt.Sprintf("capture_warnings[%d]", i), w)
