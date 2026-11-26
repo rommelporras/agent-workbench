@@ -16,10 +16,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Public-repo privacy hygiene check
-        run: |
-          bash scripts/test-privacy-scan.sh
-          bash scripts/privacy-scan.sh
+      - name: Public-repo privacy & shell script checks
+        run: make test-privacy
 
       - uses: actions/setup-go@v5
         with:
@@ -40,8 +38,17 @@ jobs:
       - name: Build embedded binary
         run: make build
 
-      - name: Go vet and race tests
-        run: make vet test-go
+      - name: Go format, vet, and scrubbed-env race tests
+        run: |
+          make fmt-check vet
+          HOME=/nonexistent GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+            GOCACHE="${RUNNER_TEMP}/gocache" GOMODCACHE="$(go env GOMODCACHE)" GOTMPDIR="${RUNNER_TEMP}/gotmp" \
+            make test-go
+
+      - name: Go staticcheck and govulncheck
+        run: |
+          go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Install Playwright Chromium
         working-directory: web

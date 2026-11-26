@@ -439,12 +439,21 @@ sleep 30
 	}
 
 	gitDead := false
+	var lastProbeErr error
 	for i := 0; i < 50; i++ {
-		if err := syscall.Kill(gitPID, 0); errors.Is(err, syscall.ESRCH) {
+		dead, probeErr := isProcessDeadOrZombie(gitPID)
+		if probeErr != nil {
+			lastProbeErr = probeErr
+			break
+		}
+		if dead {
 			gitDead = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if lastProbeErr != nil {
+		t.Fatalf("probe git child %d termination: %v", gitPID, lastProbeErr)
 	}
 	if !gitDead {
 		t.Fatalf("git child %d remained alive after SIGKILL", gitPID)
@@ -486,6 +495,29 @@ sleep 30
 	if err := os.WriteFile(headPath, headBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func isProcessDeadOrZombie(pid int) (bool, error) {
+	if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		return true, nil
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}
+	statStr := string(raw)
+	idx := strings.LastIndexByte(statStr, ')')
+	if idx < 0 {
+		return false, fmt.Errorf("unexpected /proc/%d/stat format", pid)
+	}
+	rest := strings.TrimSpace(statStr[idx+1:])
+	if rest == "" {
+		return false, fmt.Errorf("missing state in /proc/%d/stat", pid)
+	}
+	return rest[0] == 'Z', nil
 }
 
 func TestParentOnlyCrashPreservesScopeLockThroughGitPublication(t *testing.T) {

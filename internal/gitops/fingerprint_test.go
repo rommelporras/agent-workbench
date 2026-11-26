@@ -18,7 +18,14 @@ func runGitEnv(t *testing.T, dir string, extraEnv []string, args ...string) stri
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), extraEnv...)
+	cmd.Env = append(append(os.Environ(),
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	), extraEnv...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
@@ -244,7 +251,7 @@ func TestUnbornDetachedAndConflictStages(t *testing.T) {
 
 	mergeCmd := exec.Command("git", "merge", "side")
 	mergeCmd.Dir = conflictRepo
-	mergeCmd.Env = append(os.Environ(), fixedEnv...)
+	mergeCmd.Env = append(append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"), fixedEnv...)
 	_ = mergeCmd.Run() // Expected conflict exit 1.
 
 	resConflict, err := Inspect(context.Background(), conflictRepo, DefaultLimits())
