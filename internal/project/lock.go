@@ -153,6 +153,49 @@ func OpenDirAtReadOnly(parentFD int, name string) (*os.File, bool, error) {
 	return f, true, nil
 }
 
+// EnsureTaskDirAt creates (if needed) and opens <topName>/<projectID>/<taskID> (0700) under an open scopeDir.
+func EnsureTaskDirAt(scopeDir *os.File, topName, projectID, taskID string) (*os.File, func(), error) {
+	topDir, err := EnsurePrivateDirAt(int(scopeDir.Fd()), topName)
+	if err != nil {
+		return nil, nil, err
+	}
+	projDir, err := EnsurePrivateDirAt(int(topDir.Fd()), projectID)
+	if err != nil {
+		_ = topDir.Close()
+		return nil, nil, err
+	}
+	taskDir, err := EnsurePrivateDirAt(int(projDir.Fd()), taskID)
+	if err != nil {
+		_ = projDir.Close()
+		_ = topDir.Close()
+		return nil, nil, err
+	}
+	return taskDir, func() {
+		_ = taskDir.Close()
+		_ = projDir.Close()
+		_ = topDir.Close()
+	}, nil
+}
+
+// OpenTaskDirAtReadOnly opens an existing 0700 <topName>/<projectID>/<taskID> directory under scopeDir without mutating disk.
+func OpenTaskDirAtReadOnly(scopeDir *os.File, topName, projectID, taskID string) (*os.File, bool, error) {
+	topDir, exists, err := OpenDirAtReadOnly(int(scopeDir.Fd()), topName)
+	if err != nil || !exists {
+		return nil, exists, err
+	}
+	defer topDir.Close()
+	projDir, exists, err := OpenDirAtReadOnly(int(topDir.Fd()), projectID)
+	if err != nil || !exists {
+		return nil, exists, err
+	}
+	defer projDir.Close()
+	taskDir, exists, err := OpenDirAtReadOnly(int(projDir.Fd()), taskID)
+	if err != nil || !exists {
+		return nil, exists, err
+	}
+	return taskDir, true, nil
+}
+
 func ensureAndOpenDirAt(parentFD int, name string) (*os.File, error) {
 	if err := syscall.Mkdirat(parentFD, name, uint32(dirPerm)); err != nil && !errors.Is(err, os.ErrExist) && !errors.Is(err, syscall.EEXIST) {
 		return nil, fmt.Errorf("mkdirat %s: %w", name, err)

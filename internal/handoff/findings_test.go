@@ -230,3 +230,46 @@ func writeFixtureJSON(t *testing.T, path string, value any) {
 		t.Fatal(err)
 	}
 }
+
+func TestEmptyHistoricalHandoffClassificationFailsClosedAndPreservesUncheckedMapping(t *testing.T) {
+	svc, _, proj, base := newFindingsEnv(t, project.ScopeWork, "internal")
+	ctx := context.Background()
+	chk, err := svc.CreateCheckpoint(ctx, CreateCheckpointInput{ProjectID: proj.ID, TaskRef: "EMPTY-HIST"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hof, err := svc.GenerateHandoffPreview(ctx, HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "EMPTY-HIST", SourceCheckpointID: chk.ID,
+		SourceAgent: "codex-cli", TargetAgent: "kiro-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scopeDir := filepath.Join(base, "state", "work")
+	hofFile := filepath.Join(scopeDir, "handoffs", proj.ID, hof.TaskID, hof.ID+".json")
+	var hRec map[string]any
+	readFixtureJSON(t, hofFile, &hRec)
+	hRec["classification"] = ""
+	writeFixtureJSON(t, hofFile, hRec)
+
+	tasksFile := filepath.Join(scopeDir, "registry", "tasks.json")
+	var tasks project.TaskStore
+	readFixtureJSON(t, tasksFile, &tasks)
+	tasks.Tasks[0].Classification = ""
+	tasks.Tasks[0].ClassificationHistoryChecked = false
+	writeFixtureJSON(t, tasksFile, tasks)
+
+	if _, err := svc.GenerateHandoffPreview(ctx, HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "EMPTY-HIST", SourceCheckpointID: chk.ID,
+		SourceAgent: "codex-cli", TargetAgent: "kiro-cli",
+	}); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("GenerateHandoffPreview on empty historical classification err = %v, want ErrUnsupportedSchema", err)
+	}
+
+	var tasksAfter project.TaskStore
+	readFixtureJSON(t, tasksFile, &tasksAfter)
+	if tasksAfter.Tasks[0].ClassificationHistoryChecked || tasksAfter.Tasks[0].Classification != "" {
+		t.Fatalf("tasks.json mutated after fail-closed rejection: %+v", tasksAfter.Tasks[0])
+	}
+}

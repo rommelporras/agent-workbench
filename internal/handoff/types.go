@@ -1,8 +1,6 @@
 package handoff
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -54,37 +52,12 @@ var validProvenance = []string{"user", "agent", "document"}
 
 // IsValidCheckpointID reports whether id matches chk_<16 lowercase hex chars>.
 func IsValidCheckpointID(id string) bool {
-	return hasHexPrefix(id, "chk_")
+	return project.IsValidOpaqueID(id, "chk_")
 }
 
 // IsValidHandoffID reports whether id matches hof_<16 lowercase hex chars>.
 func IsValidHandoffID(id string) bool {
-	return hasHexPrefix(id, "hof_")
-}
-
-func hasHexPrefix(id, prefix string) bool {
-	if !strings.HasPrefix(id, prefix) {
-		return false
-	}
-	rest := strings.TrimPrefix(id, prefix)
-	if len(rest) != 16 {
-		return false
-	}
-	for i := 0; i < len(rest); i++ {
-		c := rest[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
-func newOpaqueID(prefix string) (string, error) {
-	var raw [8]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("generate id: %w", err)
-	}
-	return prefix + hex.EncodeToString(raw[:]), nil
+	return project.IsValidOpaqueID(id, "hof_")
 }
 
 // ModeByteLimit returns the hard Markdown byte ceiling for a handoff mode.
@@ -101,30 +74,15 @@ func ModeByteLimit(mode string) (int, error) {
 	}
 }
 
-func classificationRank(c string) (int, error) {
-	switch c {
-	case "personal":
-		return 1, nil
-	case "general_development":
-		return 2, nil
-	case "internal":
-		return 3, nil
-	case "sensitive":
-		return 4, nil
-	default:
-		return 0, fmt.Errorf("%w: unsupported classification %q", ErrInvalidInput, c)
-	}
-}
-
 // EffectiveClassification enforces restrictive precedence (`sensitive` project default cannot be downgraded).
 func EffectiveClassification(scope project.Scope, projectDefault, requested string) (string, error) {
 	defNorm, err := project.ValidateClassification(scope, projectDefault)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrPolicyDenied, err)
 	}
-	defRank, err := classificationRank(defNorm)
-	if err != nil {
-		return "", err
+	defRank := project.ClassificationRank(defNorm)
+	if defRank == 0 {
+		return "", fmt.Errorf("%w: unsupported classification %q", ErrInvalidInput, defNorm)
 	}
 	reqTrim := strings.TrimSpace(requested)
 	if reqTrim == "" {
@@ -134,9 +92,9 @@ func EffectiveClassification(scope project.Scope, projectDefault, requested stri
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrPolicyDenied, err)
 	}
-	reqRank, err := classificationRank(reqNorm)
-	if err != nil {
-		return "", err
+	reqRank := project.ClassificationRank(reqNorm)
+	if reqRank == 0 {
+		return "", fmt.Errorf("%w: unsupported classification %q", ErrInvalidInput, reqNorm)
 	}
 	if reqRank < defRank {
 		return "", fmt.Errorf("%w: cannot downgrade project classification %q to %q", ErrPolicyDenied, defNorm, reqNorm)

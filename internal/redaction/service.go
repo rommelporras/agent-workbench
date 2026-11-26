@@ -1,8 +1,6 @@
 package redaction
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -19,10 +17,6 @@ import (
 const (
 	redactionsDirName = "redactions"
 	exportsDirName    = "exports"
-	handoffsDirName   = "handoffs"
-	checkpointsDir    = "checkpoints"
-	registryDirName   = "registry"
-	tasksFileName     = "tasks.json"
 )
 
 // Service orchestrates full-artifact redaction scanning, approval binding,
@@ -102,25 +96,25 @@ func (s *Service) PreviewRedaction(input PreviewInput, allowedScopes ...project.
 
 	var report RedactionReport
 	err = s.store.WithScopeWriteLock(hof.Scope, func(scopeDir *os.File) error {
-		curHof, err := readHandoffLocked(scopeDir, hof.Scope, hof.ProjectID, hof.TaskID, hof.ID)
+		curHof, err := s.handoffs.ReadHandoffInScopeLocked(scopeDir, hof.Scope, hof.ProjectID, hof.TaskID, hof.ID)
 		if err != nil {
-			return err
+			return mapHandoffErr(err)
 		}
 		proj, err := s.store.GetProjectInScopeLocked(scopeDir, curHof.Scope, curHof.ProjectID)
 		if err != nil {
 			return mapProjectErr(err)
 		}
-		taskMap, err := readTaskLocked(scopeDir, curHof.ProjectID, curHof.TaskID)
+		taskMap, err := s.store.GetTaskInScopeLocked(scopeDir, curHof.ProjectID, curHof.TaskID)
 		if err != nil {
-			return err
+			return mapProjectErr(err)
 		}
-		effectiveClass, err := s.reconcileEffectiveClassificationLocked(scopeDir, proj, taskMap, curHof)
+		effectiveClass, err := s.handoffs.ReconcileTaskClassificationFloorLocked(scopeDir, proj, taskMap, curHof.Classification)
 		if err != nil {
-			return err
+			return mapHandoffErr(err)
 		}
-		notesRev, evidenceRev, err := currentCheckpointNotesRevisionsLocked(scopeDir, curHof)
+		notesRev, evidenceRev, err := s.handoffs.CurrentCheckpointNotesRevisionsLocked(scopeDir, curHof)
 		if err != nil {
-			return err
+			return mapHandoffErr(err)
 		}
 		if err := validateHandoffNotesFreshness(curHof, notesRev, evidenceRev, ErrConflict); err != nil {
 			return err
@@ -134,7 +128,7 @@ func (s *Service) PreviewRedaction(input PreviewInput, allowedScopes ...project.
 		}
 		blockReasons := evaluateExportPolicy(proj, effectiveClass, targetAgent, channel)
 
-		redID, err := newOpaqueID("red_")
+		redID, err := project.NewOpaqueID("red_")
 		if err != nil {
 			return err
 		}
@@ -161,7 +155,7 @@ func (s *Service) PreviewRedaction(input PreviewInput, allowedScopes ...project.
 			CreatedAt:               s.now(),
 		}
 
-		taskDir, closeAll, err := ensureTaskStorageDir(scopeDir, redactionsDirName, curHof.ProjectID, curHof.TaskID)
+		taskDir, closeAll, err := project.EnsureTaskDirAt(scopeDir, redactionsDirName, curHof.ProjectID, curHof.TaskID)
 		if err != nil {
 			return err
 		}
@@ -187,9 +181,9 @@ func (s *Service) ApproveRedaction(input ApproveInput, allowedScopes ...project.
 
 	var updated RedactionReport
 	err = s.store.WithScopeWriteLock(existing.Scope, func(scopeDir *os.File) error {
-		taskDir, closeAll, err := ensureTaskStorageDir(scopeDir, redactionsDirName, existing.ProjectID, existing.TaskID)
+		taskDir, closeAll, err := project.EnsureTaskDirAt(scopeDir, redactionsDirName, existing.ProjectID, existing.TaskID)
 		if err != nil {
-			return err
+			return mapProjectErr(err)
 		}
 		defer closeAll()
 		cur, err := project.ReadJSONFileAt(taskDir, existing.ID+".json", RedactionReport{}, func(r RedactionReport) error {
@@ -201,9 +195,9 @@ func (s *Service) ApproveRedaction(input ApproveInput, allowedScopes ...project.
 		if cur.ID == "" {
 			return fmt.Errorf("%w: redaction report %s", ErrNotFound, existing.ID)
 		}
-		curHof, err := readHandoffLocked(scopeDir, cur.Scope, cur.ProjectID, cur.TaskID, cur.HandoffID)
+		curHof, err := s.handoffs.ReadHandoffInScopeLocked(scopeDir, cur.Scope, cur.ProjectID, cur.TaskID, cur.HandoffID)
 		if err != nil {
-			return err
+			return mapHandoffErr(err)
 		}
 		if _, _, _, err := s.verifyReportLiveStateLocked(scopeDir, cur, curHof, cur.TargetAgent, cur.DeliveryChannel); err != nil {
 			return err
@@ -251,11 +245,11 @@ func (s *Service) ExportHandoff(input ExportInput) (ExportResult, error) {
 
 	var result ExportResult
 	err = s.store.WithScopeWriteLock(hofMeta.Scope, func(scopeDir *os.File) error {
-		curHof, err := readHandoffLocked(scopeDir, hofMeta.Scope, hofMeta.ProjectID, hofMeta.TaskID, hofMeta.ID)
+		curHof, err := s.handoffs.ReadHandoffInScopeLocked(scopeDir, hofMeta.Scope, hofMeta.ProjectID, hofMeta.TaskID, hofMeta.ID)
 		if err != nil {
-			return err
+			return mapHandoffErr(err)
 		}
-		redDir, closeRed, err := ensureTaskStorageDir(scopeDir, redactionsDirName, curHof.ProjectID, curHof.TaskID)
+		redDir, closeRed, err := project.EnsureTaskDirAt(scopeDir, redactionsDirName, curHof.ProjectID, curHof.TaskID)
 		if err != nil {
 			return err
 		}
@@ -307,7 +301,7 @@ func (s *Service) ExportHandoff(input ExportInput) (ExportResult, error) {
 			return fmt.Errorf("%w: report %s approval expired at %s", ErrApprovalInvalid, report.ID, report.ApprovalExpiresAt.Format(time.RFC3339))
 		}
 
-		expID, err := newOpaqueID("exp_")
+		expID, err := project.NewOpaqueID("exp_")
 		if err != nil {
 			return err
 		}
@@ -325,7 +319,7 @@ func (s *Service) ExportHandoff(input ExportInput) (ExportResult, error) {
 
 		switch reqChannel {
 		case ChannelFile:
-			expDir, closeExp, err := ensureTaskStorageDir(scopeDir, exportsDirName, curHof.ProjectID, curHof.TaskID)
+			expDir, closeExp, err := project.EnsureTaskDirAt(scopeDir, exportsDirName, curHof.ProjectID, curHof.TaskID)
 			if err != nil {
 				return err
 			}
@@ -358,9 +352,9 @@ func (s *Service) GetReport(id string, allowedScopes ...project.Scope) (Redactio
 	if !IsValidReportID(id) {
 		return RedactionReport{}, fmt.Errorf("%w: invalid report_id %q", ErrInvalidInput, id)
 	}
-	selected, err := normalizeScopeList(allowedScopes)
+	selected, err := project.NormalizeScopeList(allowedScopes)
 	if err != nil {
-		return RedactionReport{}, err
+		return RedactionReport{}, mapProjectErr(err)
 	}
 	for _, sc := range selected {
 		var found RedactionReport
@@ -472,17 +466,17 @@ func (s *Service) verifyReportLiveStateLocked(
 	if err != nil {
 		return "", "", "", mapProjectErr(err)
 	}
-	taskMap, err := readTaskLocked(scopeDir, curHof.ProjectID, curHof.TaskID)
+	taskMap, err := s.store.GetTaskInScopeLocked(scopeDir, curHof.ProjectID, curHof.TaskID)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", mapProjectErr(err)
 	}
-	effectiveClass, err = s.reconcileEffectiveClassificationLocked(scopeDir, proj, taskMap, curHof)
+	effectiveClass, err = s.handoffs.ReconcileTaskClassificationFloorLocked(scopeDir, proj, taskMap, curHof.Classification)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", mapHandoffErr(err)
 	}
-	notesRev, evidenceRev, err := currentCheckpointNotesRevisionsLocked(scopeDir, curHof)
+	notesRev, evidenceRev, err := s.handoffs.CurrentCheckpointNotesRevisionsLocked(scopeDir, curHof)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", mapHandoffErr(err)
 	}
 	if err := validateHandoffNotesFreshness(curHof, notesRev, evidenceRev, ErrApprovalInvalid); err != nil {
 		return "", "", "", err
@@ -520,245 +514,6 @@ func (s *Service) verifyReportLiveStateLocked(
 	return effectiveClass, payload, payloadSHA, nil
 }
 
-func (s *Service) reconcileEffectiveClassificationLocked(
-	scopeDir *os.File,
-	proj project.Project,
-	taskMap project.TaskMapping,
-	curHof handoff.Handoff,
-) (string, error) {
-	defNorm, err := project.ValidateClassification(proj.Scope, proj.DefaultClassification)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrPolicyDenied, err)
-	}
-	floor := defNorm
-	if taskMap.Classification != "" {
-		tc, err := project.ValidateClassification(proj.Scope, taskMap.Classification)
-		if err != nil {
-			return "", fmt.Errorf("%w: %v", ErrPolicyDenied, err)
-		}
-		if project.ClassificationRank(tc) > project.ClassificationRank(floor) {
-			floor = tc
-		}
-	}
-	if curHof.Classification != "" {
-		hc, err := project.ValidateClassification(proj.Scope, curHof.Classification)
-		if err != nil {
-			return "", fmt.Errorf("%w: %v", ErrPolicyDenied, err)
-		}
-		if project.ClassificationRank(hc) > project.ClassificationRank(floor) {
-			floor = hc
-		}
-	}
-
-	if !taskMap.ClassificationHistoryChecked {
-		hDir, exists, err := openTaskDirReadOnly(scopeDir, handoffsDirName, proj.ID, taskMap.TaskID)
-		if err != nil {
-			return "", err
-		}
-		if exists {
-			defer hDir.Close()
-			names, err := hDir.Readdirnames(-1)
-			if err != nil {
-				return "", fmt.Errorf("read handoffs dir: %w", err)
-			}
-			for _, fn := range names {
-				if !strings.HasSuffix(fn, ".json") {
-					continue
-				}
-				stem := strings.TrimSuffix(fn, ".json")
-				if !handoff.IsValidHandoffID(stem) {
-					continue
-				}
-				h, err := project.ReadJSONFileAt(hDir, fn, handoff.Handoff{}, func(v handoff.Handoff) error {
-					if v.SchemaVersion != handoff.SchemaVersion {
-						return fmt.Errorf("%w: handoff schema_version=%d", ErrUnsupportedSchema, v.SchemaVersion)
-					}
-					if v.Scope != proj.Scope || v.ID != stem || v.ProjectID != proj.ID || v.TaskID != taskMap.TaskID {
-						return fmt.Errorf("%w: handoff record mismatch", ErrCrossScopeConflict)
-					}
-					return nil
-				})
-				if err != nil {
-					return "", mapProjectErr(err)
-				}
-				hc, err := project.ValidateClassification(proj.Scope, h.Classification)
-				if err != nil {
-					return "", fmt.Errorf("%w: historical handoff %s classification: %v", ErrUnsupportedSchema, h.ID, err)
-				}
-				if project.ClassificationRank(hc) > project.ClassificationRank(floor) {
-					floor = hc
-				}
-			}
-		}
-	}
-
-	if !taskMap.ClassificationHistoryChecked || project.ClassificationRank(floor) > project.ClassificationRank(taskMap.Classification) {
-		if _, err := s.store.RaiseTaskClassificationLocked(scopeDir, proj.Scope, proj.ID, taskMap.TaskID, floor); err != nil {
-			return "", mapProjectErr(err)
-		}
-	}
-	return floor, nil
-}
-
-func openTaskDirReadOnly(scopeDir *os.File, topName, projectID, taskID string) (*os.File, bool, error) {
-	topDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), topName)
-	if err != nil || !exists {
-		return nil, exists, mapProjectErr(err)
-	}
-	defer topDir.Close()
-	pDir, exists, err := project.OpenDirAtReadOnly(int(topDir.Fd()), projectID)
-	if err != nil || !exists {
-		return nil, exists, mapProjectErr(err)
-	}
-	defer pDir.Close()
-	tDir, exists, err := project.OpenDirAtReadOnly(int(pDir.Fd()), taskID)
-	if err != nil || !exists {
-		return nil, exists, mapProjectErr(err)
-	}
-	return tDir, true, nil
-}
-
-func readHandoffLocked(scopeDir *os.File, scope project.Scope, projectID, taskID, handoffID string) (handoff.Handoff, error) {
-	topDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), handoffsDirName)
-	if err != nil {
-		return handoff.Handoff{}, mapProjectErr(err)
-	}
-	if !exists {
-		return handoff.Handoff{}, fmt.Errorf("%w: handoff %s", ErrNotFound, handoffID)
-	}
-	defer topDir.Close()
-	pDir, exists, err := project.OpenDirAtReadOnly(int(topDir.Fd()), projectID)
-	if err != nil || !exists {
-		if err != nil {
-			return handoff.Handoff{}, mapProjectErr(err)
-		}
-		return handoff.Handoff{}, fmt.Errorf("%w: handoff %s", ErrNotFound, handoffID)
-	}
-	defer pDir.Close()
-	tDir, exists, err := project.OpenDirAtReadOnly(int(pDir.Fd()), taskID)
-	if err != nil || !exists {
-		if err != nil {
-			return handoff.Handoff{}, mapProjectErr(err)
-		}
-		return handoff.Handoff{}, fmt.Errorf("%w: handoff %s", ErrNotFound, handoffID)
-	}
-	defer tDir.Close()
-	h, err := project.ReadJSONFileAt(tDir, handoffID+".json", handoff.Handoff{}, func(v handoff.Handoff) error {
-		if v.SchemaVersion != handoff.SchemaVersion {
-			return fmt.Errorf("%w: handoff schema_version=%d", ErrUnsupportedSchema, v.SchemaVersion)
-		}
-		if v.Scope != scope || v.ID != handoffID || v.ProjectID != projectID || v.TaskID != taskID {
-			return fmt.Errorf("%w: handoff record mismatch", ErrCrossScopeConflict)
-		}
-		return nil
-	})
-	if err != nil {
-		return handoff.Handoff{}, mapProjectErr(err)
-	}
-	if h.ID == "" {
-		return handoff.Handoff{}, fmt.Errorf("%w: handoff %s", ErrNotFound, handoffID)
-	}
-	return h, nil
-}
-
-func readTaskLocked(scopeDir *os.File, projectID, taskID string) (project.TaskMapping, error) {
-	regDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
-	if err != nil {
-		return project.TaskMapping{}, mapProjectErr(err)
-	}
-	if !exists {
-		return project.TaskMapping{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
-	}
-	defer regDir.Close()
-	ts, err := project.ReadJSONFileAt(regDir, tasksFileName, project.TaskStore{}, func(st project.TaskStore) error {
-		for _, t := range st.Tasks {
-			if t.SchemaVersion != project.SchemaVersion {
-				return fmt.Errorf("%w: task schema_version=%d", ErrUnsupportedSchema, t.SchemaVersion)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return project.TaskMapping{}, mapProjectErr(err)
-	}
-	for _, t := range ts.Tasks {
-		if t.ProjectID == projectID && t.TaskID == taskID {
-			return t, nil
-		}
-	}
-	return project.TaskMapping{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
-}
-
-func currentCheckpointNotesRevisionsLocked(scopeDir *os.File, hof handoff.Handoff) (notesRev int, evidenceRev int, err error) {
-	notesChkID := hof.NotesCheckpointID
-	if notesChkID == "" {
-		notesChkID = hof.SourceCheckpointID
-	}
-	if notesChkID == "" {
-		notesChkID = hof.LiveCheckpointID
-	}
-	evidenceChkID := hof.LiveCheckpointID
-	if evidenceChkID == "" {
-		evidenceChkID = hof.SourceCheckpointID
-	}
-	if notesChkID == "" && evidenceChkID == "" {
-		return 0, 0, nil
-	}
-
-	tDir, exists, err := openTaskDirReadOnly(scopeDir, checkpointsDir, hof.ProjectID, hof.TaskID)
-	if err != nil {
-		return 0, 0, err
-	}
-	if !exists {
-		missing := notesChkID
-		if missing == "" {
-			missing = evidenceChkID
-		}
-		return 0, 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, missing)
-	}
-	defer tDir.Close()
-
-	readRev := func(chkID string) (int, error) {
-		chk, err := project.ReadJSONFileAt(tDir, chkID+".json", handoff.Checkpoint{}, func(c handoff.Checkpoint) error {
-			if c.SchemaVersion != handoff.SchemaVersion {
-				return fmt.Errorf("%w: checkpoint schema_version=%d", ErrUnsupportedSchema, c.SchemaVersion)
-			}
-			if c.Scope != hof.Scope || c.ID != chkID || c.ProjectID != hof.ProjectID || c.TaskID != hof.TaskID {
-				return fmt.Errorf("%w: checkpoint record mismatch", ErrCrossScopeConflict)
-			}
-			return nil
-		})
-		if err != nil {
-			return 0, mapProjectErr(err)
-		}
-		if chk.ID == "" {
-			return 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, chkID)
-		}
-		if chk.Notes == nil {
-			return 0, nil
-		}
-		return chk.Notes.NotesRevision, nil
-	}
-
-	if notesChkID != "" {
-		notesRev, err = readRev(notesChkID)
-		if err != nil {
-			return 0, 0, err
-		}
-	}
-	if evidenceChkID != "" {
-		if evidenceChkID == notesChkID {
-			evidenceRev = notesRev
-		} else {
-			evidenceRev, err = readRev(evidenceChkID)
-			if err != nil {
-				return 0, 0, err
-			}
-		}
-	}
-	return notesRev, evidenceRev, nil
-}
-
 func validateHandoffNotesFreshness(curHof handoff.Handoff, notesRev, evidenceRev int, staleErr error) error {
 	if curHof.SourceNotesRevision != notesRev {
 		return fmt.Errorf("%w: handoff %s notes_revision %d is stale (checkpoint is at %d); regenerate handoff preview",
@@ -780,29 +535,6 @@ func validateHandoffNotesFreshness(curHof handoff.Handoff, notesRev, evidenceRev
 			staleErr, evidenceChkID, evidenceRev)
 	}
 	return nil
-}
-
-func ensureTaskStorageDir(scopeDir *os.File, topName, projectID, taskID string) (*os.File, func(), error) {
-	topDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), topName)
-	if err != nil {
-		return nil, nil, err
-	}
-	projDir, err := project.EnsurePrivateDirAt(int(topDir.Fd()), projectID)
-	if err != nil {
-		_ = topDir.Close()
-		return nil, nil, err
-	}
-	taskDir, err := project.EnsurePrivateDirAt(int(projDir.Fd()), taskID)
-	if err != nil {
-		_ = projDir.Close()
-		_ = topDir.Close()
-		return nil, nil, err
-	}
-	return taskDir, func() {
-		_ = taskDir.Close()
-		_ = projDir.Close()
-		_ = topDir.Close()
-	}, nil
 }
 
 func validateReportRecord(r RedactionReport, scope project.Scope, expectedProjectID, expectedTaskID, expectedID string) error {
@@ -834,37 +566,23 @@ func listValidSubdirs(dir *os.File, validFn func(string) bool) ([]string, error)
 	return out, nil
 }
 
-func normalizeScopeList(scopes []project.Scope) ([]project.Scope, error) {
-	if len(scopes) == 0 {
-		return project.AllScopes(), nil
+func mapHandoffErr(err error) error {
+	switch {
+	case errors.Is(err, handoff.ErrNotFound):
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	case errors.Is(err, handoff.ErrInvalidInput):
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	case errors.Is(err, handoff.ErrConflict):
+		return fmt.Errorf("%w: %v", ErrConflict, err)
+	case errors.Is(err, handoff.ErrPolicyDenied):
+		return fmt.Errorf("%w: %v", ErrPolicyDenied, err)
+	case errors.Is(err, handoff.ErrCrossScopeConflict):
+		return fmt.Errorf("%w: %v", ErrCrossScopeConflict, err)
+	case errors.Is(err, handoff.ErrUnsupportedSchema):
+		return fmt.Errorf("%w: %v", ErrUnsupportedSchema, err)
+	default:
+		return mapProjectErr(err)
 	}
-	var hasP, hasW bool
-	for _, sc := range scopes {
-		if !project.ValidScope(sc) {
-			return nil, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, sc)
-		}
-		if sc == project.ScopePersonal {
-			hasP = true
-		} else {
-			hasW = true
-		}
-	}
-	var out []project.Scope
-	if hasP {
-		out = append(out, project.ScopePersonal)
-	}
-	if hasW {
-		out = append(out, project.ScopeWork)
-	}
-	return out, nil
-}
-
-func newOpaqueID(prefix string) (string, error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("generate id: %w", err)
-	}
-	return prefix + hex.EncodeToString(b[:]), nil
 }
 
 func mapProjectErr(err error) error {

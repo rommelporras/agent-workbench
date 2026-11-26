@@ -245,7 +245,7 @@ func (s *Store) AddProject(input AddProjectInput) (Project, error) {
 		return Project{}, err
 	}
 
-	id, err := newOpaqueID("proj_")
+	id, err := NewOpaqueID("proj_")
 	if err != nil {
 		return Project{}, err
 	}
@@ -274,7 +274,7 @@ func (s *Store) AddProject(input AddProjectInput) (Project, error) {
 
 // ListProjects returns registered projects for the specified scopes (both scopes if none specified).
 func (s *Store) ListProjects(scopes ...Scope) ([]Project, error) {
-	selected, err := normalizeScopeList(scopes)
+	selected, err := NormalizeScopeList(scopes)
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +310,7 @@ func (s *Store) GetProject(id string, scopes ...Scope) (Project, error) {
 	if !IsValidProjectID(id) {
 		return Project{}, fmt.Errorf("%w: invalid project id %q", ErrInvalidInput, id)
 	}
-	selected, err := normalizeScopeList(scopes)
+	selected, err := NormalizeScopeList(scopes)
 	if err != nil {
 		return Project{}, err
 	}
@@ -479,7 +479,7 @@ func (s *Store) AddConfigRoot(input AddConfigRootInput) (ConfigRoot, error) {
 		}
 	}
 
-	id, err := newOpaqueID("cfg_")
+	id, err := NewOpaqueID("cfg_")
 	if err != nil {
 		return ConfigRoot{}, err
 	}
@@ -513,7 +513,7 @@ func (s *Store) AddConfigRoot(input AddConfigRootInput) (ConfigRoot, error) {
 
 // ListConfigRoots returns registered config roots for the specified scopes (both scopes if none specified).
 func (s *Store) ListConfigRoots(scopes ...Scope) ([]ConfigRoot, error) {
-	selected, err := normalizeScopeList(scopes)
+	selected, err := NormalizeScopeList(scopes)
 	if err != nil {
 		return nil, err
 	}
@@ -588,7 +588,7 @@ func (s *Store) ResolveTaskID(scope Scope, projectID, externalRef string) (TaskM
 		}
 	}
 
-	taskID, err := newOpaqueID("task_")
+	taskID, err := NewOpaqueID("task_")
 	if err != nil {
 		return TaskMapping{}, err
 	}
@@ -630,6 +630,35 @@ func (s *Store) GetProjectInScopeLocked(scopeDir *os.File, scope Scope, projectI
 		}
 	}
 	return Project{}, fmt.Errorf("%w: project %s", ErrNotFound, projectID)
+}
+
+// GetTaskInScopeLocked reads a TaskMapping from scopeDir's registry for callers already
+// holding the scope lock (never reacquiring the lock).
+func (s *Store) GetTaskInScopeLocked(scopeDir *os.File, projectID, taskID string) (TaskMapping, error) {
+	if !IsValidProjectID(projectID) {
+		return TaskMapping{}, fmt.Errorf("%w: invalid project id %q", ErrInvalidInput, projectID)
+	}
+	if !IsValidTaskID(taskID) {
+		return TaskMapping{}, fmt.Errorf("%w: invalid task id %q", ErrInvalidInput, taskID)
+	}
+	regDir, exists, err := OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
+	if err != nil {
+		return TaskMapping{}, err
+	}
+	if !exists {
+		return TaskMapping{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+	}
+	defer regDir.Close()
+	ts, err := s.readTasksAt(regDir)
+	if err != nil {
+		return TaskMapping{}, err
+	}
+	for _, t := range ts.Tasks {
+		if t.ProjectID == projectID && t.TaskID == taskID {
+			return t, nil
+		}
+	}
+	return TaskMapping{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 }
 
 // RaiseTaskClassificationLocked merges the proposed floor with the current mapping.
@@ -881,7 +910,8 @@ func nonNilSlice(in []string) []string {
 	return out
 }
 
-func normalizeScopeList(scopes []Scope) ([]Scope, error) {
+// NormalizeScopeList validates scopes and returns them in canonical lock order (personal before work).
+func NormalizeScopeList(scopes []Scope) ([]Scope, error) {
 	if len(scopes) == 0 {
 		return AllScopes(), nil
 	}

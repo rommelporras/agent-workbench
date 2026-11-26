@@ -37,24 +37,12 @@ var (
 
 // IsValidReportID reports whether id matches red_<16 lowercase hex chars>.
 func IsValidReportID(id string) bool {
-	return isHexPrefixedID(id, "red_")
+	return project.IsValidOpaqueID(id, "red_")
 }
 
 // IsValidExportID reports whether id matches exp_<16 lowercase hex chars>.
 func IsValidExportID(id string) bool {
-	return isHexPrefixedID(id, "exp_")
-}
-
-func isHexPrefixedID(id, prefix string) bool {
-	if !strings.HasPrefix(id, prefix) || len(id) != len(prefix)+16 {
-		return false
-	}
-	for _, c := range id[len(prefix):] {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return project.IsValidOpaqueID(id, "exp_")
 }
 
 // ValidateChannel normalizes and validates delivery_channel ("file" | "clipboard").

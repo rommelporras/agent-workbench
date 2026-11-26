@@ -613,6 +613,99 @@ func TestLegacy93fc314HandoffRebindExportTreatsIdentityUnknown(t *testing.T) {
 	}
 }
 
+func TestEmptyHistoricalHandoffClassificationFailsClosedInRedaction(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hofSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redSvc, err := NewService(store, hofSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo := initTestRepo(t, filepath.Join(base, "repo"))
+	proj, err := store.AddProject(project.AddProjectInput{
+		Scope: project.ScopeWork, Name: "empty-hist", RepoPath: repo,
+		AllowedAgents: []string{"kiro-cli"}, DefaultClassification: "internal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chk, err := hofSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: proj.ID, TaskRef: "HIST-EMPTY",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "HIST-EMPTY", SourceCheckpointID: chk.ID,
+		SourceAgent: "kiro-cli", TargetAgent: "kiro-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := hofSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: proj.ID, TaskRef: "HIST-EMPTY", SourceCheckpointID: chk.ID,
+		SourceAgent: "kiro-cli", TargetAgent: "kiro-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt h1 classification to empty "" and mark task unchecked; PreviewRedaction on h2 must fail closed
+	// with ErrUnsupportedSchema and MUST NOT mark ClassificationHistoryChecked = true.
+	h1Path := filepath.Join(stateDir, "work", "handoffs", proj.ID, h1.TaskID, h1.ID+".json")
+	rawH1, err := os.ReadFile(h1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h1Map map[string]any
+	if err := json.Unmarshal(rawH1, &h1Map); err != nil {
+		t.Fatal(err)
+	}
+	h1Map["classification"] = ""
+	if err := os.WriteFile(h1Path, mustMarshalJSON(t, h1Map), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tasksPath := filepath.Join(stateDir, "work", "registry", "tasks.json")
+	rawTasks, err := os.ReadFile(tasksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tasks project.TaskStore
+	if err := json.Unmarshal(rawTasks, &tasks); err != nil {
+		t.Fatal(err)
+	}
+	tasks.Tasks[0].Classification = ""
+	tasks.Tasks[0].ClassificationHistoryChecked = false
+	if err := os.WriteFile(tasksPath, mustMarshalJSON(t, tasks), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: h2.ID, DeliveryChannel: ChannelFile}); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("PreviewRedaction on empty historical classification err = %v, want ErrUnsupportedSchema", err)
+	}
+
+	rawAfter, err := os.ReadFile(tasksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tasksAfter project.TaskStore
+	if err := json.Unmarshal(rawAfter, &tasksAfter); err != nil {
+		t.Fatal(err)
+	}
+	if tasksAfter.Tasks[0].ClassificationHistoryChecked || tasksAfter.Tasks[0].Classification != "" {
+		t.Fatalf("tasks.json mutated after fail-closed redaction preview: %+v", tasksAfter.Tasks[0])
+	}
+}
+
 func mustMarshalJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.MarshalIndent(v, "", "  ")

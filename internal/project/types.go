@@ -148,20 +148,21 @@ func ClassificationRank(c string) int {
 
 // IsValidProjectID reports whether id matches proj_<16 lowercase hex chars>.
 func IsValidProjectID(id string) bool {
-	return hasHexPrefix(id, "proj_")
+	return IsValidOpaqueID(id, "proj_")
 }
 
 // IsValidConfigRootID reports whether id matches cfg_<16 lowercase hex chars>.
 func IsValidConfigRootID(id string) bool {
-	return hasHexPrefix(id, "cfg_")
+	return IsValidOpaqueID(id, "cfg_")
 }
 
 // IsValidTaskID reports whether id matches task_<16 lowercase hex chars>.
 func IsValidTaskID(id string) bool {
-	return hasHexPrefix(id, "task_")
+	return IsValidOpaqueID(id, "task_")
 }
 
-func hasHexPrefix(id, prefix string) bool {
+// IsValidOpaqueID reports whether id matches <prefix><16 lowercase hex chars>.
+func IsValidOpaqueID(id, prefix string) bool {
 	if !strings.HasPrefix(id, prefix) {
 		return false
 	}
@@ -178,7 +179,8 @@ func hasHexPrefix(id, prefix string) bool {
 	return true
 }
 
-func newOpaqueID(prefix string) (string, error) {
+// NewOpaqueID generates an opaque <prefix><16 lowercase hex chars> identifier.
+func NewOpaqueID(prefix string) (string, error) {
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("generate id: %w", err)
