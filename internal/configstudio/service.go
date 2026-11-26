@@ -141,14 +141,7 @@ func (s *Service) inspectRegularRoot(cfgRoot project.ConfigRoot, out *RootInspec
 	snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, fileFSType)
 	nlink := statNlink(info)
 	own := classifyRegularFile(cfgRoot, fileID, cfgRoot.ExpectedResolvedPath, fileFSType, nlink, browseAllowed, gitTop, gitTracked, gitIgnored, gitErr != nil)
-	if cfgRoot.ExpectedKind == "symlink" && own.WritePolicy != PolicyBlocked {
-		logicalBase := filepath.Base(cfgRoot.LogicalPath)
-		if isGeneratedOrMutableFile(logicalBase) || isMutableSettingsFile(logicalBase) {
-			own.ConfigProvenance = ConfigGenerated
-			own.WritePolicy = PolicyReadOnly
-			own.UIBadge = BadgeSymlinkToMaterialized
-		}
-	}
+	own = applyRegularRootLogicalPolicy(cfgRoot, true, own)
 	if gitErr == nil {
 		out.RootOwnership.GitProvenance = own.GitProvenance
 	}
@@ -213,6 +206,7 @@ func (s *Service) ReadFile(rootID, fileID string, allowedScopes ...project.Scope
 	nlink := statNlink(info)
 	gitTop, gitTracked, gitIgnored, gitErr := probeGitRepoState(filepath.Dir(absTarget))
 	own := classifyRegularFile(cfgRoot, cleanID, absTarget, fileFSType, nlink, true, gitTop, gitTracked, gitIgnored, gitErr != nil)
+	own = applyRegularRootLogicalPolicy(cfgRoot, isRegularRoot, own)
 
 	return FileContent{
 		RootID:    cfgRoot.ID,
@@ -267,6 +261,7 @@ func (s *Service) DiffFile(rootID, fileID string, allowedScopes ...project.Scope
 	nlink := statNlink(info)
 	gitTop, gitTracked, gitIgnored, gitErr := probeGitRepoState(filepath.Dir(absTarget))
 	own := classifyRegularFile(cfgRoot, cleanID, absTarget, fileFSType, nlink, true, gitTop, gitTracked, gitIgnored, gitErr != nil)
+	own = applyRegularRootLogicalPolicy(cfgRoot, isRegularRoot, own)
 
 	res := FileDiff{
 		RootID:    cfgRoot.ID,
@@ -1155,6 +1150,19 @@ func isGeneratedOrMutableFile(relPath string) bool {
 func isMutableSettingsFile(relPath string) bool {
 	low := strings.ToLower(path.Base(relPath))
 	return low == "settings.json" || low == "settings.local.json" || low == "state.json" || low == "cli.json"
+}
+
+func applyRegularRootLogicalPolicy(cfgRoot project.ConfigRoot, isRegularRoot bool, own Ownership) Ownership {
+	if !isRegularRoot || cfgRoot.ExpectedKind != "symlink" || own.WritePolicy == PolicyBlocked {
+		return own
+	}
+	logicalBase := filepath.Base(cfgRoot.LogicalPath)
+	if isGeneratedOrMutableFile(logicalBase) || isMutableSettingsFile(logicalBase) {
+		own.ConfigProvenance = ConfigGenerated
+		own.WritePolicy = PolicyReadOnly
+		own.UIBadge = BadgeSymlinkToMaterialized
+	}
+	return own
 }
 
 // ValidateRelativeFileID validates a relative slash-separated file_id without normalizing traversal segments.

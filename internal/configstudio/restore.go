@@ -433,12 +433,7 @@ func (rs *RestoreService) openAndInspectTarget(cfgRoot project.ConfigRoot, clean
 		snapshotAllowed, _ = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, "", leafFSType)
 		gitTop, gitTracked, gitIgnored, gitErr := probeGitRepoState(parentPath)
 		own = classifyRegularFile(cfgRoot, cleanID, absTarget, leafFSType, statNlink(info), browseAllowed, gitTop, gitTracked, gitIgnored, gitErr != nil)
-		logicalBase := filepath.Base(cfgRoot.LogicalPath)
-		if isGeneratedOrMutableFile(logicalBase) || isMutableSettingsFile(logicalBase) {
-			own.ConfigProvenance = ConfigGenerated
-			own.WritePolicy = PolicyReadOnly
-			own.UIBadge = BadgeSymlinkToMaterialized
-		}
+		own = applyRegularRootLogicalPolicy(cfgRoot, true, own)
 		return parentDir, leafName, leafF, leafFSType, info, absTarget, browseAllowed, snapshotAllowed, own, nil
 	}
 

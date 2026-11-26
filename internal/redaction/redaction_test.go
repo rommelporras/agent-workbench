@@ -704,6 +704,29 @@ func TestEmptyHistoricalHandoffClassificationFailsClosedInRedaction(t *testing.T
 	if tasksAfter.Tasks[0].ClassificationHistoryChecked || tasksAfter.Tasks[0].Classification != "" {
 		t.Fatalf("tasks.json mutated after fail-closed redaction preview: %+v", tasksAfter.Tasks[0])
 	}
+
+	// Even when ClassificationHistoryChecked is true, empty target handoff classification must fail closed.
+	h2Path := filepath.Join(stateDir, "work", "handoffs", proj.ID, h2.TaskID, h2.ID+".json")
+	rawH2, err := os.ReadFile(h2Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h2Map map[string]any
+	if err := json.Unmarshal(rawH2, &h2Map); err != nil {
+		t.Fatal(err)
+	}
+	h2Map["classification"] = ""
+	if err := os.WriteFile(h2Path, mustMarshalJSON(t, h2Map), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tasksAfter.Tasks[0].Classification = "internal"
+	tasksAfter.Tasks[0].ClassificationHistoryChecked = true
+	if err := os.WriteFile(tasksPath, mustMarshalJSON(t, tasksAfter), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: h2.ID, DeliveryChannel: ChannelFile}); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("PreviewRedaction on checked task with empty target classification err = %v, want ErrUnsupportedSchema", err)
+	}
 }
 
 func TestScannerRevision2RulesObservedTestsAndPriorApprovalInvalidation(t *testing.T) {

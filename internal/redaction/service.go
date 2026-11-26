@@ -108,6 +108,9 @@ func (s *Service) PreviewRedaction(input PreviewInput, allowedScopes ...project.
 		if err != nil {
 			return mapProjectErr(err)
 		}
+		if project.ClassificationRank(curHof.Classification) == 0 {
+			return fmt.Errorf("%w: handoff %s has unsupported classification %q", ErrUnsupportedSchema, curHof.ID, curHof.Classification)
+		}
 		effectiveClass, err := s.handoffs.ReconcileTaskClassificationFloorLocked(scopeDir, proj, taskMap, curHof.Classification)
 		if err != nil {
 			return mapHandoffErr(err)
@@ -469,6 +472,9 @@ func (s *Service) verifyReportLiveStateLocked(
 	taskMap, err := s.store.GetTaskInScopeLocked(scopeDir, curHof.ProjectID, curHof.TaskID)
 	if err != nil {
 		return "", "", "", mapProjectErr(err)
+	}
+	if project.ClassificationRank(curHof.Classification) == 0 {
+		return "", "", "", fmt.Errorf("%w: handoff %s has unsupported classification %q", ErrUnsupportedSchema, curHof.ID, curHof.Classification)
 	}
 	effectiveClass, err = s.handoffs.ReconcileTaskClassificationFloorLocked(scopeDir, proj, taskMap, curHof.Classification)
 	if err != nil {

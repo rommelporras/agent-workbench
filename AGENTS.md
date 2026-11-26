@@ -22,7 +22,7 @@
 1. **Physical scope partitioning:** `personal/` and `work/` state live separately under `~/.local/share/agent-workbench/`. Dual-scope registration and rebind acquire locks strictly in order `personal` -> `work`; never share `git_common_dir` or overlapping roots across scopes.
 2. **Classification is primary policy:** Monotonic floor enforcement cannot downgrade historical `sensitive` tasks. Empty/corrupt legacy classifications fail closed (`ErrUnsupportedSchema`) before marking `ClassificationHistoryChecked`.
 3. **FD-bound confinement & fail-closed permissions:** Access user-visible state and native config paths using `openat(..., O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)`, `fstat`, and `statfs` (map `ELOOP`/`ENXIO` to `project.ErrInsecurePermissions` or `ErrPathEscape`). Never trust lexical path prefixes or raw client filesystem paths over HTTP.
-4. **Zero-login loopback HTTP ceiling:** Only bundled shell/assets, `/healthz`, `/api/v1/health`, `/api/v1/smoke`, and gated Personal reads run over HTTP (`405` without `Allow`; `OPTIONS` -> `403` without CORS). Final work export (`agw handoff export`) and config restore (`agw config restore`) remain CLI-only.
+4. **Zero-login loopback HTTP ceiling:** Only bundled shell/assets, `/healthz`, `/api/v1/health`, `/api/v1/smoke`, and opt-in gated scope reads and preview/checkpoint/notes/snapshot routes run over HTTP (`405` without `Allow`; `OPTIONS` -> `403` without CORS). Final work export (`agw handoff export`) and config restore (`agw config restore`) remain CLI-only.
 5. **Single route table:** Add/edit HTTP routes in `apiRouteTable` inside `internal/server/server.go` so `http.ServeMux`, `security.Wrap`, and `SafeRouteLabel` stay synchronized.
 
 ## 3. Hermetic Build, Verification & Hygiene

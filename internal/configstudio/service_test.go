@@ -729,6 +729,20 @@ func TestCLISettingsJSONAlwaysReadOnlyOnRegularAndSymlinkRoots(t *testing.T) {
 	if symInsp.RootOwnership.WritePolicy != PolicyReadOnly || symInsp.RootOwnership.ConfigProvenance != ConfigGenerated || symInsp.RootOwnership.UIBadge != BadgeSymlinkToMaterialized {
 		t.Fatalf("symlink cli.json RootOwnership = %+v, want read_only/generated/symlink badge", symInsp.RootOwnership)
 	}
+	symFile, err := svc.ReadFile(symCfg.ID, "custom-target.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if symFile.Ownership.WritePolicy != PolicyReadOnly {
+		t.Fatalf("ReadFile on symlink cli.json WritePolicy = %q, want %q", symFile.Ownership.WritePolicy, PolicyReadOnly)
+	}
+	symDiff, err := svc.DiffFile(symCfg.ID, "custom-target.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if symDiff.Ownership.WritePolicy != PolicyReadOnly {
+		t.Fatalf("DiffFile on symlink cli.json WritePolicy = %q, want %q", symDiff.Ownership.WritePolicy, PolicyReadOnly)
+	}
 }
 
 func TestBuildUnifiedDiffContextHunksBinaryAndFallback(t *testing.T) {
