@@ -277,9 +277,28 @@ func (s *Service) DiffFile(rootID, fileID string, allowedScopes ...project.Scope
 		return res, nil
 	}
 
+	leafDev, leafIno, leafOK := statDevIno(info)
+	gitDir, topDev, topIno, gdDev, gdIno, bindErr := captureGitRepoIdentity(gitTop)
+	if bindErr != nil {
+		return FileDiff{}, fmt.Errorf("%w: %v", ErrRootDrift, bindErr)
+	}
+
 	indexBytes, err := readGitIndexBlob(gitTop, filepath.ToSlash(relGit))
 	if err != nil {
 		return FileDiff{}, err
+	}
+
+	if err := verifyGitRepoIdentity(gitTop, gitDir, topDev, topIno, gdDev, gdIno); err != nil {
+		return FileDiff{}, fmt.Errorf("%w: %v", ErrRootDrift, err)
+	}
+	afterF, _, afterInfo, afterAbs, err := s.openTargetFileNoFollow(cfgRoot, cleanID, isRegularRoot)
+	if err != nil {
+		return FileDiff{}, err
+	}
+	_ = afterF.Close()
+	afterDev, afterIno, afterOK := statDevIno(afterInfo)
+	if afterAbs != absTarget || !leafOK || !afterOK || afterDev != leafDev || afterIno != leafIno {
+		return FileDiff{}, fmt.Errorf("%w: target file changed during git diff", ErrRootDrift)
 	}
 	if bytes.Equal(indexBytes, currentBytes) {
 		return res, nil
@@ -750,16 +769,43 @@ func (s *Service) walkDirNoFollow(
 				continue
 			}
 
+			leafF, leafInfo, leafErr := openLeafRegularNoFollow(int(dirFile.Fd()), name)
+			if leafErr != nil {
+				out.Warnings = append(out.Warnings, fmt.Sprintf("inaccessible file %s: %v", rel, leafErr))
+				out.Files = append(out.Files, FileEntry{
+					FileID:        rel,
+					Mode:          fmt.Sprintf("%04o", mode.Perm()),
+					FSType:        dirFSType,
+					BrowseAllowed: false,
+					ExcludeReason: leafErr.Error(),
+					Ownership: Ownership{
+						FSKind:           FSKindRegular,
+						ResolutionStatus: ResolutionInaccessible,
+						GitProvenance:    GitUnknown,
+						ConfigProvenance: ConfigUnknown,
+						DriftStatus:      DriftUnexpected,
+						WritePolicy:      PolicyBlocked,
+						UIBadge:          BadgeBlocked,
+					},
+				})
+				continue
+			}
+			fileFSType := s.statFSFn(int(leafF.Fd()))
+			_ = leafF.Close()
+			size = leafInfo.Size()
+			mode = leafInfo.Mode()
+			nlink = statNlink(leafInfo)
+
 			browseAllowed, snapshotAllowed, reason := EvaluateEligibility(cfgRoot, rel)
-			snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, dirFSType)
+			snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, fileFSType)
 			absTarget := filepath.Join(cfgRoot.ExpectedResolvedPath, filepath.FromSlash(rel))
-			own := classifyRegularFile(cfgRoot, rel, absTarget, dirFSType, nlink, browseAllowed, gitTop, gitTracked, gitIgnored, gitFailed)
+			own := classifyRegularFile(cfgRoot, rel, absTarget, fileFSType, nlink, browseAllowed, gitTop, gitTracked, gitIgnored, gitFailed)
 			out.Files = append(out.Files, FileEntry{
 				FileID:          rel,
 				SizeBytes:       size,
 				Mode:            fmt.Sprintf("%04o", mode.Perm()),
 				Nlink:           nlink,
-				FSType:          dirFSType,
+				FSType:          fileFSType,
 				BrowseAllowed:   browseAllowed,
 				SnapshotAllowed: snapshotAllowed,
 				ExcludeReason:   reason,
@@ -913,7 +959,8 @@ func probeGitRepoState(dir string) (gitTop string, tracked map[string]bool, igno
 	if topErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(topErr, &exitErr) && exitErr.ExitCode() == 128 &&
-			strings.Contains(strings.ToLower(topErr.Error()), "not a git repository") {
+			strings.Contains(strings.ToLower(topErr.Error()), "not a git repository") &&
+			!hasGitMarkerInAncestors(dir) {
 			return "", tracked, ignored, nil
 		}
 		return "", tracked, ignored, fmt.Errorf("git rev-parse: %w", topErr)
@@ -951,6 +998,107 @@ func probeGitRepoState(dir string) (gitTop string, tracked map[string]bool, igno
 	return gitTop, tracked, ignored, nil
 }
 
+func statDevIno(info os.FileInfo) (uint64, uint64, bool) {
+	if info == nil {
+		return 0, 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, 0, false
+	}
+	return uint64(st.Dev), uint64(st.Ino), true
+}
+
+func hasGitMarkerInAncestors(dir string) bool {
+	cur := filepath.Clean(dir)
+	for {
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil || !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+func captureGitRepoIdentity(gitTop string) (gitDir string, topDev, topIno, gdDev, gdIno uint64, err error) {
+	topF, err := openDirNoFollowAbs(gitTop)
+	if err != nil {
+		return "", 0, 0, 0, 0, fmt.Errorf("open git toplevel: %w", err)
+	}
+	topInfo, statErr := topF.Stat()
+	_ = topF.Close()
+	if statErr != nil {
+		return "", 0, 0, 0, 0, fmt.Errorf("stat git toplevel: %w", statErr)
+	}
+	var ok bool
+	topDev, topIno, ok = statDevIno(topInfo)
+	if !ok {
+		return "", 0, 0, 0, 0, errors.New("missing git toplevel inode identity")
+	}
+
+	gdOut, err := runGitReadOnly(gitTop, nil, "rev-parse", "--git-dir")
+	if err != nil {
+		return "", 0, 0, 0, 0, fmt.Errorf("resolve git dir: %w", err)
+	}
+	gitDir = strings.TrimSpace(string(gdOut))
+	if gitDir == "" {
+		return "", 0, 0, 0, 0, errors.New("empty git dir")
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(gitTop, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+
+	gdF, err := openDirNoFollowAbs(gitDir)
+	if err != nil {
+		return "", 0, 0, 0, 0, fmt.Errorf("open git dir: %w", err)
+	}
+	gdInfo, statErr := gdF.Stat()
+	_ = gdF.Close()
+	if statErr != nil {
+		return "", 0, 0, 0, 0, fmt.Errorf("stat git dir: %w", statErr)
+	}
+	gdDev, gdIno, ok = statDevIno(gdInfo)
+	if !ok {
+		return "", 0, 0, 0, 0, errors.New("missing git dir inode identity")
+	}
+	return gitDir, topDev, topIno, gdDev, gdIno, nil
+}
+
+func verifyGitRepoIdentity(gitTop, gitDir string, topDev, topIno, gdDev, gdIno uint64) error {
+	topF, err := openDirNoFollowAbs(gitTop)
+	if err != nil {
+		return fmt.Errorf("reopen git toplevel: %w", err)
+	}
+	topInfo, statErr := topF.Stat()
+	_ = topF.Close()
+	if statErr != nil {
+		return fmt.Errorf("restat git toplevel: %w", statErr)
+	}
+	curTopDev, curTopIno, ok := statDevIno(topInfo)
+	if !ok || curTopDev != topDev || curTopIno != topIno {
+		return errors.New("git toplevel changed during diff")
+	}
+
+	gdF, err := openDirNoFollowAbs(gitDir)
+	if err != nil {
+		return fmt.Errorf("reopen git dir: %w", err)
+	}
+	gdInfo, statErr := gdF.Stat()
+	_ = gdF.Close()
+	if statErr != nil {
+		return fmt.Errorf("restat git dir: %w", statErr)
+	}
+	curGDDev, curGDIno, ok := statDevIno(gdInfo)
+	if !ok || curGDDev != gdDev || curGDIno != gdIno {
+		return errors.New("git dir changed during diff")
+	}
+	return nil
+}
+
 func readGitIndexBlob(gitTop, relPath string) ([]byte, error) {
 	filterOverrides, err := discoverDisabledFilters(gitTop)
 	if err != nil {
@@ -964,8 +1112,8 @@ func readGitIndexBlob(gitTop, relPath string) ([]byte, error) {
 }
 
 func buildUnifiedDiff(relPath string, oldBytes, newBytes []byte) string {
-	oldLines := splitDiffLines(string(oldBytes))
-	newLines := splitDiffLines(string(newBytes))
+	oldLines := splitLinesKeepNL(string(oldBytes))
+	newLines := splitLinesKeepNL(string(newBytes))
 
 	n, m := len(oldLines), len(newLines)
 	// Fallback to simple whole-file hunk when combined line count is large to bound O(N*M) memory.
@@ -973,10 +1121,10 @@ func buildUnifiedDiff(relPath string, oldBytes, newBytes []byte) string {
 		var b strings.Builder
 		fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n@@ -1,%d +1,%d @@\n", relPath, relPath, n, m)
 		for _, l := range oldLines {
-			b.WriteString("-" + l + "\n")
+			writeDiffLine(&b, "-", l)
 		}
 		for _, l := range newLines {
-			b.WriteString("+" + l + "\n")
+			writeDiffLine(&b, "+", l)
 		}
 		return b.String()
 	}
@@ -1002,33 +1150,53 @@ func buildUnifiedDiff(relPath string, oldBytes, newBytes []byte) string {
 	i, j := 0, 0
 	for i < n && j < m {
 		if oldLines[i] == newLines[j] {
-			b.WriteString(" " + oldLines[i] + "\n")
+			writeDiffLine(&b, " ", oldLines[i])
 			i++
 			j++
 		} else if dp[i+1][j] >= dp[i][j+1] {
-			b.WriteString("-" + oldLines[i] + "\n")
+			writeDiffLine(&b, "-", oldLines[i])
 			i++
 		} else {
-			b.WriteString("+" + newLines[j] + "\n")
+			writeDiffLine(&b, "+", newLines[j])
 			j++
 		}
 	}
 	for i < n {
-		b.WriteString("-" + oldLines[i] + "\n")
+		writeDiffLine(&b, "-", oldLines[i])
 		i++
 	}
 	for j < m {
-		b.WriteString("+" + newLines[j] + "\n")
+		writeDiffLine(&b, "+", newLines[j])
 		j++
 	}
 	return b.String()
 }
 
-func splitDiffLines(s string) []string {
+func writeDiffLine(b *strings.Builder, prefix, line string) {
+	b.WriteString(prefix)
+	if strings.HasSuffix(line, "\n") {
+		b.WriteString(line)
+		return
+	}
+	b.WriteString(line)
+	b.WriteString("\n\\ No newline at end of file\n")
+}
+
+func splitLinesKeepNL(s string) []string {
 	if s == "" {
 		return nil
 	}
-	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	var lines []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			lines = append(lines, s[start:i+1])
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		lines = append(lines, s[start:])
+	}
 	return lines
 }
 

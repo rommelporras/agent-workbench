@@ -476,3 +476,161 @@ func TestCodexM5FindingsConfinementSymlinkAlias9pSnapshotGitFailAndDangling(t *t
 		t.Fatalf("corrupt git ownership = %+v, want unknown + blocked", corruptInsp.Files[0].Ownership)
 	}
 }
+
+func TestBrokenGitWorktreeFileFailsClosed(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc = svc.WithStatFS(func(int) string { return "ext4" })
+
+	wtDir := filepath.Join(base, "broken-worktree")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: /nonexistent/worktree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "cfg.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: wtDir, IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insp, err := svc.InspectRoot(cfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(insp.Files) != 1 {
+		t.Fatalf("got %d files, want 1", len(insp.Files))
+	}
+	if insp.Files[0].Ownership.GitProvenance != GitUnknown || insp.Files[0].Ownership.WritePolicy != PolicyBlocked {
+		t.Fatalf("broken worktree ownership = %+v, want unknown + blocked", insp.Files[0].Ownership)
+	}
+}
+
+func TestDiffFilePreservesFinalNewlineDifference(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc = svc.WithStatFS(func(int) string { return "ext4" })
+
+	repo := filepath.Join(base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repo, "init", "-b", "main")
+	runGitTest(t, repo, "config", "user.email", "test@example.com")
+	runGitTest(t, repo, "config", "user.name", "Test")
+
+	target := filepath.Join(repo, "cfg.md")
+	if err := os.WriteFile(target, []byte("sample\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repo, "add", "cfg.md")
+	runGitTest(t, repo, "commit", "-m", "init")
+
+	if err := os.WriteFile(target, []byte("sample"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: repo, IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff, err := svc.DiffFile(cfg.ID, "cfg.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !diff.HasDiff {
+		t.Fatalf("expected HasDiff=true for missing trailing newline")
+	}
+	for _, want := range []string{"-sample\n", "+sample\n", "\\ No newline at end of file\n"} {
+		if !strings.Contains(diff.Diff, want) {
+			t.Fatalf("diff missing %q:\n%s", want, diff.Diff)
+		}
+	}
+}
+
+func TestWalkDirChecksStatFSPerLeafFileDescriptor(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rootDir := filepath.Join(base, "root")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	leafPath := filepath.Join(rootDir, "mounted.md")
+	if err := os.WriteFile(leafPath, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	leafInfo, err := os.Lstat(leafPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafDev, leafIno, ok := statDevIno(leafInfo)
+	if !ok {
+		t.Fatal("missing leaf dev/ino")
+	}
+
+	svc = svc.WithStatFS(func(fd int) string {
+		var st syscall.Stat_t
+		if err := syscall.Fstat(fd, &st); err == nil {
+			if uint64(st.Dev) == leafDev && uint64(st.Ino) == leafIno {
+				return "9p"
+			}
+		}
+		return "ext4"
+	})
+
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope: project.ScopePersonal, Tool: "kiro-cli", Surface: project.SurfaceWSLCLI,
+		Path: rootDir, IncludeGlobs: []string{"*.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insp, err := svc.InspectRoot(cfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(insp.Files) != 1 {
+		t.Fatalf("got %d files, want 1", len(insp.Files))
+	}
+	got := insp.Files[0]
+	if got.FSType != "9p" {
+		t.Fatalf("FSType = %q, want 9p", got.FSType)
+	}
+	if got.SnapshotAllowed {
+		t.Fatalf("expected SnapshotAllowed=false on 9p leaf")
+	}
+	if got.Ownership.WritePolicy != "read_only" {
+		t.Fatalf("WritePolicy = %q, want read_only", got.Ownership.WritePolicy)
+	}
+}
