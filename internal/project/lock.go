@@ -273,7 +273,7 @@ func lockScopeFromStateFD(stateFD int, scope Scope, forbidDevIno *[2]uint64) (*s
 // created (O_EXCL) when no store partition holds data; otherwise it fails closed so a
 // replacement inode can never break mutual exclusion with a holder of the old inode.
 func openOrInitLockFile(scopeF *os.File, scope Scope) (*os.File, error) {
-	const base = syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	const base = syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
 	for attempt := 0; attempt < 2; attempt++ {
 		fd, err := syscall.Openat(int(scopeF.Fd()), ".lock", base, 0)
 		if err == nil {
@@ -408,7 +408,7 @@ func lockScopeReadOnlyFromStateFD(stateFD int, scope Scope) (*scopeLock, bool, e
 		return nil, false, err
 	}
 
-	fd, err := syscall.Openat(int(scopeF.Fd()), ".lock", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(scopeF.Fd()), ".lock", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// Treat an uninitialized/empty scope as empty; fail closed if any store partition has files.
@@ -530,7 +530,7 @@ func readJSONFileAt[T any](regDir *os.File, fileName string, defaultVal T, valid
 	if regDir == nil {
 		return defaultVal, nil
 	}
-	fd, err := syscall.Openat(int(regDir.Fd()), fileName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(regDir.Fd()), fileName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return defaultVal, nil
@@ -596,6 +596,9 @@ func writeJSONAtomicAt(regDir *os.File, fileName string, v any) error {
 		return fmt.Errorf("marshal %s: %w", fileName, err)
 	}
 	payload = append(payload, '\n')
+	if len(payload) > maxStoreJSONBytes {
+		return fmt.Errorf("%w: serialized %s exceeds %d bytes", ErrInvalidInput, fileName, maxStoreJSONBytes)
+	}
 	return writeBytesAtomicAt(regDir, fileName, payload)
 }
 

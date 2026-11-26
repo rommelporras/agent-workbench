@@ -1,13 +1,17 @@
 package security_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestConfigStudioSymlinkAndSpecialFileEscapeRejection(t *testing.T) {
@@ -262,4 +266,44 @@ func TestStateStoreSymlinkTamperingFailsClosed(t *testing.T) {
 			t.Fatalf("expected doctor on symlinked scope directory to fail closed")
 		}
 	})
+}
+
+func TestStateStoreFIFOTamperingFailsFastWithoutBlocking(t *testing.T) {
+	runBoundedCLI := func(t *testing.T, stateDir string, args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, agwBinPath, args...)
+		cmd.Env = append(os.Environ(), "AGW_STATE_DIR="+stateDir)
+		err := cmd.Run()
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("agw %v blocked on FIFO without writer", args)
+		}
+		if err == nil {
+			t.Fatalf("agw %v succeeded despite FIFO tampering", args)
+		}
+	}
+
+	for _, kind := range []string{"projects.json", ".lock"} {
+		t.Run("FIFO "+kind, func(t *testing.T) {
+			base := t.TempDir()
+			stateDir := filepath.Join(base, "state")
+			repo := initGitRepo(t, filepath.Join(base, "repo"))
+			runAGWMust(t, stateDir, "project", "add", "--scope", "personal", "--name", "fifo", "--path", repo, "--agent", "codex-cli", "--json")
+
+			target := filepath.Join(stateDir, "personal", ".lock")
+			if kind == "projects.json" {
+				target = filepath.Join(stateDir, "personal", "registry", "projects.json")
+			}
+			if err := os.Remove(target); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(target, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			runBoundedCLI(t, stateDir, "project", "list", "--scope", "personal")
+			runBoundedCLI(t, stateDir, "doctor")
+		})
+	}
 }

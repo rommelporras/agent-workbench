@@ -830,9 +830,17 @@ func normalizeSnapshotSlices(snap *ConfigSnapshot) {
 }
 
 func validateConfigsGitHead(gitDirF *os.File) (bool, error) {
-	fd, err := syscall.Openat(int(gitDirF.Fd()), "HEAD", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(gitDirF.Fd()), "HEAD", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err == nil {
+		var st syscall.Stat_t
+		statErr := syscall.Fstat(fd, &st)
 		_ = syscall.Close(fd)
+		if statErr != nil {
+			return false, fmt.Errorf("fstat configs.git HEAD: %w", statErr)
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+			return false, fmt.Errorf("%w: configs.git HEAD must be a regular file", project.ErrInsecurePermissions)
+		}
 		return false, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -906,7 +914,7 @@ func tightenPrivateTreeAt(dirF *os.File) error {
 			}
 			continue
 		}
-		fd, openErr := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		fd, openErr := syscall.Openat(parentFD, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 		if openErr != nil {
 			if errors.Is(openErr, os.ErrNotExist) {
 				continue
@@ -961,9 +969,18 @@ func writeLooseGitObjectAt(gitDirF *os.File, objType string, payload []byte) (st
 	defer fanoutDir.Close()
 
 	objName := sha[2:]
-	fd, openErr := syscall.Openat(int(fanoutDir.Fd()), objName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, openErr := syscall.Openat(int(fanoutDir.Fd()), objName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if openErr == nil {
 		existing := os.NewFile(uintptr(fd), objName)
+		var st syscall.Stat_t
+		if statErr := syscall.Fstat(fd, &st); statErr != nil {
+			_ = existing.Close()
+			return "", fmt.Errorf("fstat loose object %s: %w", sha, statErr)
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+			_ = existing.Close()
+			return "", fmt.Errorf("%w: loose object %s must be a regular file", project.ErrInsecurePermissions, sha)
+		}
 		_ = existing.Chmod(0o600)
 		_ = existing.Close()
 		return sha, nil

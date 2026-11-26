@@ -115,6 +115,52 @@ func initGitRepo(t *testing.T, dir string) string {
 	return resolved
 }
 
+type trackedServer struct {
+	cmd     *exec.Cmd
+	done    chan struct{}
+	waitErr error
+	outBuf  safeBuffer
+	errBuf  safeBuffer
+}
+
+func launchTrackedAGW(stateDir string, args ...string) (*trackedServer, error) {
+	cmd := exec.Command(agwBinPath, args...)
+	cmd.Env = append(os.Environ(), "AGW_STATE_DIR="+stateDir)
+	ts := &trackedServer{
+		cmd:  cmd,
+		done: make(chan struct{}),
+	}
+	cmd.Stdout = &ts.outBuf
+	cmd.Stderr = &ts.errBuf
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	go func() {
+		ts.waitErr = cmd.Wait()
+		close(ts.done)
+	}()
+	return ts, nil
+}
+
+func (ts *trackedServer) shutdown() {
+	select {
+	case <-ts.done:
+		return
+	default:
+	}
+	if ts.cmd.Process != nil {
+		_ = ts.cmd.Process.Signal(syscall.SIGTERM)
+	}
+	select {
+	case <-ts.done:
+	case <-time.After(3 * time.Second):
+		if ts.cmd.Process != nil {
+			_ = ts.cmd.Process.Kill()
+		}
+		<-ts.done
+	}
+}
+
 func startAGWServer(t *testing.T, stateDir string, extraArgs ...string) (baseURL string, expectedHost string) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -125,33 +171,11 @@ func startAGWServer(t *testing.T, stateDir string, extraArgs ...string) (baseURL
 	_ = ln.Close()
 
 	args := append([]string{"serve", "--port", fmt.Sprintf("%d", port)}, extraArgs...)
-	cmd := exec.Command(agwBinPath, args...)
-	cmd.Env = append(os.Environ(), "AGW_STATE_DIR="+stateDir)
-	var outBuf, errBuf safeBuffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	if err := cmd.Start(); err != nil {
+	ts, err := launchTrackedAGW(stateDir, args...)
+	if err != nil {
 		t.Fatalf("start agw serve: %v", err)
 	}
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-		}
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			<-done
-		}
-	})
+	t.Cleanup(ts.shutdown)
 
 	expectedHost = fmt.Sprintf("localhost:%d", port)
 	baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
@@ -159,8 +183,8 @@ func startAGWServer(t *testing.T, stateDir string, extraArgs ...string) (baseURL
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
-		case waitErr := <-done:
-			t.Fatalf("agw serve exited prematurely (%v)\nstdout:\n%s\nstderr:\n%s", waitErr, outBuf.String(), errBuf.String())
+		case <-ts.done:
+			t.Fatalf("agw serve exited prematurely (%v)\nstdout:\n%s\nstderr:\n%s", ts.waitErr, ts.outBuf.String(), ts.errBuf.String())
 		default:
 		}
 		req, err := http.NewRequest(http.MethodGet, baseURL+"/healthz", nil)
@@ -177,8 +201,38 @@ func startAGWServer(t *testing.T, stateDir string, extraArgs ...string) (baseURL
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("agw serve did not become ready on %s\nstdout:\n%s\nstderr:\n%s", baseURL, outBuf.String(), errBuf.String())
+	t.Fatalf("agw serve did not become ready on %s\nstdout:\n%s\nstderr:\n%s", baseURL, ts.outBuf.String(), ts.errBuf.String())
 	return "", ""
+}
+
+func TestServerStartupFailureDoesNotDeadlockCleanup(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	// Port 0 fails validation immediately so readiness observes early exit before cleanup runs.
+	ts, err := launchTrackedAGW(stateDir, "serve", "--port", "0")
+	if err != nil {
+		t.Fatalf("launchTrackedAGW: %v", err)
+	}
+
+	select {
+	case <-ts.done:
+		if ts.waitErr == nil {
+			t.Fatalf("expected non-zero exit for invalid port 0")
+		}
+	case <-time.After(3 * time.Second):
+		ts.shutdown()
+		t.Fatalf("timed out waiting for early exit")
+	}
+
+	cleanupDone := make(chan struct{})
+	go func() {
+		ts.shutdown()
+		close(cleanupDone)
+	}()
+	select {
+	case <-cleanupDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("server cleanup deadlocked after readiness observed process exit")
+	}
 }
 
 type safeBuffer struct {

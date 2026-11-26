@@ -33,7 +33,7 @@ test-privacy:
 test-browser: build
 	cd web && $(NPM) run test:browser
 
-test-security:
+test-security: sync-static
 	$(GO) test -race -v ./tests/security/...
 
 test: vet test-go test-web test-privacy

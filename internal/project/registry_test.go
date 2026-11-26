@@ -1,13 +1,16 @@
 package project
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func initGitRepo(t *testing.T, dir string) string {
@@ -879,4 +882,204 @@ func TestReadJSONRejectsOversizeStoreFile(t *testing.T) {
 	if _, err := store.ListProjects(ScopePersonal); !errors.Is(err, ErrUnsupportedSchema) {
 		t.Fatalf("oversize ListProjects err = %v, want ErrUnsupportedSchema", err)
 	}
+}
+
+func TestWriteJSONRejectsOversizeAndPreservesPriorBytes(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	repo1 := initGitRepo(t, filepath.Join(base, "repo1"))
+	repo2 := initGitRepo(t, filepath.Join(base, "repo2"))
+
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "seed",
+		RepoPath:      repo1,
+		AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Exact boundary WriteJSONAtomicAt (including trailing '\n') succeeds, while maxStoreJSONBytes+1 fails and preserves prior file.
+	regDir, err := os.Open(filepath.Join(stateDir, "personal", "registry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer regDir.Close()
+
+	probe := struct {
+		SchemaVersion int    `json:"schema_version"`
+		Pad           string `json:"pad"`
+	}{SchemaVersion: SchemaVersion}
+	emptyJSONLen := len("{\n  \"schema_version\": 1,\n  \"pad\": \"\"\n}\n")
+	probe.Pad = strings.Repeat("a", maxStoreJSONBytes-emptyJSONLen)
+	if err := WriteJSONAtomicAt(regDir, "boundary.json", probe); err != nil {
+		t.Fatalf("WriteJSONAtomicAt at exact limit failed: %v", err)
+	}
+	boundaryBytes, err := os.ReadFile(filepath.Join(stateDir, "personal", "registry", "boundary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boundaryBytes) != maxStoreJSONBytes {
+		t.Fatalf("expected boundary.json length %d, got %d", maxStoreJSONBytes, len(boundaryBytes))
+	}
+
+	probe.Pad = strings.Repeat("a", maxStoreJSONBytes-emptyJSONLen+1)
+	if err := WriteJSONAtomicAt(regDir, "boundary.json", probe); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("WriteJSONAtomicAt above limit err = %v, want ErrInvalidInput", err)
+	}
+	afterBoundary, err := os.ReadFile(filepath.Join(stateDir, "personal", "registry", "boundary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(boundaryBytes, afterBoundary) {
+		t.Fatalf("oversize WriteJSONAtomicAt altered boundary.json")
+	}
+	_ = os.Remove(filepath.Join(stateDir, "personal", "registry", "boundary.json"))
+
+	// 2. Real AddProject that would push projects.json past 16 MiB must fail and leave prior projects.json readable & unchanged.
+	stateDir2 := filepath.Join(base, "state2")
+	store2, err := NewStore(stateDir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	largeName := strings.Repeat("a", maxStoreJSONBytes-2048)
+	if _, err := store2.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          largeName,
+		RepoPath:      repo1,
+		AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatalf("seed near-limit project failed: %v", err)
+	}
+	projectsPath2 := filepath.Join(stateDir2, "personal", "registry", projectsFileName)
+	beforeBytes, err := os.ReadFile(projectsPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store2.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          strings.Repeat("b", 4096),
+		RepoPath:      repo2,
+		AllowedAgents: []string{"codex-cli"},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("AddProject crossing 16 MiB err = %v, want ErrInvalidInput", err)
+	}
+	afterBytes, err := os.ReadFile(projectsPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("rejected oversize AddProject modified projects.json on disk")
+	}
+	listed, err := store2.ListProjects(ScopePersonal)
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListProjects after rejected AddProject failed: len=%d err=%v", len(listed), err)
+	}
+	ents, err := os.ReadDir(filepath.Join(stateDir2, "personal", "registry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), ".tmp-") {
+			t.Fatalf("leftover temp file %q after rejected write", ent.Name())
+		}
+	}
+}
+
+func TestFIFOStateFilesFailFastWithoutBlocking(t *testing.T) {
+	runWithTimeout := func(t *testing.T, fn func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			fn()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("operation blocked on FIFO state file without writer")
+		}
+	}
+
+	t.Run("FIFO projects.json", func(t *testing.T) {
+		base := t.TempDir()
+		stateDir := filepath.Join(base, "state")
+		repo := initGitRepo(t, filepath.Join(base, "repo"))
+		store, err := NewStore(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AddProject(AddProjectInput{
+			Scope:         ScopePersonal,
+			Name:          "fifo-proj",
+			RepoPath:      repo,
+			AllowedAgents: []string{"codex-cli"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		projectsPath := filepath.Join(stateDir, "personal", "registry", projectsFileName)
+		if err := os.Remove(projectsPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(projectsPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		runWithTimeout(t, func() {
+			if _, err := store.ListProjects(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+				t.Fatalf("ListProjects on FIFO projects.json err = %v, want ErrInsecurePermissions", err)
+			}
+			if _, err := store.InspectScopeReadOnly(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+				t.Fatalf("InspectScopeReadOnly on FIFO projects.json err = %v, want ErrInsecurePermissions", err)
+			}
+		})
+	})
+
+	t.Run("FIFO .lock file", func(t *testing.T) {
+		base := t.TempDir()
+		stateDir := filepath.Join(base, "state")
+		repo := initGitRepo(t, filepath.Join(base, "repo"))
+		repo2 := initGitRepo(t, filepath.Join(base, "repo2"))
+		store, err := NewStore(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AddProject(AddProjectInput{
+			Scope:         ScopePersonal,
+			Name:          "fifo-lock",
+			RepoPath:      repo,
+			AllowedAgents: []string{"codex-cli"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(stateDir, "personal", ".lock")
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(lockPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		runWithTimeout(t, func() {
+			if _, err := store.ListProjects(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+				t.Fatalf("ListProjects on FIFO .lock err = %v, want ErrInsecurePermissions", err)
+			}
+			if _, err := store.InspectScopeReadOnly(ScopePersonal); !errors.Is(err, ErrInsecurePermissions) {
+				t.Fatalf("InspectScopeReadOnly on FIFO .lock err = %v, want ErrInsecurePermissions", err)
+			}
+			if _, err := store.AddProject(AddProjectInput{
+				Scope:         ScopePersonal,
+				Name:          "second",
+				RepoPath:      repo2,
+				AllowedAgents: []string{"codex-cli"},
+			}); !errors.Is(err, ErrInsecurePermissions) {
+				t.Fatalf("AddProject on FIFO .lock err = %v, want ErrInsecurePermissions", err)
+			}
+		})
+	})
 }

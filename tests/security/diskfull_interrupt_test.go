@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -284,29 +286,187 @@ func TestInterruptedSnapshotCrashRecoveryAndStrictModes(t *testing.T) {
 		t.Fatalf("pending manifest %s should be removed after promotion", pendingPath2)
 	}
 
-	// 3. Abrupt SIGKILL under permissive umask 0022 leaves zero non-0700 dirs or non-0600 files inside configs.git.
+	// 3. Synchronized mid-publication SIGKILL of both agw and its real Git child (in its own process group)
+	// under parent umask 0022 while update-ref holds a live .lock file and refs/agw directories.
+	if err := os.WriteFile(filepath.Join(cfgDir, "agents", "rule.md"), randomHexPayload(t, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("locate git: %v", err)
+	}
+	wrapDir := filepath.Join(base, "git-wrap")
+	waitDir := filepath.Join(base, "git-wait")
+	if err := os.MkdirAll(wrapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(waitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(waitDir, "git.pid")
+	wrapScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+is_update_ref=0
+for arg in "$@"; do
+  if [ "$arg" = "update-ref" ]; then
+    is_update_ref=1
+    break
+  fi
+done
+if [ "$is_update_ref" -eq 0 ]; then
+  exec %q "$@"
+fi
+in_fifo=%q
+out_file=%q
+rm -f "$in_fifo" "$out_file"
+mkfifo -m 0600 "$in_fifo"
+%q "$@" < "$in_fifo" > "$out_file" 2>&1 &
+git_pid=$!
+exec 4>"$in_fifo"
+printf 'start\n' >&4
+cat >&4
+printf 'prepare\n' >&4
+i=0
+while [ "$i" -lt 200 ]; do
+  if grep -q 'prepare: ok' "$out_file" 2>/dev/null; then
+    break
+  fi
+  sleep 0.01
+  i=$((i + 1))
+done
+printf '%%s\n' "$git_pid" > %q
+mv %q %q
+sleep 30
+`, realGit, filepath.Join(waitDir, "git.in"), filepath.Join(waitDir, "git.out"), realGit, pidFile+".tmp", pidFile+".tmp", pidFile)
+	wrapPath := filepath.Join(wrapDir, "git")
+	if err := os.WriteFile(wrapPath, []byte(wrapScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	oldMask := syscall.Umask(0o022)
-	defer syscall.Umask(oldMask)
-	for delay := time.Millisecond; delay <= 30*time.Millisecond; delay += 10 * time.Millisecond {
-		if err := os.WriteFile(filepath.Join(cfgDir, "agents", "rule.md"), randomHexPayload(t, 4096), 0o600); err != nil {
-			t.Fatal(err)
+	maskRestored := false
+	defer func() {
+		if !maskRestored {
+			syscall.Umask(oldMask)
 		}
-		cmd := exec.Command(agwBinPath, "config", "snapshot", "--id", cfgRoot.ID, "--json")
-		cmd.Env = append(os.Environ(), "AGW_STATE_DIR="+stateDir)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
+	}()
+
+	cmd := exec.Command(agwBinPath, "config", "snapshot", "--id", cfgRoot.ID, "--json")
+	cmd.Env = append(os.Environ(),
+		"AGW_STATE_DIR="+stateDir,
+		"PATH="+wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	cmdDone := make(chan error, 1)
+	go func() {
+		cmdDone <- cmd.Wait()
+	}()
+
+	findLockFiles := func() []string {
+		var locks []string
+		_ = filepath.WalkDir(filepath.Join(gitDir, "refs"), func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".lock") {
+				locks = append(locks, p)
+			}
+			return nil
+		})
+		return locks
+	}
+	findPendingManifests := func() []string {
+		ents, err := os.ReadDir(manifestDir)
+		if err != nil {
+			return nil
 		}
-		time.Sleep(delay)
+		var out []string
+		for _, ent := range ents {
+			if strings.HasPrefix(ent.Name(), ".pending-") && strings.HasSuffix(ent.Name(), ".json") {
+				out = append(out, filepath.Join(manifestDir, ent.Name()))
+			}
+		}
+		return out
+	}
+
+	var gitPID int
+	var lockFiles []string
+	syncDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(syncDeadline) {
+		select {
+		case waitErr := <-cmdDone:
+			t.Fatalf("agw snapshot exited unexpectedly before reaching update-ref prepare (%v)", waitErr)
+		default:
+		}
+		if rawPID, err := os.ReadFile(pidFile); err == nil {
+			if parsed, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); convErr == nil && parsed > 0 {
+				lockFiles = findLockFiles()
+				pendingFiles := findPendingManifests()
+				if len(lockFiles) > 0 && len(pendingFiles) > 0 {
+					gitPID = parsed
+					break
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gitPID == 0 || len(lockFiles) == 0 {
 		if cmd.Process != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
-		_ = cmd.Wait()
-		assertPrivateTreeModes(t, gitDir)
+		<-cmdDone
+		t.Fatalf("failed to synchronize mid-publication interruption (gitPID=%d, lockFiles=%v)", gitPID, lockFiles)
 	}
 
-	// Subsequent snapshot reconciles any leftover lock/pending state and keeps fsck clean.
+	if pgid, err := syscall.Getpgid(gitPID); err == nil && pgid > 0 {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	} else {
+		_ = syscall.Kill(gitPID, syscall.SIGKILL)
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+
+	waitErr := <-cmdDone
+	syscall.Umask(oldMask)
+	maskRestored = true
+
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("expected agw to terminate by signal, got err=%v", waitErr)
+	}
+	ws, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("expected SIGKILL termination on agw, got waitStatus=%v", exitErr.Sys())
+	}
+
+	gitDead := false
+	for i := 0; i < 50; i++ {
+		if err := syscall.Kill(gitPID, 0); errors.Is(err, syscall.ESRCH) {
+			gitDead = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !gitDead {
+		t.Fatalf("git child %d remained alive after SIGKILL", gitPID)
+	}
+
+	// Verify the interrupted configs.git tree still holds .lock files and every entry is 0700/0600.
+	if remainingLocks := findLockFiles(); len(remainingLocks) == 0 {
+		t.Fatalf("expected interrupted .lock files inside %s before cleanup", gitDir)
+	} else {
+		assertPrivateTreeModes(t, gitDir)
+		for _, lf := range remainingLocks {
+			if err := os.Remove(lf); err != nil {
+				t.Fatalf("cleanup stale lock %s: %v", lf, err)
+			}
+		}
+	}
+
+	// Subsequent snapshot reconciles any interrupted pending/ref state and keeps fsck clean.
 	runAGWMust(t, stateDir, "config", "snapshot", "--id", cfgRoot.ID, "--json")
+	if remPending := findPendingManifests(); len(remPending) != 0 {
+		t.Fatalf("expected reconciling snapshot to clear pending manifests, remaining=%v", remPending)
+	}
 	runGitFsckStrict(t, gitDir)
 
 	// 4. Missing configs.git/HEAD fails closed with conflict and preserves existing manifests.
