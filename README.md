@@ -2,30 +2,49 @@
 
 A local-first development control plane for switching across multiple AI coding tools (Kiro, Claude Code, Codex, Antigravity) while managing their native configurations safely.
 
-> **Current Status:** **Milestone 0 (Foundation, Foreground Baseline & Browser Isolation)**. Real repositories and native agent configurations remain disconnected until Milestones 1–7.
+> **Current Status:** **Phase 1 Complete (`v0.2` — Milestones 0–8)**. Foreground WSL2 runtime, CLI registry & dual-scope locking, bounded Git inspection, handoffs/recovery, payload-bound redaction & CLI export, read-only Config Studio, allowlisted snapshots, CLI single-file atomic restore, and end-to-end security hardening are implemented and verified.
 
-## Quickstart (Milestone 0)
+## Quickstart (`v0.2`)
 
-Prerequisites: Go 1.24+, Node.js 22+, and npm.
+Prerequisites: Go 1.24+, Node.js 22+, npm, and Git.
 
 ```bash
 # 1. Install frontend dependencies
-cd web && npm install && cd ..
+cd web && npm ci && cd ..
 
 # 2. Build the single Go binary with embedded React/Vite SPA
 make build
 
-# 3. Run in foreground (WSL2 -> http://localhost:47821 in Windows Chrome)
+# 3. Check runtime tools and local state health (read-only)
+./bin/agw doctor
+
+# 4. Run in foreground (WSL2 -> http://localhost:47821 in Windows Chrome)
 ./bin/agw serve
 ```
+
+Private scope HTTP reads remain **disabled by default** (`--enable-personal-reads` / `--enable-work-reads` are explicit opt-in flags acknowledging loopback caller disclosure). High-impact registration, final handoff export (`agw handoff export`), and single-file config restore (`agw config restore`) execute via CLI by default.
+
+## CLI Commands
+
+| Command | Purpose |
+|---|---|
+| `agw serve` | Start foreground `127.0.0.1:<port>` server (`47821` default; opt-in `--enable-personal-reads`, `--enable-work-reads`) |
+| `agw doctor` | Verify Git runtime, state directory permissions (`0700`/`0600`), schema versions, and registered root health |
+| `agw project <list\|add\|rebind\|inspect>` | Manage and inspect registered Git repositories under dual-scope locking |
+| `agw config <list\|add\|inspect\|snapshot\|restore>` | Inspect native config roots, create allowlisted `configs.git` snapshots, and run CLI single-file restore |
+| `agw checkpoint <create\|notes>` | Capture bounded repository fingerprints and update versioned checkpoint advisory notes |
+| `agw handoff <preview\|recover\|export>` | Generate/recover private handoffs, run full-artifact redaction scans, and export via CLI |
+| `agw version` | Print binary version and Go runtime metadata |
 
 ## Verification
 
 ```bash
-make vet         # Go static checks
-make test-go     # Go unit & browser-isolation security tests (-race)
-make test-web    # TypeScript typecheck
-make test-browser # Real-browser Playwright security suite (compiled embedded SPA)
+make vet          # Go static checks
+make test-go      # Full Go unit, integration, and security tests (-race)
+make test-security # End-to-end lifecycle, cross-process race, disk-full, and symlink-escape tests (-race)
+make test-web     # TypeScript typecheck
+make test-privacy # Privacy scanner self-tests and tracked-file hygiene scan
+make test-browser # Real-browser Playwright security & accessibility suite (compiled embedded SPA)
 ```
 
 ## Documentation

@@ -28,7 +28,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/snapshots"
 )
 
-var version = "0.2.0-m7"
+var version = "0.2.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -67,7 +67,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — Milestone 7")
+	fmt.Fprintln(w, "Agent Workbench (agw) — v0.2 (Phase 1)")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
@@ -811,7 +811,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "agw doctor (Milestone 7)\n")
+	fmt.Fprintf(stdout, "agw doctor (v0.2)\n")
 	fmt.Fprintf(stdout, "  version          : %s\n", version)
 	fmt.Fprintf(stdout, "  go runtime       : %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(stdout, "  git runtime      : %s\n", gitStatus)

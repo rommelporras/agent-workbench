@@ -399,10 +399,10 @@ func TestProjectRouteMatchingAndMethodEnforcement(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 	routes := map[string][]string{
-		"/api/v1/projects":             {http.MethodGet, http.MethodHead},
-		"/api/v1/projects/{id}":        {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots":         {http.MethodGet, http.MethodHead},
-		"/api/v1/checkpoints/{id}/notes":  {http.MethodPut},
+		"/api/v1/projects":                          {http.MethodGet, http.MethodHead},
+		"/api/v1/projects/{id}":                     {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots":                      {http.MethodGet, http.MethodHead},
+		"/api/v1/checkpoints/{id}/notes":            {http.MethodPut},
 		"/api/v1/config-roots/{id}/files":           {http.MethodGet, http.MethodHead},
 		"/api/v1/config-roots/{id}/diff":            {http.MethodGet, http.MethodHead},
 		"/api/v1/config-roots/{id}/snapshots":       {http.MethodGet, http.MethodHead, http.MethodPost},

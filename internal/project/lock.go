@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	dirPerm  os.FileMode = 0o700
-	filePerm os.FileMode = 0o600
+	dirPerm           os.FileMode = 0o700
+	filePerm          os.FileMode = 0o600
+	maxStoreJSONBytes             = 16 << 20
 )
 
 type scopeLock struct {
@@ -550,9 +551,12 @@ func readJSONFileAt[T any](regDir *os.File, fileName string, defaultVal T, valid
 		return defaultVal, err
 	}
 
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxStoreJSONBytes+1))
 	if err != nil {
 		return defaultVal, fmt.Errorf("read %s: %w", fileName, err)
+	}
+	if len(data) > maxStoreJSONBytes {
+		return defaultVal, fmt.Errorf("%w: store file %s exceeds %d bytes", ErrUnsupportedSchema, fileName, maxStoreJSONBytes)
 	}
 	if len(data) == 0 {
 		return defaultVal, fmt.Errorf("%w: empty store file %s", ErrUnsupportedSchema, fileName)

@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	maxSmokeBodyBytes   = 4 << 10   // 4 KiB
+	maxSmokeBodyBytes   = 4 << 10 // 4 KiB
 	maxSmokeMsgLen      = 256
 	maxHandoffBodyBytes = 128 << 10 // 128 KiB
 )
@@ -37,14 +37,14 @@ type Options struct {
 	EnableWorkReads     bool
 }
 
-// Server hosts the Milestone 0-4 embedded SPA and browser-isolated API.
+// Server hosts the Phase 1 embedded SPA and browser-isolated API.
 type Server struct {
-	auth       security.Authority
-	version    string
-	instanceID string
-	smokeCount atomic.Int64
-	staticFS   fs.FS
-	logger     *slog.Logger
+	auth         security.Authority
+	version      string
+	instanceID   string
+	smokeCount   atomic.Int64
+	staticFS     fs.FS
+	logger       *slog.Logger
 	opts         Options
 	handoffs     *handoff.Service
 	redactions   *redaction.Service
@@ -134,20 +134,20 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 	mux.HandleFunc("/", s.handleStatic)
 
 	apiRoutes := map[string][]string{
-		"/api/v1/health":                     {http.MethodGet, http.MethodHead},
-		"/api/v1/smoke":                      {http.MethodPost},
-		"/api/v1/projects":                   {http.MethodGet, http.MethodHead},
-		"/api/v1/projects/{id}":              {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots":                  {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/files":       {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/diff":        {http.MethodGet, http.MethodHead},
-		"/api/v1/config-roots/{id}/snapshots":   {http.MethodGet, http.MethodHead, http.MethodPost},
+		"/api/v1/health":                            {http.MethodGet, http.MethodHead},
+		"/api/v1/smoke":                             {http.MethodPost},
+		"/api/v1/projects":                          {http.MethodGet, http.MethodHead},
+		"/api/v1/projects/{id}":                     {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots":                      {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/files":           {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/diff":            {http.MethodGet, http.MethodHead},
+		"/api/v1/config-roots/{id}/snapshots":       {http.MethodGet, http.MethodHead, http.MethodPost},
 		"/api/v1/config-roots/{id}/restore-preview": {http.MethodPost},
-		"/api/v1/checkpoints":                {http.MethodPost},
-		"/api/v1/checkpoints/{id}/notes":     {http.MethodPut},
-		"/api/v1/handoffs":                   {http.MethodGet, http.MethodHead},
-		"/api/v1/handoffs/preview":           {http.MethodPost},
-		"/api/v1/handoffs/recover":           {http.MethodPost},
+		"/api/v1/checkpoints":                       {http.MethodPost},
+		"/api/v1/checkpoints/{id}/notes":            {http.MethodPut},
+		"/api/v1/handoffs":                          {http.MethodGet, http.MethodHead},
+		"/api/v1/handoffs/preview":                  {http.MethodPost},
+		"/api/v1/handoffs/recover":                  {http.MethodPost},
 	}
 
 	secured := security.Wrap(auth, apiRoutes, mux)
@@ -204,8 +204,8 @@ func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 		enabledScopes = []project.Scope{}
 	}
 	if len(enabledScopes) > 0 {
-		milestone = "m5"
-		ceiling = "gated-m5"
+		milestone = "v0.2"
+		ceiling = "gated-v0.2"
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
 		"status":              "ok",

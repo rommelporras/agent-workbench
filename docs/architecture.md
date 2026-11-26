@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Architecture
 
-> **Status:** Phase 1 Architecture (pre-implementation security gates incorporated; Milestone 0 foundation implemented).
+> **Status:** Phase 1 Architecture — **Implemented (`v0.2`, Milestones 0–8)**.
 
 ## 1. Product Thesis & Non-Goals
 

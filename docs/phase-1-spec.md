@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Phase 1 Specification
 
-> **Status:** Phase 1 Specification (pre-implementation security gates incorporated; Milestone 0 implemented).
+> **Status:** Phase 1 Specification — **Implemented (`v0.2`, Milestones 0–8)**.
 
 ## 1. Release Strategy & Trust Boundary
 
@@ -119,7 +119,7 @@ Both interfaces share the same Go internal services. Project and config-root reg
 | `/api/v1/config-roots` | `GET` | List registered config roots (work scope gated) |
 | `/api/v1/config-roots/{id}/files` | `GET` | Browse allowlisted files & ownership (work scope gated) |
 | `/api/v1/config-roots/{id}/diff` | `GET` | Compare file revisions (work scope gated) |
-| `/api/v1/config-roots/{id}/snapshots` | `POST` | Create allowlisted snapshot (opt-in scope) |
+| `/api/v1/config-roots/{id}/snapshots` | `GET` \| `POST` | List or create allowlisted snapshots (work scope gated / opt-in scope) |
 | `/api/v1/config-roots/{id}/restore-preview` | `POST` | Preview single-file restore & `RestorePreview` (execute via `agw config restore`) |
 
 ---
@@ -144,4 +144,4 @@ Automated tests and CI start in **Milestone 0** and expand with every milestone:
 
 ## 7. Pre-Implementation Sign-Off
 
-All pre-implementation security and architecture review gates are incorporated into [`architecture.md`](architecture.md) and this specification. Milestone 0 foundation is implemented and verified.
+All pre-implementation security and architecture review gates are incorporated into [`architecture.md`](architecture.md) and this specification. Phase 1 (`v0.2`, Milestones 0–8) is implemented and verified.

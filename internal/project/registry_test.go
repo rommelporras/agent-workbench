@@ -838,3 +838,45 @@ func TestWriterFailsClosedWhenPopulatedScopeLosesLock(t *testing.T) {
 		t.Fatalf(".lock must not be recreated, lstat err = %v", err)
 	}
 }
+
+func TestReadJSONRejectsOversizeStoreFile(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	repoDir := initGitRepo(t, filepath.Join(base, "repo"))
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddProject(AddProjectInput{
+		Scope:         ScopePersonal,
+		Name:          "p",
+		RepoPath:      repoDir,
+		AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	projectsPath := filepath.Join(stateDir, "personal", "registry", "projects.json")
+	prefix := []byte(`{"schema_version":1,"projects":[]}`)
+
+	exactPayload := make([]byte, maxStoreJSONBytes)
+	copy(exactPayload, prefix)
+	for i := len(prefix); i < len(exactPayload); i++ {
+		exactPayload[i] = ' '
+	}
+	if err := os.WriteFile(projectsPath, exactPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ListProjects(ScopePersonal); err != nil {
+		t.Fatalf("exact limit ListProjects err = %v, want nil", err)
+	}
+
+	payload := append(exactPayload, ' ')
+	if err := os.WriteFile(projectsPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.ListProjects(ScopePersonal); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("oversize ListProjects err = %v, want ErrUnsupportedSchema", err)
+	}
+}

@@ -571,7 +571,7 @@ func (s *Service) persistHandoff(
 		if !taskMap.ClassificationHistoryChecked {
 			floor, err = historicalTaskFloor(taskDir, proj, taskMap.TaskID)
 			if err != nil {
-				return err
+				return mapProjectErr(err)
 			}
 		}
 		// Merge the requested raise before publication. A concurrent raise wins;

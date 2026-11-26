@@ -27,14 +27,21 @@ function getFreePort(): Promise<number> {
   });
 }
 
-async function waitForHealthz(port: number, proc: ChildProcess, stderrChunks: string[]): Promise<void> {
+async function waitForHealthz(port: number, proc: ChildProcess, logChunks: string[]): Promise<void> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (proc.exitCode !== null) {
-      throw new Error(`agw exited early (${proc.exitCode}): ${stderrChunks.join("")}`);
+      throw new Error(`agw exited early (${proc.exitCode}): ${logChunks.join("")}`);
     }
     try {
       const ok = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (v: boolean) => {
+          if (!settled) {
+            settled = true;
+            resolve(v);
+          }
+        };
         const req = http.request(
           {
             host: "127.0.0.1",
@@ -45,10 +52,14 @@ async function waitForHealthz(port: number, proc: ChildProcess, stderrChunks: st
           },
           (res) => {
             res.resume();
-            resolve(res.statusCode === 200);
+            finish(res.statusCode === 200);
           },
         );
-        req.on("error", () => resolve(false));
+        req.setTimeout(1000, () => {
+          req.destroy();
+          finish(false);
+        });
+        req.on("error", () => finish(false));
         req.end();
       });
       if (ok) return;
@@ -57,7 +68,7 @@ async function waitForHealthz(port: number, proc: ChildProcess, stderrChunks: st
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  throw new Error(`agw did not become ready on port ${port}: ${stderrChunks.join("")}`);
+  throw new Error(`agw did not become ready on port ${port}: ${logChunks.join("")}`);
 }
 
 test.describe("Milestone 0 browser isolation against compiled embedded SPA", () => {
@@ -71,12 +82,13 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
     attackerPort = await getFreePort();
 
     const binPath = path.resolve(currentDir, "../../../bin/agw");
-    const stderrChunks: string[] = [];
+    const logChunks: string[] = [];
     agwProc = spawn(binPath, ["serve", "--port", String(agwPort)], {
       stdio: ["ignore", "pipe", "pipe"],
     });
-    agwProc.stderr?.on("data", (chunk) => stderrChunks.push(String(chunk)));
-    await waitForHealthz(agwPort, agwProc, stderrChunks);
+    agwProc.stdout?.on("data", (chunk) => logChunks.push(String(chunk)));
+    agwProc.stderr?.on("data", (chunk) => logChunks.push(String(chunk)));
+    await waitForHealthz(agwPort, agwProc, logChunks);
 
     attackerServer = http.createServer((req, res) => {
       if (req.url === "/frame") {
@@ -202,7 +214,37 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
       await attackPage.close();
     }
 
-    // 4. Await a fresh same-origin GET /api/v1/health response and verify server-side smoke_count === 1.
+    // 4. Same-origin zero-login M0 ceiling blocks private reads & CLI-only endpoints.
+    const ceilingStatuses = await page.evaluate(async () => {
+      const headers = { "X-AGW-Request": "1" };
+      const getProjects = await fetch("/api/v1/projects", { headers });
+      const getHandoffs = await fetch("/api/v1/handoffs", { headers });
+      const getConfigs = await fetch("/api/v1/config-roots", { headers });
+      const postExport = await fetch("/api/v1/handoffs/export", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const postRestore = await fetch("/api/v1/config-roots/cfg_0011223344556677/restore", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      return {
+        getProjects: getProjects.status,
+        getHandoffs: getHandoffs.status,
+        getConfigs: getConfigs.status,
+        postExport: postExport.status,
+        postRestore: postRestore.status,
+      };
+    });
+    expect(ceilingStatuses.getProjects).toBe(403);
+    expect(ceilingStatuses.getHandoffs).toBe(403);
+    expect(ceilingStatuses.getConfigs).toBe(403);
+    expect([403, 404]).toContain(ceilingStatuses.postExport);
+    expect([403, 404]).toContain(ceilingStatuses.postRestore);
+
+    // 5. Await a fresh same-origin GET /api/v1/health response and verify server-side smoke_count === 1.
     const healthRespPromise = page.waitForResponse(
       (r) => r.url() === `http://localhost:${agwPort}/api/v1/health` && r.request().method() === "GET",
     );
@@ -280,13 +322,36 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       { env: cliEnv, encoding: "utf8" },
     );
 
-    const stderrChunks: string[] = [];
+    const workRepoDir = path.join(tmpRoot, "work-repo");
+    fs.mkdirSync(workRepoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: workRepoDir });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: workRepoDir });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workRepoDir });
+    fs.writeFileSync(path.join(workRepoDir, "README.md"), "# Hidden Work Repo\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: workRepoDir });
+    execFileSync("git", ["commit", "-m", "init work"], { cwd: workRepoDir });
+    execFileSync(
+      binPath,
+      ["project", "add", "--scope", "work", "--name", "hidden-work-secret-proj", "--path", workRepoDir, "--agent", "kiro-cli", "--classification", "sensitive", "--json"],
+      { env: cliEnv, encoding: "utf8" },
+    );
+    const workCfgDir = path.join(tmpRoot, "work-cfg-root");
+    fs.mkdirSync(path.join(workCfgDir, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(workCfgDir, "agents", "work-only.md"), "# Work Only\n", "utf8");
+    execFileSync(
+      binPath,
+      ["config", "add", "--scope", "work", "--tool", "kiro-cli", "--path", workCfgDir, "--include-glob", "**", "--json"],
+      { env: cliEnv, encoding: "utf8" },
+    );
+
+    const logChunks: string[] = [];
     m3Proc = spawn(binPath, ["serve", "--port", String(m3Port), "--enable-personal-reads"], {
       env: cliEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    m3Proc.stderr?.on("data", (chunk) => stderrChunks.push(String(chunk)));
-    await waitForHealthz(m3Port, m3Proc, stderrChunks);
+    m3Proc.stdout?.on("data", (chunk) => logChunks.push(String(chunk)));
+    m3Proc.stderr?.on("data", (chunk) => logChunks.push(String(chunk)));
+    await waitForHealthz(m3Port, m3Proc, logChunks);
   });
 
   test.afterAll(async () => {
@@ -319,9 +384,9 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
 
-    await expect(page.locator("h1")).toHaveText("Local Control Plane — Milestone 5");
+    await expect(page.locator("h1")).toHaveText("Local Control Plane — Phase 1 (v0.2)");
     await expect(page.getByText("Opt-In HTTP Scope (personal)")).toBeVisible();
-    await expect(page.locator("aside")).toContainText("M5");
+    await expect(page.locator("aside")).toContainText("v0.2");
 
     const preview = page.getByTestId("safe-markdown-preview");
     await expect(preview).toBeVisible();
@@ -522,6 +587,99 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
       expect(overflow, `horizontal overflow at ${vp.width}`).toBe(false);
     }
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
+  test("Milestone 8 scope isolation, accessibility landmarks, heading order, and keyboard focus semantics", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    let expected403Count = 0;
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        if (msg.text().includes("403")) {
+          expected403Count += 1;
+          return;
+        }
+        errors.push(`console:${msg.text()}`);
+      }
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+
+    // Work scope remains completely isolated when only --enable-personal-reads is active.
+    const bodyText = await page.locator("body").innerText();
+    expect(bodyText).not.toContain("hidden-work-secret-proj");
+    expect(bodyText).not.toContain("work-cfg-root");
+
+    const scopeStatuses = await page.evaluate(async () => {
+      const headers = { "X-AGW-Request": "1" };
+      const proj = await fetch("/api/v1/projects?scope=work", { headers });
+      const cfgs = await fetch("/api/v1/config-roots?scope=work", { headers });
+      const hofs = await fetch("/api/v1/handoffs?scope=work", { headers });
+      return { proj: proj.status, cfgs: cfgs.status, hofs: hofs.status };
+    });
+    expect(scopeStatuses).toEqual({ proj: 403, cfgs: 403, hofs: 403 });
+    expect(expected403Count).toBeLessThanOrEqual(3);
+
+    // Landmark, current-page navigation, and sequential heading hierarchy checks.
+    await expect(page.locator("header")).toHaveCount(1);
+    await expect(page.locator('nav[aria-label="Primary"]')).toHaveCount(1);
+    await expect(page.locator('nav[aria-label="Primary"] a[aria-current="page"]')).toHaveCount(1);
+    await expect(page.locator("main")).toHaveCount(1);
+    const headings = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((el) => Number(el.tagName.slice(1))),
+    );
+    expect(headings.length).toBeGreaterThanOrEqual(2);
+    expect(headings[0]).toBe(1);
+    expect(headings.filter((l) => l === 1).length).toBe(1);
+    for (let i = 1; i < headings.length; i++) {
+      expect(headings[i] - headings[i - 1], "heading level must not skip upward").toBeLessThanOrEqual(1);
+    }
+
+    // Keyboard Tab traversal reaches interactive controls with visible :focus-visible rings.
+    const focusTargets = [
+      { tag: "A", textContains: "Overview" },
+      { tag: "BUTTON", textContains: "Refresh Status" },
+      { tag: "INPUT", ariaLabel: "Smoke payload message" },
+      { tag: "BUTTON", textContains: "Run Smoke" },
+    ];
+    for (const target of focusTargets) {
+      await page.keyboard.press("Tab");
+      const focused = await page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (!el) return null;
+        const style = getComputedStyle(el);
+        return {
+          tag: el.tagName,
+          text: el.textContent?.trim() ?? "",
+          ariaLabel: el.getAttribute("aria-label") ?? "",
+          focusVisible: el.matches(":focus-visible"),
+          boxShadow: style.boxShadow,
+          outlineStyle: style.outlineStyle,
+        };
+      });
+      expect(focused).not.toBeNull();
+      expect(focused!.tag).toBe(target.tag);
+      if (target.textContains) {
+        expect(focused!.text).toContain(target.textContains);
+      }
+      if (target.ariaLabel) {
+        expect(focused!.ariaLabel).toBe(target.ariaLabel);
+      }
+      expect(focused!.focusVisible).toBe(true);
+      expect(focused!.boxShadow !== "none" || focused!.outlineStyle !== "none").toBe(true);
+    }
+
+    // Both desktop and split-screen viewports render cleanly with zero horizontal overflow.
+    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+      await page.setViewportSize(vp);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+      expect(overflow, `horizontal overflow at ${vp.width}`).toBe(false);
+    }
+
     expect(errors).toEqual([]);
     await context.close();
   });

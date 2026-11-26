@@ -108,7 +108,7 @@ export default function App() {
               variant={scopeUnknown ? "secondary" : hasEnabledReads ? "outline" : "success"}
               className={hasEnabledReads ? "border-amber-500/40 bg-amber-500/15 text-amber-300" : undefined}
             >
-              {scopeUnknown ? (loadingHealth ? "..." : "ERR") : hasEnabledReads ? (health?.milestone ?? "m5").toUpperCase() : "M0"}
+              {scopeUnknown ? (loadingHealth ? "..." : "ERR") : hasEnabledReads ? (health?.milestone ?? "v0.2") : "M0"}
             </Badge>
           </div>
 
@@ -180,7 +180,7 @@ export default function App() {
           <header className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 pb-5">
             <div className="min-w-0">
               <h1 className="text-xl font-semibold tracking-tight">
-                Local Control Plane — {hasEnabledReads ? "Milestone 5" : "Milestone 0"}
+                Local Control Plane — {hasEnabledReads ? "Phase 1 (v0.2)" : "Milestone 0"}
               </h1>
               <p className="text-sm text-zinc-400 mt-0.5">
                 Foreground WSL2 baseline with browser-isolation &amp; single-port authority checks.
@@ -355,21 +355,21 @@ export default function App() {
             <CardContent>
               <div className="grid grid-cols-1 gap-3 md:grid-cols-3 text-sm">
                 <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
-                  <div className="font-medium text-emerald-300">M0 · Foundation (Active)</div>
+                  <div className="font-medium text-emerald-300">M0 · Foundation (Verified)</div>
                   <p className="text-xs text-zinc-400 mt-1">
                     Go + embedded SPA, Host/Origin/Fetch-Metadata/CSP, CI &amp; browser tests.
                   </p>
                 </div>
                 <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                  <div className="font-medium text-zinc-200">M1–M4 · v0.1 Handoffs</div>
+                  <div className="font-medium text-zinc-200">M1–M4 · v0.1 Handoffs (Verified)</div>
                   <p className="text-xs text-zinc-400 mt-1">
                     CLI registry, bounded Git fingerprint, checkpoints, redaction &amp; CLI export.
                   </p>
                 </div>
                 <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                  <div className="font-medium text-zinc-200">M5–M8 · v0.2 Config Studio</div>
+                  <div className="font-medium text-zinc-200">M5–M8 · v0.2 Config Studio (Verified)</div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Per-file ownership, allowlisted blob snapshots, CLI single-file restore.
+                    Per-file ownership, allowlisted blob snapshots, CLI single-file restore &amp; hardening.
                   </p>
                 </div>
               </div>

@@ -1,6 +1,6 @@
 # Opt-in user systemd unit for Agent Workbench (agw) on WSL2 Ubuntu.
 # See docs/setup.md for qualification requirements (lingering, idle timers, IT policy)
-# before enabling. Milestone 0's supported baseline is foreground `agw serve`.
+# before enabling. Phase 1's supported baseline is foreground `agw serve`.
 #
 # Install:
 #   mkdir -p ~/.config/systemd/user

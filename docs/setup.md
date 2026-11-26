@@ -1,12 +1,15 @@
 # Agent Workbench (`agw`) — Setup & Runtime Guide
 
-## 1. Supported Milestone 0 Baseline (Foreground WSL2)
+## 1. Supported Foreground Baseline (WSL2, `v0.2`)
 
-Milestone 0's supported baseline is running `agw serve` in a foreground WSL2 Ubuntu terminal and opening it in your Windows 11 browser:
+Agent Workbench's supported baseline is running `agw serve` in a foreground WSL2 Ubuntu terminal and opening it in your Windows 11 browser:
 
 ```bash
 # Build the compiled embedded binary
 make build
+
+# Verify runtime dependencies and state directory health (read-only)
+./bin/agw doctor
 
 # Run in foreground on 127.0.0.1:47821
 ./bin/agw serve

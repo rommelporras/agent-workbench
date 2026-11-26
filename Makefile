@@ -3,7 +3,7 @@ NPM ?= npm
 BIN := bin/agw
 STATIC_DIR := internal/server/static
 
-.PHONY: all build build-web sync-static vet test-go test-web test-privacy test-browser test clean
+.PHONY: all build build-web sync-static vet test-go test-web test-privacy test-browser test-security test clean
 
 all: build
 
@@ -32,6 +32,9 @@ test-privacy:
 
 test-browser: build
 	cd web && $(NPM) run test:browser
+
+test-security:
+	$(GO) test -race -v ./tests/security/...
 
 test: vet test-go test-web test-privacy
 
