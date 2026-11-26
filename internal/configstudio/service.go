@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agent-workbench/agent-workbench/internal/project"
 )
@@ -348,25 +349,30 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 
 	var totalBytes int64
 	readCandidate := func(relPath string, f *os.File, info os.FileInfo) {
+		if !utf8.ValidString(relPath) {
+			out.ManifestComplete = false
+			out.Warnings = append(out.Warnings, "skipped a filename that cannot be represented in JSON")
+			return
+		}
 		if info.Size() > int64(maxFileBytes) {
 			out.ManifestComplete = false
-			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped %s: exceeds %d bytes", relPath, maxFileBytes))
+			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped file exceeding %d bytes", maxFileBytes))
 			return
 		}
 		buf, readErr := io.ReadAll(io.LimitReader(f, int64(maxFileBytes)+1))
 		if readErr != nil {
 			out.ManifestComplete = false
-			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped %s: read error: %v", relPath, readErr))
+			out.Warnings = append(out.Warnings, "skipped unreadable file")
 			return
 		}
 		if len(buf) > maxFileBytes {
 			out.ManifestComplete = false
-			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped %s: exceeds %d bytes", relPath, maxFileBytes))
+			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped file exceeding %d bytes", maxFileBytes))
 			return
 		}
 		if totalBytes+int64(len(buf)) > int64(maxTotalBytes) {
 			out.ManifestComplete = false
-			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped %s: snapshot total exceeds %d bytes", relPath, maxTotalBytes))
+			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped file exceeding snapshot total of %d bytes", maxTotalBytes))
 			return
 		}
 		totalBytes += int64(len(buf))
@@ -391,11 +397,16 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 			return SnapshotCollection{}, fmt.Errorf("%w: snapshots unsupported on %s", ErrUnsupportedFS, fileFSType)
 		}
 		fileID := filepath.Base(cfgRoot.ExpectedResolvedPath)
+		if !utf8.ValidString(fileID) {
+			out.ManifestComplete = false
+			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped non-UTF-8 path %q: manifest requires valid UTF-8", fileID))
+			return out, nil
+		}
 		browseAllowed, snapshotAllowed, reason := evaluateRegularRootEligibility(cfgRoot)
 		snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, fileFSType)
 		if !snapshotAllowed {
 			if reason != "" {
-				out.Warnings = append(out.Warnings, fmt.Sprintf("excluded %s: %s", fileID, reason))
+				out.Warnings = append(out.Warnings, "file excluded by snapshot policy")
 			}
 			return out, nil
 		}
@@ -423,7 +434,7 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 		entries, readErr := dirFile.ReadDir(-1)
 		if readErr != nil {
 			out.ManifestComplete = false
-			out.Warnings = append(out.Warnings, fmt.Sprintf("unable to read %s: %v", relDir, readErr))
+			out.Warnings = append(out.Warnings, "unable to read directory")
 			return nil
 		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
@@ -442,21 +453,26 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 			mode, _, _, lerr := lstatAt(int(dirFile.Fd()), name)
 			if lerr != nil {
 				out.ManifestComplete = false
-				out.Warnings = append(out.Warnings, fmt.Sprintf("inaccessible %s: %v", rel, lerr))
+				out.Warnings = append(out.Warnings, "inaccessible entry")
 				continue
 			}
 			if mode&os.ModeSymlink != 0 {
-				out.Warnings = append(out.Warnings, fmt.Sprintf("skipped symlink %s", rel))
+				out.Warnings = append(out.Warnings, "skipped symlink")
 				continue
 			}
 			if mode.IsDir() {
+				if !utf8.ValidString(rel) {
+					out.ManifestComplete = false
+					out.Warnings = append(out.Warnings, fmt.Sprintf("skipped non-UTF-8 directory %q: manifest requires valid UTF-8", rel))
+					continue
+				}
 				if isMandatoryExcluded(rel) || isMandatoryExcluded(path.Join(rel, "_")) {
 					continue
 				}
 				subDir, subErr := openSubdirNoFollow(int(dirFile.Fd()), name)
 				if subErr != nil {
 					out.ManifestComplete = false
-					out.Warnings = append(out.Warnings, fmt.Sprintf("inaccessible directory %s: %v", rel, subErr))
+					out.Warnings = append(out.Warnings, "inaccessible directory")
 					continue
 				}
 				walkErr := walk(subDir, rel)
@@ -467,7 +483,12 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 				continue
 			}
 			if !mode.IsRegular() {
-				out.Warnings = append(out.Warnings, fmt.Sprintf("skipped special file %s", rel))
+				out.Warnings = append(out.Warnings, "skipped special file")
+				continue
+			}
+			if !utf8.ValidString(rel) {
+				out.ManifestComplete = false
+				out.Warnings = append(out.Warnings, fmt.Sprintf("skipped non-UTF-8 path %q: manifest requires valid UTF-8", rel))
 				continue
 			}
 			browseAllowed, snapshotAllowed, reason := EvaluateEligibility(cfgRoot, rel)
@@ -483,14 +504,14 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 			}
 			if !snapshotAllowed {
 				if reason != "" {
-					out.Warnings = append(out.Warnings, fmt.Sprintf("excluded %s: %s", rel, reason))
+					out.Warnings = append(out.Warnings, "file excluded by snapshot policy")
 				}
 				continue
 			}
 			leafF, leafInfo, leafErr := openLeafRegularNoFollow(int(dirFile.Fd()), name)
 			if leafErr != nil {
 				out.ManifestComplete = false
-				out.Warnings = append(out.Warnings, fmt.Sprintf("inaccessible file %s: %v", rel, leafErr))
+				out.Warnings = append(out.Warnings, "inaccessible file")
 				continue
 			}
 			leafFSType := s.statFSFn(int(leafF.Fd()))
@@ -498,7 +519,7 @@ func (s *Service) CollectSnapshotBuffers(rootID string, maxFileBytes, maxTotalBy
 			if !snapshotAllowed {
 				_ = leafF.Close()
 				if reason != "" {
-					out.Warnings = append(out.Warnings, fmt.Sprintf("excluded %s: %s", rel, reason))
+					out.Warnings = append(out.Warnings, "file excluded by snapshot policy")
 				}
 				continue
 			}

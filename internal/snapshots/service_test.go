@@ -58,13 +58,18 @@ func TestSnapshotExcludesSecretsAndNeverWritesSecretBlobs(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	for _, name := range []string{syntheticSecret + ".md", syntheticSecret + ".skip", "invalid-\xff.md"} {
+		if err := os.WriteFile(filepath.Join(rootDir, "agents", name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
 		Scope:                project.ScopePersonal,
 		Tool:                 "kiro-cli",
 		Surface:              project.SurfaceWSLCLI,
 		Path:                 rootDir,
-		IncludeGlobs:         []string{"agents/**"},
-		SnapshotExcludeGlobs: []string{"agents/settings.json"},
+		IncludeGlobs:         []string{"**"},
+		SnapshotExcludeGlobs: []string{"agents/settings.json", "agents/*.skip"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -91,12 +96,40 @@ func TestSnapshotExcludesSecretsAndNeverWritesSecretBlobs(t *testing.T) {
 
 	// Verify configs.git contains zero objects matching the secret.
 	gitDir := filepath.Join(store.StateDir(), "personal", "snapshots", "configs.git")
-	out, err := exec.Command("git", "--git-dir", gitDir, "rev-list", "--objects", "--all").CombinedOutput()
+	out, err := exec.Command("git", "--git-dir", gitDir, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)").CombinedOutput()
 	if err != nil {
-		t.Fatalf("rev-list: %v\n%s", err, out)
+		t.Fatalf("enumerate all objects: %v", err)
 	}
-	if strings.Contains(string(out), "leaky.md") || strings.Contains(string(out), "settings.json") {
-		t.Fatalf("excluded file present in configs.git objects:\n%s", out)
+	var blobs int
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if fields[0] != "blob" {
+			continue
+		}
+		data, err := exec.Command("git", "--git-dir", gitDir, "cat-file", "blob", fields[1]).Output()
+		if err != nil || string(data) != "# clean agent\n" {
+			t.Fatal("unexpected blob in private object store")
+		}
+		blobs++
+	}
+	if blobs != 1 {
+		t.Fatalf("found %d blobs, want one", blobs)
+	}
+	err = filepath.Walk(gitDir, func(_ string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		want := os.FileMode(0600)
+		if info.IsDir() {
+			want = 0700
+		}
+		if info.Mode().Perm() != want {
+			t.Errorf("mode %o, want %o", info.Mode().Perm(), want)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	blob, err := svc.ReadSnapshotBlob(cfg.ID, snap.ID, "agents/clean.md")
@@ -198,7 +231,23 @@ func TestSnapshotCrashRecoveryRollForwardAndRollback(t *testing.T) {
 	}
 	_ = rootManifestDirF.Close()
 
-	// ListSnapshots reconciles both: rolls forward the published ref, rolls back the orphan.
+	// A read cannot publish the matching pending manifest or delete the orphan.
+	visible, err := svc.ListSnapshots(cfg.ID)
+	if err != nil || len(visible) != 1 || visible[0].Reason != "crash-test" {
+		t.Fatalf("read interrupted state: %v %+v", err, visible)
+	}
+	pending, err := os.ReadDir(rootManifestDir)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("read mutated pending files: %v %v", pending, err)
+	}
+	for _, ent := range pending {
+		if !strings.HasPrefix(ent.Name(), ".pending-") {
+			t.Fatal("read published pending manifest")
+		}
+	}
+	if err := svc.ReconcileScope(project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
 	snaps, err := svc.ListSnapshots(cfg.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -341,5 +390,150 @@ func TestSnapshotExcludes9pLeafAndRejectsSymlinkedStateDir(t *testing.T) {
 	}
 	if _, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID}); !errors.Is(err, project.ErrInsecurePermissions) {
 		t.Fatalf("expected ErrInsecurePermissions on symlinked snapshots dir, got %v", err)
+	}
+}
+
+func TestSnapshotRedactsSecretFilenameRejectsSecretReasonAndEnforces0700_0600(t *testing.T) {
+	base, store, _, svc := setupSnapshotTest(t, "ext4")
+	rootDir := filepath.Join(base, "kiro")
+	if err := os.MkdirAll(filepath.Join(rootDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "good.md"), []byte("# ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secretToken := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", secretToken+".md"), []byte("clean body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Non-UTF-8 filename on ext4 must be skipped cleanly so manifest & git tree agree.
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "bad\xffname.md"), []byte("nonutf8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"agents/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "token=" + secretToken}); !errors.Is(err, ErrPolicyDenied) {
+		t.Fatalf("expected ErrPolicyDenied for secret in reason, got %v", err)
+	}
+
+	snap, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "safe reason"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.ManifestComplete {
+		t.Fatalf("expected ManifestComplete=false when secret/non-UTF-8 files skipped")
+	}
+	if len(snap.FileManifest) != 1 || snap.FileManifest[0].RelativePath != "agents/good.md" {
+		t.Fatalf("unexpected manifest: %+v", snap.FileManifest)
+	}
+	joined := strings.Join(snap.CaptureWarnings, "\n")
+	if strings.Contains(joined, secretToken) {
+		t.Fatalf("secret token leaked in capture_warnings: %s", joined)
+	}
+	if !strings.Contains(joined, "[REDACTED_PATH]") {
+		t.Fatalf("expected [REDACTED_PATH] in warnings, got: %s", joined)
+	}
+
+	// Walk entire snapshots store and assert 0700 dirs and 0600 regular files.
+	snapshotsRoot := filepath.Join(store.StateDir(), "personal", "snapshots")
+	if err := filepath.WalkDir(snapshotsRoot, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		perm := info.Mode().Perm()
+		if d.IsDir() {
+			if perm != 0o700 {
+				t.Fatalf("dir %s has perm %04o, want 0700", p, perm)
+			}
+		} else if info.Mode().IsRegular() {
+			if perm != 0o600 {
+				t.Fatalf("file %s has perm %04o, want 0600", p, perm)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnapshotReadIsSideEffectFreeAndPendingErrorsFailClosed(t *testing.T) {
+	base, store, _, svc := setupSnapshotTest(t, "ext4")
+	rootDir := filepath.Join(base, "kiro")
+	if err := os.MkdirAll(filepath.Join(rootDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "agents", "a.md"), []byte("# a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "kiro-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         rootDir,
+		IncludeGlobs: []string{"agents/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	boom := errors.New("crash before final manifest")
+	svc.beforeManifestPublishHook = func() error { return boom }
+	if _, err := svc.CreateSnapshot(CreateSnapshotInput{RootID: cfg.ID, Reason: "pending-read"}); !errors.Is(err, boom) {
+		t.Fatalf("expected boom, got %v", err)
+	}
+	svc.beforeManifestPublishHook = nil
+
+	// ListSnapshots surfaces the pending snapshot whose ref landed, WITHOUT mutating disk.
+	snaps, err := svc.ListSnapshots(cfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snaps) != 1 || snaps[0].Reason != "pending-read" {
+		t.Fatalf("unexpected snaps: %+v", snaps)
+	}
+	rootManifestDir := filepath.Join(store.StateDir(), "personal", "snapshots", "manifests", cfg.ID)
+	if _, err := os.Stat(filepath.Join(rootManifestDir, snaps[0].ID+".json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ListSnapshots must not publish final manifest; stat err=%v", err)
+	}
+	pendingPath := filepath.Join(rootManifestDir, ".pending-"+snaps[0].ID+".json")
+	if _, err := os.Stat(pendingPath); err != nil {
+		t.Fatalf("ListSnapshots must not remove pending manifest: %v", err)
+	}
+
+	// Explicit ReconcileScope durably publishes final manifest and removes pending.
+	if err := svc.ReconcileScope(project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(rootManifestDir, snaps[0].ID+".json")); err != nil {
+		t.Fatalf("expected final manifest after ReconcileScope: %v", err)
+	}
+	if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected pending manifest removed after ReconcileScope, got err=%v", err)
+	}
+
+	// Corrupt/unsupported pending manifest must fail closed and NOT be deleted.
+	badPending := filepath.Join(rootManifestDir, ".pending-snap_deadbeefdeadbeef.json")
+	if err := os.WriteFile(badPending, []byte(`{"schema_version":999}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReconcileScope(project.ScopePersonal); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("expected ErrUnsupportedSchema on unsupported pending manifest, got %v", err)
+	}
+	if _, err := os.Stat(badPending); err != nil {
+		t.Fatalf("unsupported pending manifest must be preserved on fail-closed error: %v", err)
 	}
 }

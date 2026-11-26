@@ -135,6 +135,44 @@ type matchSpan struct {
 	severity string
 }
 
+// RedactText replaces every matched secret span in text with [REDACTED:<rule_id>].
+func RedactText(text string) string {
+	if text == "" {
+		return ""
+	}
+	var spans []matchSpan
+	for _, rule := range defaultRules {
+		for _, loc := range rule.re.FindAllStringIndex(text, -1) {
+			spans = append(spans, matchSpan{
+				start:  loc[0],
+				end:    loc[1],
+				ruleID: rule.id,
+			})
+		}
+	}
+	if len(spans) == 0 {
+		return text
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	var b strings.Builder
+	cursor := 0
+	for _, sp := range spans {
+		if sp.start < cursor {
+			continue
+		}
+		b.WriteString(text[cursor:sp.start])
+		b.WriteString("[REDACTED:" + sp.ruleID + "]")
+		cursor = sp.end
+	}
+	b.WriteString(text[cursor:])
+	return b.String()
+}
+
 // ScanText inspects a single named text field against defaultRules, returning
 // deterministic findings with zero raw secret context.
 func ScanText(location, text string) []RedactionFinding {
