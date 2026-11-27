@@ -2,8 +2,6 @@
 
 > **Status:** Architecture — **Implemented (`Phase 1` `v0.2` + `Phase 1.2` CLI Validator Runner + `Phase 2A` Read-Only Multi-Repo Task Board)**.
 
-The task board pins each repository ancestor before reading allowlisted Markdown files. Validators use the same no-follow directory walk.
-
 ## 1. Product Thesis & Non-Goals
 
 **Agent Workbench (`agw`)** is a local-first development control plane for switching across multiple AI coding tools (such as Kiro, Claude Code, Codex, and Antigravity) while managing their native configurations safely.
@@ -201,6 +199,9 @@ Listener bind (`127.0.0.1:<port>`), exact `Host` (`localhost:<port>`), and canon
 - HTTP endpoints **never** accept raw filesystem paths; clients pass registered `project_id` / `root_id` and validated relative `file_id` values resolved server-side.
 
 ### 5.4 Fail-Closed Path Confinement
+
+The task board pins each repository ancestor before reading allowlisted Markdown files. Validators use the same no-follow directory walk. The scope read lock keeps the registration stable until checklist reads finish.
+
 String-prefix checks on resolved paths are insufficient. Workbench uses FD-confined directory traversal and leaf access (`openat(..., O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)` combined with `fstat` and `statfs` filesystem-type checks from §4.4, mapping `ELOOP`/`ENXIO` fail-closed) rather than trusting lexical paths or `os.Root` alone:
 
 | Edge Case | Required Behavior |

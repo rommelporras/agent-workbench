@@ -54,9 +54,12 @@ func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Boar
 		return Board{}, err
 	}
 
-	collected := make([]scopeData, 0, len(selected))
+	out := Board{
+		GeneratedAt: s.now().UTC(),
+		Scopes:      selected,
+		Projects:    []ProjectBoard{},
+	}
 	for _, sc := range selected {
-		sd := scopeData{scope: sc}
 		err := s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
 			if !exists || scopeDir == nil {
 				return nil
@@ -65,6 +68,7 @@ func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Boar
 			if err != nil {
 				return err
 			}
+			sd := scopeData{scope: sc}
 			if projectFilter != "" {
 				var matched []project.Project
 				for _, p := range projs {
@@ -96,61 +100,10 @@ func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Boar
 			sd.tasks = tasks
 			sd.checkpoints = chks
 			sd.handoffs = hofs
-			return nil
+			return out.appendScopeLocked(sd)
 		})
 		if err != nil {
 			return Board{}, mapBoardErr(err)
-		}
-		if len(sd.projects) > 0 {
-			collected = append(collected, sd)
-		}
-	}
-
-	out := Board{
-		GeneratedAt: s.now().UTC(),
-		Scopes:      selected,
-		Projects:    []ProjectBoard{},
-	}
-
-	for _, sd := range collected {
-		tasksByProject := make(map[string][]project.TaskMapping)
-		for _, t := range sd.tasks {
-			if t.Classification != "" && !validBoardClassification(sd.scope, t.Classification) {
-				return Board{}, fmt.Errorf("%w: invalid task classification", project.ErrUnsupportedSchema)
-			}
-			tasksByProject[t.ProjectID] = append(tasksByProject[t.ProjectID], t)
-		}
-		chksByKey := make(map[string][]handoff.Checkpoint)
-		for _, c := range sd.checkpoints {
-			key := c.ProjectID + "/" + c.TaskID
-			chksByKey[key] = append(chksByKey[key], c)
-		}
-		hofsByKey := make(map[string][]handoff.Handoff)
-		for _, h := range sd.handoffs {
-			if !validBoardClassification(sd.scope, h.Classification) {
-				return Board{}, fmt.Errorf("%w: invalid historical handoff classification", project.ErrUnsupportedSchema)
-			}
-			key := h.ProjectID + "/" + h.TaskID
-			hofsByKey[key] = append(hofsByKey[key], h)
-		}
-
-		for _, p := range sd.projects {
-			if !validBoardClassification(p.Scope, p.DefaultClassification) {
-				return Board{}, fmt.Errorf("%w: invalid default classification", project.ErrUnsupportedSchema)
-			}
-			pb := buildProjectBoard(p, tasksByProject[p.ID], chksByKey, hofsByKey)
-			out.Projects = append(out.Projects, pb)
-			out.Summary.ProjectCount++
-			out.Summary.TrackedTaskCount += len(pb.TrackedTasks)
-			for _, tt := range pb.TrackedTasks {
-				out.Summary.CheckpointCount += tt.CheckpointCount
-				out.Summary.HandoffCount += tt.HandoffCount
-			}
-			for _, doc := range pb.ChecklistDocs {
-				out.Summary.ChecklistOpen += doc.OpenCount
-				out.Summary.ChecklistDone += doc.DoneCount
-				out.Summary.ChecklistTotal += doc.TotalCount
-			}
 		}
 	}
 
@@ -171,6 +124,50 @@ func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Boar
 	})
 
 	return out, nil
+}
+
+// Keep the registration stable until all reads from its repository finish.
+func (out *Board) appendScopeLocked(sd scopeData) error {
+	tasksByProject := make(map[string][]project.TaskMapping)
+	for _, t := range sd.tasks {
+		if t.Classification != "" && !validBoardClassification(sd.scope, t.Classification) {
+			return fmt.Errorf("%w: invalid task classification", project.ErrUnsupportedSchema)
+		}
+		tasksByProject[t.ProjectID] = append(tasksByProject[t.ProjectID], t)
+	}
+	chksByKey := make(map[string][]handoff.Checkpoint)
+	for _, c := range sd.checkpoints {
+		key := c.ProjectID + "/" + c.TaskID
+		chksByKey[key] = append(chksByKey[key], c)
+	}
+	hofsByKey := make(map[string][]handoff.Handoff)
+	for _, h := range sd.handoffs {
+		if !validBoardClassification(sd.scope, h.Classification) {
+			return fmt.Errorf("%w: invalid historical handoff classification", project.ErrUnsupportedSchema)
+		}
+		key := h.ProjectID + "/" + h.TaskID
+		hofsByKey[key] = append(hofsByKey[key], h)
+	}
+
+	for _, p := range sd.projects {
+		if !validBoardClassification(p.Scope, p.DefaultClassification) {
+			return fmt.Errorf("%w: invalid default classification", project.ErrUnsupportedSchema)
+		}
+		pb := buildProjectBoard(p, tasksByProject[p.ID], chksByKey, hofsByKey)
+		out.Projects = append(out.Projects, pb)
+		out.Summary.ProjectCount++
+		out.Summary.TrackedTaskCount += len(pb.TrackedTasks)
+		for _, tt := range pb.TrackedTasks {
+			out.Summary.CheckpointCount += tt.CheckpointCount
+			out.Summary.HandoffCount += tt.HandoffCount
+		}
+		for _, doc := range pb.ChecklistDocs {
+			out.Summary.ChecklistOpen += doc.OpenCount
+			out.Summary.ChecklistDone += doc.DoneCount
+			out.Summary.ChecklistTotal += doc.TotalCount
+		}
+	}
+	return nil
 }
 
 func buildProjectBoard(
