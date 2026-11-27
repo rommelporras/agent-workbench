@@ -41,6 +41,7 @@ jobs:
       - name: Go format, vet, and scrubbed-env race tests
         run: |
           make fmt-check vet
+          mkdir -p "${RUNNER_TEMP}/gocache" "${RUNNER_TEMP}/gotmp"
           HOME=/nonexistent GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
             GOCACHE="${RUNNER_TEMP}/gocache" GOMODCACHE="$(go env GOMODCACHE)" GOTMPDIR="${RUNNER_TEMP}/gotmp" \
             make test-go

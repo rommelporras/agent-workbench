@@ -69,28 +69,29 @@ type RedactionFinding struct {
 
 // RedactionReport records a payload-bound scan and policy evaluation for a Handoff.
 type RedactionReport struct {
-	SchemaVersion           int                `json:"schema_version"`
-	ID                      string             `json:"id"`
-	HandoffID               string             `json:"handoff_id"`
-	ProjectID               string             `json:"project_id"`
-	TaskID                  string             `json:"task_id"`
-	Scope                   project.Scope      `json:"scope"`
-	DeliveryChannel         string             `json:"delivery_channel"`
-	ExportPayloadSHA256     string             `json:"export_payload_sha256"`
-	ScannerRevision         int                `json:"scanner_revision"`
-	PolicyRevision          int                `json:"policy_revision"`
-	NotesRevision           int                `json:"notes_revision"`
-	EvidenceNotesRevision   int                `json:"evidence_notes_revision"`
-	TargetAgent             string             `json:"target_agent"`
-	EffectiveClassification string             `json:"effective_classification"`
-	ScanOutcome             string             `json:"scan_outcome"`
-	Findings                []RedactionFinding `json:"findings"`
-	BlockedByPolicy         bool               `json:"blocked_by_policy"`
-	BlockReasons            []string           `json:"block_reasons"`
-	ApprovedByUser          bool               `json:"approved_by_user"`
-	ApprovedAt              *time.Time         `json:"approved_at,omitempty"`
-	ApprovalExpiresAt       *time.Time         `json:"approval_expires_at,omitempty"`
-	CreatedAt               time.Time          `json:"created_at"`
+	SchemaVersion               int                `json:"schema_version"`
+	ID                          string             `json:"id"`
+	HandoffID                   string             `json:"handoff_id"`
+	ProjectID                   string             `json:"project_id"`
+	TaskID                      string             `json:"task_id"`
+	Scope                       project.Scope      `json:"scope"`
+	DeliveryChannel             string             `json:"delivery_channel"`
+	ExportPayloadSHA256         string             `json:"export_payload_sha256"`
+	ScannerRevision             int                `json:"scanner_revision"`
+	PolicyRevision              int                `json:"policy_revision"`
+	NotesRevision               int                `json:"notes_revision"`
+	EvidenceNotesRevision       int                `json:"evidence_notes_revision"`
+	EvidenceObservedTestsDigest string             `json:"evidence_observed_tests_digest,omitempty"`
+	TargetAgent                 string             `json:"target_agent"`
+	EffectiveClassification     string             `json:"effective_classification"`
+	ScanOutcome                 string             `json:"scan_outcome"`
+	Findings                    []RedactionFinding `json:"findings"`
+	BlockedByPolicy             bool               `json:"blocked_by_policy"`
+	BlockReasons                []string           `json:"block_reasons"`
+	ApprovedByUser              bool               `json:"approved_by_user"`
+	ApprovedAt                  *time.Time         `json:"approved_at,omitempty"`
+	ApprovalExpiresAt           *time.Time         `json:"approval_expires_at,omitempty"`
+	CreatedAt                   time.Time          `json:"created_at"`
 }
 
 // ExportResult describes a verified, delivered sanitized handoff export.

@@ -33,6 +33,7 @@ import (
 var version = "0.2.0"
 
 func main() {
+	_ = executil.CloseNonStdioFDsOnExec()
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -1444,7 +1445,10 @@ func runValidatorRun(args []string, stdout, stderr io.Writer) int {
 			val.ID, val.ExecutableResolvedPath, val.Mode, val.ProjectID, val.ID, val.ProjectRegistrationRevision, val.DefinitionRevision)
 		return 1
 	}
-	res, err := svc.RunValidator(context.Background(), validators.RunValidatorInput{
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := svc.RunValidator(sigCtx, validators.RunValidatorInput{
 		ProjectID:                  *projID,
 		ValidatorID:                *valID,
 		CheckpointID:               *chkID,

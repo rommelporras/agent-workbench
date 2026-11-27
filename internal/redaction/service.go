@@ -115,11 +115,11 @@ func (s *Service) PreviewRedaction(input PreviewInput, allowedScopes ...project.
 		if err != nil {
 			return mapHandoffErr(err)
 		}
-		notesRev, evidenceRev, err := s.handoffs.CurrentCheckpointNotesRevisionsLocked(scopeDir, curHof)
+		notesRev, evidenceRev, liveObservedDigest, err := s.handoffs.CurrentCheckpointFreshnessLocked(scopeDir, curHof)
 		if err != nil {
 			return mapHandoffErr(err)
 		}
-		if err := validateHandoffNotesFreshness(curHof, notesRev, evidenceRev, ErrConflict); err != nil {
+		if err := validateHandoffNotesFreshness(curHof, notesRev, evidenceRev, liveObservedDigest, ErrConflict); err != nil {
 			return err
 		}
 
@@ -136,26 +136,27 @@ func (s *Service) PreviewRedaction(input PreviewInput, allowedScopes ...project.
 			return err
 		}
 		report = RedactionReport{
-			SchemaVersion:           SchemaVersion,
-			ID:                      redID,
-			HandoffID:               curHof.ID,
-			ProjectID:               curHof.ProjectID,
-			TaskID:                  curHof.TaskID,
-			Scope:                   curHof.Scope,
-			DeliveryChannel:         channel,
-			ExportPayloadSHA256:     payloadSHA,
-			ScannerRevision:         s.scannerRevision,
-			PolicyRevision:          proj.PolicyRevision,
-			NotesRevision:           notesRev,
-			EvidenceNotesRevision:   evidenceRev,
-			TargetAgent:             targetAgent,
-			EffectiveClassification: effectiveClass,
-			ScanOutcome:             scanOutcome,
-			Findings:                findings,
-			BlockedByPolicy:         len(blockReasons) > 0,
-			BlockReasons:            blockReasons,
-			ApprovedByUser:          false,
-			CreatedAt:               s.now(),
+			SchemaVersion:               SchemaVersion,
+			ID:                          redID,
+			HandoffID:                   curHof.ID,
+			ProjectID:                   curHof.ProjectID,
+			TaskID:                      curHof.TaskID,
+			Scope:                       curHof.Scope,
+			DeliveryChannel:             channel,
+			ExportPayloadSHA256:         payloadSHA,
+			ScannerRevision:             s.scannerRevision,
+			PolicyRevision:              proj.PolicyRevision,
+			NotesRevision:               notesRev,
+			EvidenceNotesRevision:       evidenceRev,
+			EvidenceObservedTestsDigest: liveObservedDigest,
+			TargetAgent:                 targetAgent,
+			EffectiveClassification:     effectiveClass,
+			ScanOutcome:                 scanOutcome,
+			Findings:                    findings,
+			BlockedByPolicy:             len(blockReasons) > 0,
+			BlockReasons:                blockReasons,
+			ApprovedByUser:              false,
+			CreatedAt:                   s.now(),
 		}
 
 		taskDir, closeAll, err := project.EnsureTaskDirAt(scopeDir, redactionsDirName, curHof.ProjectID, curHof.TaskID)
@@ -480,11 +481,11 @@ func (s *Service) verifyReportLiveStateLocked(
 	if err != nil {
 		return "", "", "", mapHandoffErr(err)
 	}
-	notesRev, evidenceRev, err := s.handoffs.CurrentCheckpointNotesRevisionsLocked(scopeDir, curHof)
+	notesRev, evidenceRev, liveObservedDigest, err := s.handoffs.CurrentCheckpointFreshnessLocked(scopeDir, curHof)
 	if err != nil {
 		return "", "", "", mapHandoffErr(err)
 	}
-	if err := validateHandoffNotesFreshness(curHof, notesRev, evidenceRev, ErrApprovalInvalid); err != nil {
+	if err := validateHandoffNotesFreshness(curHof, notesRev, evidenceRev, liveObservedDigest, ErrApprovalInvalid); err != nil {
 		return "", "", "", err
 	}
 
@@ -514,13 +515,14 @@ func (s *Service) verifyReportLiveStateLocked(
 		return "", "", "", fmt.Errorf("%w: scope, target_agent, or effective_classification changed since report creation", ErrApprovalInvalid)
 	}
 	if report.NotesRevision != notesRev || report.EvidenceNotesRevision != evidenceRev ||
+		report.EvidenceObservedTestsDigest != liveObservedDigest ||
 		report.PolicyRevision != proj.PolicyRevision || report.ScannerRevision != s.scannerRevision {
-		return "", "", "", fmt.Errorf("%w: notes_revision, policy_revision, or scanner_revision changed since report creation", ErrApprovalInvalid)
+		return "", "", "", fmt.Errorf("%w: notes_revision, observed_tests, policy_revision, or scanner_revision changed since report creation", ErrApprovalInvalid)
 	}
 	return effectiveClass, payload, payloadSHA, nil
 }
 
-func validateHandoffNotesFreshness(curHof handoff.Handoff, notesRev, evidenceRev int, staleErr error) error {
+func validateHandoffNotesFreshness(curHof handoff.Handoff, notesRev, evidenceRev int, liveObservedDigest string, staleErr error) error {
 	if curHof.SourceNotesRevision != notesRev {
 		return fmt.Errorf("%w: handoff %s notes_revision %d is stale (checkpoint is at %d); regenerate handoff preview",
 			staleErr, curHof.ID, curHof.SourceNotesRevision, notesRev)
@@ -539,6 +541,10 @@ func validateHandoffNotesFreshness(curHof handoff.Handoff, notesRev, evidenceRev
 	if evidenceChkID != "" && evidenceChkID != notesChkID && evidenceRev != 0 {
 		return fmt.Errorf("%w: evidence checkpoint %s received newer notes (notes_revision=%d); regenerate handoff preview",
 			staleErr, evidenceChkID, evidenceRev)
+	}
+	if evidenceChkID != "" && handoff.ObservedTestsDigest(curHof.MachineVerified.ObservedTests) != liveObservedDigest {
+		return fmt.Errorf("%w: evidence checkpoint %s observed tests changed since handoff %s creation; regenerate handoff preview",
+			staleErr, evidenceChkID, curHof.ID)
 	}
 	return nil
 }

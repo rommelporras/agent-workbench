@@ -62,10 +62,11 @@ type Service struct {
 	limits   gitops.Limits
 	now      func() time.Time
 
-	mu              sync.Mutex
-	activeProjects  map[string]bool
-	beforeExecHook  func() error
-	beforeSpawnHook func() error
+	mu               sync.Mutex
+	activeProjects   map[string]bool
+	beforeExecHook   func() error
+	beforeSpawnHook  func() error
+	beforeAttachHook func() error
 }
 
 // NewService constructs a validator Service backed by store and hofSvc.
@@ -85,13 +86,14 @@ func NewService(store *project.Store, hofSvc *handoff.Service) (*Service, error)
 // WithLimits returns a shallow copy using custom Git inspection limits (for tests).
 func (s *Service) WithLimits(limits gitops.Limits) *Service {
 	return &Service{
-		store:           s.store,
-		handoffs:        s.handoffs,
-		limits:          limits,
-		now:             s.now,
-		activeProjects:  make(map[string]bool),
-		beforeExecHook:  s.beforeExecHook,
-		beforeSpawnHook: s.beforeSpawnHook,
+		store:            s.store,
+		handoffs:         s.handoffs,
+		limits:           limits,
+		now:              s.now,
+		activeProjects:   make(map[string]bool),
+		beforeExecHook:   s.beforeExecHook,
+		beforeSpawnHook:  s.beforeSpawnHook,
+		beforeAttachHook: s.beforeAttachHook,
 	}
 }
 
@@ -137,8 +139,10 @@ func (s *Service) AddValidator(input AddValidatorInput) (Validator, error) {
 	if err != nil {
 		return Validator{}, err
 	}
-	if _, err := resolveWorktreeDir(proj.RepoPath, relSubdir); err != nil {
+	if wd, _, err := openWorktreeDirFD(proj.RepoPath, relSubdir); err != nil {
 		return Validator{}, err
+	} else {
+		_ = wd.Close()
 	}
 
 	cmdRef := fmt.Sprintf("%s:%s#%s", label, filepath.Base(resolvedExe), cmdRefDigest)
@@ -398,7 +402,19 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 		return RunResult{}, fmt.Errorf("%w: invalid validator timeout %d", ErrUnsupportedSchema, val.TimeoutSeconds)
 	}
 
-	releaseSlot, err := s.acquireProjectRunSlot(proj.ID)
+	var targetChk handoff.Checkpoint
+	if input.CheckpointID != "" {
+		chk, err := s.handoffs.GetCheckpoint(input.CheckpointID, proj.Scope)
+		if err != nil {
+			return RunResult{}, mapHandoffErr(err)
+		}
+		if chk.ProjectID != proj.ID || chk.Scope != proj.Scope {
+			return RunResult{}, fmt.Errorf("%w: checkpoint %s does not belong to project %s in %s scope", ErrCrossScopeConflict, chk.ID, proj.ID, proj.Scope)
+		}
+		targetChk = chk
+	}
+
+	releaseSlot, err := s.acquireProjectRunSlot(proj.Scope, proj.ID)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -414,8 +430,8 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 		return RunResult{}, fmt.Errorf("%w: registered repository path or git_common_dir drifted since registration", ErrConflict)
 	}
 
-	// Inspect pinned executable once before pre-run git capture, then re-open and hold the
-	// verified descriptor after pre-run inspection to close path-swap TOCTOU gaps.
+	// Inspect pinned executable once before pre-run git capture, then re-open into a sealed
+	// immutable executable descriptor and pinned working-directory FD right before spawn.
 	if s.beforeExecHook != nil {
 		if err := s.beforeExecHook(); err != nil {
 			return RunResult{}, err
@@ -429,9 +445,10 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 	if resolvedExe != val.ExecutableResolvedPath || liveSHA != val.ExecutableSHA256 {
 		return RunResult{}, fmt.Errorf("%w: pinned validator executable changed since registration", ErrBinaryDrift)
 	}
-	workDir, err := resolveWorktreeDir(proj.RepoPath, val.WorktreeRelSubdir)
-	if err != nil {
+	if wdCheck, _, err := openWorktreeDirFD(proj.RepoPath, val.WorktreeRelSubdir); err != nil {
 		return RunResult{}, err
+	} else {
+		_ = wdCheck.Close()
 	}
 
 	preInsp, preErr := gitops.InspectWithOptions(ctx, proj.RepoPath, s.limits, gitops.InspectOptions{
@@ -442,7 +459,8 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 		return RunResult{}, fmt.Errorf("%w: pre-run git capture failed: %v", ErrConflict, preErr)
 	}
 
-	// Revalidate registration/validator and pin an open regular-file descriptor immediately before spawn.
+	// Revalidate registration/validator and pin both a sealed executable memfd and the exact
+	// working-directory descriptor immediately before spawn.
 	curVal, curProj, err := s.loadValidatedForRun(val.ID, proj.ID, []project.Scope{proj.Scope})
 	if err != nil {
 		return RunResult{}, err
@@ -455,7 +473,7 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 		curProj.GitCommonDir != proj.GitCommonDir {
 		return RunResult{}, fmt.Errorf("%w: project or validator definition changed before execution", ErrConflict)
 	}
-	exeF, resolvedExe, liveSHA, err := openVerifiedExecutableFD(val.ExecutableResolvedPath, proj.RepoPath, proj.GitCommonDir, false)
+	exeF, resolvedExe, liveSHA, err := openSealedVerifiedExecutableFD(val.ExecutableResolvedPath, proj.RepoPath, proj.GitCommonDir, false)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -463,11 +481,20 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 	if resolvedExe != val.ExecutableResolvedPath || liveSHA != val.ExecutableSHA256 {
 		return RunResult{}, fmt.Errorf("%w: pinned validator executable changed before spawn", ErrBinaryDrift)
 	}
+	workDirF, _, err := openWorktreeDirFD(proj.RepoPath, val.WorktreeRelSubdir)
+	if err != nil {
+		return RunResult{}, err
+	}
+	defer workDirF.Close()
 
 	if s.beforeSpawnHook != nil {
 		if err := s.beforeSpawnHook(); err != nil {
 			return RunResult{}, err
 		}
+	}
+
+	if err := executil.CloseNonStdioFDsOnExec(); err != nil {
+		return RunResult{}, fmt.Errorf("harden child file descriptors: %w", err)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "agw-val-*")
@@ -483,11 +510,11 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
 
-	// Execute via the already-verified open file descriptor (/proc/self/fd/<fd>) so a concurrent
-	// rename at val.ExecutableResolvedPath cannot swap the executing inode.
+	// Execute via the sealed read-only memfd (/proc/self/fd/<fd>) and pinned working-directory FD
+	// so neither concurrent path swaps nor in-place binary writes can alter what runs.
 	cmd := exec.CommandContext(runCtx, fmt.Sprintf("/proc/self/fd/%d", exeF.Fd()), val.FixedArgv...)
 	cmd.Args[0] = val.ExecutableResolvedPath
-	cmd.Dir = workDir
+	cmd.Dir = fmt.Sprintf("/proc/self/fd/%d", workDirF.Fd())
 	cmd.Env = executil.SanitizedValidatorEnv(tmpDir)
 	cmd.Stdin = nil
 	cmd.ExtraFiles = nil
@@ -499,8 +526,14 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 
 	startedAt := s.now()
 	startMono := time.Now()
-	runErr := cmd.Run()
+	if startErr := cmd.Start(); startErr != nil {
+		runtime.KeepAlive(exeF)
+		runtime.KeepAlive(workDirF)
+		return RunResult{}, fmt.Errorf("start validator %s: %w", val.ID, startErr)
+	}
+	runErr := cmd.Wait()
 	runtime.KeepAlive(exeF)
+	runtime.KeepAlive(workDirF)
 	durationMS := time.Since(startMono).Milliseconds()
 	if durationMS < 1 {
 		durationMS = 1
@@ -526,25 +559,13 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 		return RunResult{}, fmt.Errorf("%w: post-run git capture failed: %v", ErrConflict, postErr)
 	}
 
-	// Revalidate project registration, validator definition, and on-disk binary after execution.
+	// Revalidate on-disk binary after execution.
 	postExe, postSHA, err := inspectPinnedExecutable(val.ExecutableResolvedPath, proj.RepoPath, proj.GitCommonDir, false)
 	if err != nil {
 		return RunResult{}, err
 	}
 	if postExe != val.ExecutableResolvedPath || postSHA != val.ExecutableSHA256 {
 		return RunResult{}, fmt.Errorf("%w: pinned validator executable changed during execution", ErrBinaryDrift)
-	}
-	reVal, reProj, err := s.loadValidatedForRun(val.ID, proj.ID, []project.Scope{proj.Scope})
-	if err != nil {
-		return RunResult{}, err
-	}
-	if reVal.Disabled ||
-		reVal.DefinitionRevision != val.DefinitionRevision ||
-		reVal.ExecutableSHA256 != val.ExecutableSHA256 ||
-		reProj.RegistrationRevision != proj.RegistrationRevision ||
-		reProj.RepoPath != proj.RepoPath ||
-		reProj.GitCommonDir != proj.GitCommonDir {
-		return RunResult{}, fmt.Errorf("%w: project or validator definition changed during execution", ErrConflict)
 	}
 
 	worktreeChanged := preInsp.WorktreeFingerprint == "" ||
@@ -581,10 +602,80 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 	)
 	observed = normalized[0]
 
+	if s.beforeAttachHook != nil {
+		if err := s.beforeAttachHook(); err != nil {
+			return RunResult{}, err
+		}
+	}
+
+	// Revalidate live validator + project and (if requested) attach the observation under ONE
+	// scope lock transaction so concurrent disable/rebind cannot slip between check and attach.
+	var reVal Validator
+	var attached bool
+	if input.CheckpointID != "" {
+		if strings.TrimSpace(postInsp.WorktreeFingerprint) == "" {
+			return RunResult{}, fmt.Errorf("%w: cannot attach observed test without captured post-run worktree_fingerprint", ErrConflict)
+		}
+		err = s.store.WithScopeWriteLock(proj.Scope, func(scopeDir *os.File) error {
+			curV, curP, err := s.loadValidatedInScopeLocked(scopeDir, proj.Scope, val.ID, proj.ID)
+			if err != nil {
+				return err
+			}
+			if curV.Disabled ||
+				curV.DefinitionRevision != val.DefinitionRevision ||
+				curV.ExecutableSHA256 != val.ExecutableSHA256 ||
+				curP.RegistrationRevision != proj.RegistrationRevision ||
+				curP.RepoPath != proj.RepoPath ||
+				curP.GitCommonDir != proj.GitCommonDir {
+				return fmt.Errorf("%w: project or validator definition changed during execution", ErrConflict)
+			}
+			if _, err := s.handoffs.AttachObservedTestInScopeLocked(scopeDir, curP.Scope, curP.ID, targetChk.TaskID, handoff.AttachObservedTestInput{
+				CheckpointID:                 input.CheckpointID,
+				ExpectedProjectID:            curP.ID,
+				ExpectedScope:                curP.Scope,
+				ExpectedRegistrationRevision: curP.RegistrationRevision,
+				ExpectedWorktreeFingerprint:  postInsp.WorktreeFingerprint,
+				Test:                         observed,
+			}); err != nil {
+				return mapHandoffErr(err)
+			}
+			reVal = curV
+			attached = true
+			return nil
+		})
+		if err != nil {
+			return RunResult{}, err
+		}
+	} else {
+		err = s.store.WithScopeReadLock(proj.Scope, func(scopeDir *os.File, exists bool) error {
+			if !exists || scopeDir == nil {
+				return fmt.Errorf("%w: scope %s unavailable", ErrNotFound, proj.Scope)
+			}
+			curV, curP, err := s.loadValidatedInScopeLocked(scopeDir, proj.Scope, val.ID, proj.ID)
+			if err != nil {
+				return err
+			}
+			if curV.Disabled ||
+				curV.DefinitionRevision != val.DefinitionRevision ||
+				curV.ExecutableSHA256 != val.ExecutableSHA256 ||
+				curP.RegistrationRevision != proj.RegistrationRevision ||
+				curP.RepoPath != proj.RepoPath ||
+				curP.GitCommonDir != proj.GitCommonDir {
+				return fmt.Errorf("%w: project or validator definition changed during execution", ErrConflict)
+			}
+			reVal = curV
+			return nil
+		})
+		if err != nil {
+			return RunResult{}, err
+		}
+	}
+
 	result := RunResult{
 		Validator:                reVal,
 		ObservedTest:             observed,
 		CheckpointID:             input.CheckpointID,
+		AttachedToCheckpoint:     attached,
 		PreWorktreeFingerprint:   preInsp.WorktreeFingerprint,
 		PostWorktreeFingerprint:  postInsp.WorktreeFingerprint,
 		WorktreeChangedDuringRun: worktreeChanged,
@@ -592,66 +683,160 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 		OutputTruncated:          outputTruncated,
 		Summary:                  summarizeEphemeralOutput(combined.String()),
 	}
-
-	if input.CheckpointID != "" {
-		if strings.TrimSpace(postInsp.WorktreeFingerprint) == "" {
-			return RunResult{}, fmt.Errorf("%w: cannot attach observed test without captured post-run worktree_fingerprint", ErrConflict)
-		}
-		if _, err := s.handoffs.AttachObservedTest(handoff.AttachObservedTestInput{
-			CheckpointID:                 input.CheckpointID,
-			ExpectedProjectID:            reProj.ID,
-			ExpectedScope:                reProj.Scope,
-			ExpectedRegistrationRevision: reProj.RegistrationRevision,
-			ExpectedWorktreeFingerprint:  postInsp.WorktreeFingerprint,
-			Test:                         observed,
-		}, reProj.Scope); err != nil {
-			return RunResult{}, mapHandoffErr(err)
-		}
-		result.AttachedToCheckpoint = true
-	}
-
 	return result, nil
 }
 
-func (s *Service) acquireProjectRunSlot(projectID string) (func(), error) {
+func (s *Service) acquireProjectRunSlot(scope project.Scope, projectID string) (func(), error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.activeProjects[projectID] {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: another validator run is already active for project %s", ErrConflict, projectID)
 	}
 	s.activeProjects[projectID] = true
-	return func() {
+	s.mu.Unlock()
+
+	releaseInProc := func() {
 		s.mu.Lock()
 		delete(s.activeProjects, projectID)
 		s.mu.Unlock()
+	}
+
+	lockName := ".validator-" + projectID + ".lock"
+	var lockF *os.File
+	if err := s.store.WithScopeWriteLock(scope, func(scopeDir *os.File) error {
+		valDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), registryDirName)
+		if err != nil {
+			return err
+		}
+		defer valDir.Close()
+		const baseFlags = syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+		var f *os.File
+		for attempt := 0; attempt < 2; attempt++ {
+			fd, openErr := syscall.Openat(int(valDir.Fd()), lockName, baseFlags, 0)
+			if openErr == nil {
+				f = os.NewFile(uintptr(fd), lockName)
+				break
+			}
+			if errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, syscall.ENXIO) {
+				return fmt.Errorf("%w: validator lock file must not be a symlink or FIFO", project.ErrInsecurePermissions)
+			}
+			if !errors.Is(openErr, os.ErrNotExist) {
+				return fmt.Errorf("open validator project lock: %w", openErr)
+			}
+			fd, creatErr := syscall.Openat(int(valDir.Fd()), lockName, baseFlags|syscall.O_CREAT|syscall.O_EXCL, 0o600)
+			if creatErr == nil {
+				f = os.NewFile(uintptr(fd), lockName)
+				if cerr := f.Chmod(0o600); cerr != nil {
+					_ = f.Close()
+					return fmt.Errorf("%w: chmod validator project lock: %v", project.ErrInsecurePermissions, cerr)
+				}
+				break
+			}
+			if !errors.Is(creatErr, syscall.EEXIST) {
+				return fmt.Errorf("create validator project lock: %w", creatErr)
+			}
+		}
+		if f == nil {
+			return fmt.Errorf("%w: validator project lock changed during initialization", project.ErrInsecurePermissions)
+		}
+		var st syscall.Stat_t
+		if serr := syscall.Fstat(int(f.Fd()), &st); serr != nil {
+			_ = f.Close()
+			return fmt.Errorf("fstat validator project lock: %w", serr)
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Mode&0o7777 != 0o600 {
+			_ = f.Close()
+			return fmt.Errorf("%w: validator project lock must be a 0600 regular file", project.ErrInsecurePermissions)
+		}
+		lockF = f
+		return nil
+	}); err != nil {
+		releaseInProc()
+		return nil, mapProjectErr(err)
+	}
+
+	if err := syscall.Flock(int(lockF.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lockF.Close()
+		releaseInProc()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, fmt.Errorf("%w: another validator run is already active for project %s", ErrConflict, projectID)
+		}
+		return nil, fmt.Errorf("acquire validator project lock: %w", err)
+	}
+
+	return func() {
+		_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_UN)
+		_ = lockF.Close()
+		releaseInProc()
 	}, nil
 }
 
-func (s *Service) loadValidatedForRun(validatorID, projectID string, selected []project.Scope) (Validator, project.Project, error) {
-	val, err := s.GetValidator(validatorID, selected...)
+func (s *Service) loadValidatedInScopeLocked(scopeDir *os.File, scope project.Scope, validatorID, projectID string) (Validator, project.Project, error) {
+	regDir, regExists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
+	if err != nil {
+		return Validator{}, project.Project{}, mapProjectErr(err)
+	}
+	if !regExists {
+		return Validator{}, project.Project{}, fmt.Errorf("%w: validator %s", ErrNotFound, validatorID)
+	}
+	defer regDir.Close()
+
+	st, err := readValidatorsAt(regDir, scope)
 	if err != nil {
 		return Validator{}, project.Project{}, err
+	}
+	var val Validator
+	found := false
+	for _, v := range st.Validators {
+		if v.ID == validatorID {
+			val = v
+			found = true
+			break
+		}
+	}
+	if !found {
+		return Validator{}, project.Project{}, fmt.Errorf("%w: validator %s", ErrNotFound, validatorID)
 	}
 	if val.ProjectID != projectID {
 		return Validator{}, project.Project{}, fmt.Errorf("%w: validator %s belongs to project %s, not %s",
 			ErrPolicyDenied, val.ID, val.ProjectID, projectID)
 	}
-	var proj project.Project
-	err = s.store.WithScopeReadLock(val.Scope, func(scopeDir *os.File, exists bool) error {
-		if !exists || scopeDir == nil {
-			return fmt.Errorf("%w: scope %s unavailable", ErrNotFound, val.Scope)
-		}
-		p, err := s.store.GetProjectInScopeLocked(scopeDir, val.Scope, projectID)
-		if err != nil {
-			return mapProjectErr(err)
-		}
-		proj = p
-		return nil
-	})
+	proj, err := s.store.GetProjectInScopeLocked(scopeDir, scope, projectID)
 	if err != nil {
-		return Validator{}, project.Project{}, err
+		return Validator{}, project.Project{}, mapProjectErr(err)
 	}
 	return val, proj, nil
+}
+
+func (s *Service) loadValidatedForRun(validatorID, projectID string, selected []project.Scope) (Validator, project.Project, error) {
+	for _, sc := range selected {
+		var val Validator
+		var proj project.Project
+		var ok bool
+		err := s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
+			if !exists || scopeDir == nil {
+				return nil
+			}
+			v, p, err := s.loadValidatedInScopeLocked(scopeDir, sc, validatorID, projectID)
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			val = v
+			proj = p
+			ok = true
+			return nil
+		})
+		if err != nil {
+			return Validator{}, project.Project{}, err
+		}
+		if ok {
+			return val, proj, nil
+		}
+	}
+	return Validator{}, project.Project{}, fmt.Errorf("%w: validator %s", ErrNotFound, validatorID)
 }
 
 func normalizeMode(raw string) (string, error) {
@@ -715,7 +900,7 @@ func scanRegistrationSecrets(label string, argv []string, cmdRef string) error {
 }
 
 func inspectPinnedExecutable(rawPath, repoPath, gitCommonDir string, isRegistration bool) (string, string, error) {
-	f, resolved, sha, err := openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir, isRegistration)
+	f, resolved, sha, err := openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir, isRegistration, false)
 	if err != nil {
 		return "", "", err
 	}
@@ -723,7 +908,11 @@ func inspectPinnedExecutable(rawPath, repoPath, gitCommonDir string, isRegistrat
 	return resolved, sha, nil
 }
 
-func openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir string, isRegistration bool) (*os.File, string, string, error) {
+func openSealedVerifiedExecutableFD(rawPath, repoPath, gitCommonDir string, isRegistration bool) (*os.File, string, string, error) {
+	return openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir, isRegistration, true)
+}
+
+func openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir string, isRegistration bool, sealMemFD bool) (*os.File, string, string, error) {
 	errKind := ErrBinaryDrift
 	if isRegistration {
 		errKind = ErrPolicyDenied
@@ -806,6 +995,14 @@ func openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir string, isRegistra
 		return nil, "", "", fmt.Errorf("%w: executable %q exceeds %d bytes", errKind, resolved, MaxExecutableBytes)
 	}
 
+	if sealMemFD {
+		sealedF, digest, sealErr := createSealedExecutableMemFD(f, MaxExecutableBytes)
+		if sealErr != nil {
+			return nil, "", "", fmt.Errorf("%w: seal executable %q: %v", errKind, resolved, sealErr)
+		}
+		return sealedF, resolved, digest, nil
+	}
+
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, MaxExecutableBytes+1))
 	if err != nil {
@@ -875,28 +1072,26 @@ func openAbsDirChainNoFollow(absDir string) (*os.File, error) {
 	return cur, nil
 }
 
-func resolveWorktreeDir(repoPath, relSubdir string) (string, error) {
+func openWorktreeDirFD(repoPath, relSubdir string) (*os.File, string, error) {
 	cur, err := openAbsDirChainNoFollow(repoPath)
 	if err != nil {
-		return "", fmt.Errorf("%w: open repo directory: %v", ErrConflict, err)
+		return nil, "", fmt.Errorf("%w: open repo directory: %v", ErrConflict, err)
 	}
-	defer cur.Close()
 	if relSubdir == "" {
-		return repoPath, nil
+		return cur, repoPath, nil
 	}
 	for _, seg := range strings.Split(relSubdir, "/") {
 		nextFD, err := syscall.Openat(int(cur.Fd()), seg, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		_ = cur.Close()
 		if err != nil {
 			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
-				return "", fmt.Errorf("%w: worktree_rel_subdir %q traverses symlink or non-directory %q", ErrPolicyDenied, relSubdir, seg)
+				return nil, "", fmt.Errorf("%w: worktree_rel_subdir %q traverses symlink or non-directory %q", ErrPolicyDenied, relSubdir, seg)
 			}
-			return "", fmt.Errorf("%w: open worktree_rel_subdir %q: %v", ErrInvalidInput, relSubdir, err)
+			return nil, "", fmt.Errorf("%w: open worktree_rel_subdir %q: %v", ErrInvalidInput, relSubdir, err)
 		}
-		next := os.NewFile(uintptr(nextFD), seg)
-		_ = cur.Close()
-		cur = next
+		cur = os.NewFile(uintptr(nextFD), seg)
 	}
-	return filepath.Join(repoPath, filepath.FromSlash(relSubdir)), nil
+	return cur, filepath.Join(repoPath, filepath.FromSlash(relSubdir)), nil
 }
 
 func readValidatorsAt(regDir *os.File, scope project.Scope) (ValidatorStore, error) {
@@ -929,8 +1124,54 @@ func validateValidatorStore(vs ValidatorStore, scope project.Scope) error {
 		if v.Scope != scope {
 			return fmt.Errorf("%w: validator %s scope=%q in %s store", ErrCrossScopeConflict, v.ID, v.Scope, scope)
 		}
+		if !validLabelRe.MatchString(v.Label) {
+			return fmt.Errorf("%w: validator %s has invalid label %q", ErrUnsupportedSchema, v.ID, v.Label)
+		}
+		if v.Mode != ModeTrustedRepoCLI {
+			return fmt.Errorf("%w: validator %s has unsupported mode %q", ErrUnsupportedSchema, v.ID, v.Mode)
+		}
+		if v.TimeoutSeconds < 1 || v.TimeoutSeconds > MaxTimeoutSeconds {
+			return fmt.Errorf("%w: validator %s has invalid timeout_seconds=%d", ErrUnsupportedSchema, v.ID, v.TimeoutSeconds)
+		}
+		cleanedExe := filepath.Clean(v.ExecutableResolvedPath)
+		if v.ExecutableResolvedPath == "" || cleanedExe != v.ExecutableResolvedPath || !filepath.IsAbs(cleanedExe) || strings.ContainsRune(cleanedExe, 0) {
+			return fmt.Errorf("%w: validator %s has invalid executable_resolved_path", ErrUnsupportedSchema, v.ID)
+		}
+		if _, banned := disallowedExecutables[strings.ToLower(filepath.Base(cleanedExe))]; banned {
+			return fmt.Errorf("%w: validator %s references prohibited executable", ErrUnsupportedSchema, v.ID)
+		}
+		if !isValidSHA256Digest(v.ExecutableSHA256) {
+			return fmt.Errorf("%w: validator %s has invalid executable_sha256", ErrUnsupportedSchema, v.ID)
+		}
+		cleanedSubdir, err := cleanRelSubdir(v.WorktreeRelSubdir)
+		if err != nil || cleanedSubdir != v.WorktreeRelSubdir {
+			return fmt.Errorf("%w: validator %s has invalid worktree_rel_subdir %q", ErrUnsupportedSchema, v.ID, v.WorktreeRelSubdir)
+		}
+		_, digest, err := validateAndDigestArgv(v.FixedArgv)
+		if err != nil {
+			return fmt.Errorf("%w: validator %s has invalid fixed_argv: %v", ErrUnsupportedSchema, v.ID, err)
+		}
+		expectedCmdRef := fmt.Sprintf("%s:%s#%s", v.Label, filepath.Base(cleanedExe), digest)
+		if v.CommandRef != expectedCmdRef {
+			return fmt.Errorf("%w: validator %s command_ref does not match label/executable/fixed_argv", ErrUnsupportedSchema, v.ID)
+		}
+		if err := scanRegistrationSecrets(v.Label, v.FixedArgv, v.CommandRef); err != nil {
+			return fmt.Errorf("%w: validator %s failed secret validation", ErrUnsupportedSchema, v.ID)
+		}
 	}
 	return nil
+}
+
+func isValidSHA256Digest(s string) bool {
+	if !strings.HasPrefix(s, "sha256:") || len(s) != len("sha256:")+64 {
+		return false
+	}
+	for _, b := range []byte(s[len("sha256:"):]) {
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func summarizeEphemeralOutput(raw string) string {

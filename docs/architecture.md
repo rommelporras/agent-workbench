@@ -69,12 +69,15 @@ Personal and Work data are **physically partitioned** on disk so Work state can 
 │   │   ├── projects.json
 │   │   ├── config-roots.json
 │   │   ├── tasks.json
-│   │   └── validators.json
+│   │   ├── validators.json
+│   │   └── .validator-<project-id>.lock
 │   ├── checkpoints/<project-id>/<task-id>/
 │   ├── handoffs/<project-id>/<task-id>/
 │   ├── redactions/
 │   ├── exports/<project-id>/<task-id>/
-│   ├── restores/previews/
+│   ├── restores/
+│   │   ├── .exec.lock
+│   │   └── previews/
 │   └── snapshots/
 │       ├── configs.git/
 │       └── manifests/<root-id>/
@@ -84,12 +87,15 @@ Personal and Work data are **physically partitioned** on disk so Work state can 
     │   ├── projects.json
     │   ├── config-roots.json
     │   ├── tasks.json
-    │   └── validators.json
+    │   ├── validators.json
+    │   └── .validator-<project-id>.lock
     ├── checkpoints/<project-id>/<task-id>/
     ├── handoffs/<project-id>/<task-id>/
     ├── redactions/
     ├── exports/<project-id>/<task-id>/
-    ├── restores/previews/
+    ├── restores/
+    │   ├── .exec.lock
+    │   └── previews/
     └── snapshots/
         ├── configs.git/
         └── manifests/<root-id>/

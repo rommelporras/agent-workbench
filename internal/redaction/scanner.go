@@ -194,18 +194,26 @@ func collectMatchSpans(text string, dedup bool) []matchSpan {
 	return spans
 }
 
-// RedactText replaces every matched secret span in text with [REDACTED:<rule_id>].
+// RedactText replaces every matched secret span in text with [REDACTED:<rule_id>],
+// merging overlapping or intersecting spans so no sensitive tail can leak.
 func RedactText(text string) string {
 	spans := collectMatchSpans(text, false)
 	if len(spans) == 0 {
 		return text
 	}
-	var b strings.Builder
-	cursor := 0
+	merged := make([]matchSpan, 0, len(spans))
 	for _, sp := range spans {
-		if sp.start < cursor {
+		if len(merged) > 0 && sp.start <= merged[len(merged)-1].end {
+			if sp.end > merged[len(merged)-1].end {
+				merged[len(merged)-1].end = sp.end
+			}
 			continue
 		}
+		merged = append(merged, sp)
+	}
+	var b strings.Builder
+	cursor := 0
+	for _, sp := range merged {
 		b.WriteString(text[cursor:sp.start])
 		b.WriteString("[REDACTED:" + sp.ruleID + "]")
 		cursor = sp.end

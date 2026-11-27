@@ -1,6 +1,9 @@
 package handoff
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -272,6 +275,21 @@ func EvaluateObservedTestFreshness(tests []ObservedTest, captureComplete, change
 		}
 	}
 	return out
+}
+
+// ObservedTestsDigest returns a deterministic digest for a slice of ObservedTests.
+// Empty/nil slices return "" so legacy empty-evidence records remain compatible while
+// any newly attached observation produces a distinct non-empty digest.
+func ObservedTestsDigest(tests []ObservedTest) string {
+	if len(tests) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(tests)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // Checkpoint represents a persisted machine-verified repository snapshot + optional advisory notes.

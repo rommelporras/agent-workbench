@@ -100,8 +100,9 @@ func (rs *RestoreService) CreateRestorePreview(input CreateRestorePreviewInput, 
 	hasDiff := !bytes.Equal(currentBytes, replacementBytes)
 	diffText := ""
 	if hasDiff {
-		diffText = buildUnifiedDiff(cleanID, currentBytes, replacementBytes)
-		if len(diffText) > MaxBrowseFileBytes {
+		var diffErr error
+		diffText, diffErr = buildUnifiedDiffBounded(cleanID, currentBytes, replacementBytes, MaxBrowseFileBytes)
+		if diffErr != nil {
 			return RestorePreview{}, fmt.Errorf("%w: diff exceeds %d bytes", ErrLimitExceeded, MaxBrowseFileBytes)
 		}
 		if len(redaction.ScanText("diff", diffText)) > 0 {

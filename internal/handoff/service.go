@@ -244,43 +244,8 @@ func (s *Service) AttachObservedTest(input AttachObservedTestInput, allowedScope
 
 	var updated Checkpoint
 	err = s.store.WithScopeWriteLock(existing.Scope, func(scopeDir *os.File) error {
-		taskDir, closeAll, err := project.EnsureTaskDirAt(scopeDir, checkpointsDirName, existing.ProjectID, existing.TaskID)
+		cur, err := s.AttachObservedTestInScopeLocked(scopeDir, existing.Scope, existing.ProjectID, existing.TaskID, input)
 		if err != nil {
-			return err
-		}
-		defer closeAll()
-
-		cur, err := project.ReadJSONFileAt(taskDir, existing.ID+".json", Checkpoint{}, func(c Checkpoint) error {
-			return validateCheckpointRecord(c, existing.Scope, existing.ProjectID, existing.TaskID, existing.ID)
-		})
-		if err != nil {
-			return mapProjectErr(err)
-		}
-		if cur.ID == "" {
-			return fmt.Errorf("%w: checkpoint %s", ErrNotFound, existing.ID)
-		}
-		if cur.Scope != input.ExpectedScope {
-			return fmt.Errorf("%w: checkpoint scope %s does not match %s", ErrCrossScopeConflict, cur.Scope, input.ExpectedScope)
-		}
-		if cur.ProjectID != input.ExpectedProjectID {
-			return fmt.Errorf("%w: checkpoint project_id %s does not match %s", ErrCrossScopeConflict, cur.ProjectID, input.ExpectedProjectID)
-		}
-		if cur.RegistrationRevision < 1 || cur.RegistrationRevision != input.ExpectedRegistrationRevision {
-			return fmt.Errorf("%w: checkpoint registration_revision %d does not match %d", ErrConflict, cur.RegistrationRevision, input.ExpectedRegistrationRevision)
-		}
-		if cur.WorktreeFingerprint == "" || cur.WorktreeFingerprint != input.ExpectedWorktreeFingerprint {
-			return fmt.Errorf("%w: checkpoint worktree_fingerprint mismatch", ErrConflict)
-		}
-
-		normalized := EvaluateObservedTestFreshness(
-			[]ObservedTest{input.Test},
-			cur.CaptureComplete,
-			cur.ChangedDuringCapture,
-			cur.WorktreeFingerprint,
-			cur.GitState.UntrackedCount,
-		)
-		cur.ObservedTests = append(append([]ObservedTest(nil), cur.ObservedTests...), normalized...)
-		if err := project.WriteJSONAtomicAt(taskDir, existing.ID+".json", cur); err != nil {
 			return err
 		}
 		updated = cur
@@ -290,6 +255,78 @@ func (s *Service) AttachObservedTest(input AttachObservedTestInput, allowedScope
 		return Checkpoint{}, err
 	}
 	return updated, nil
+}
+
+// AttachObservedTestInScopeLocked appends a normalized ObservedTest to an existing checkpoint
+// under the caller's already-held exclusive scope lock, preserving concurrent notes.
+func (s *Service) AttachObservedTestInScopeLocked(
+	scopeDir *os.File,
+	scope project.Scope,
+	projectID string,
+	taskID string,
+	input AttachObservedTestInput,
+) (Checkpoint, error) {
+	if !IsValidCheckpointID(input.CheckpointID) {
+		return Checkpoint{}, fmt.Errorf("%w: invalid checkpoint_id %q", ErrInvalidInput, input.CheckpointID)
+	}
+	if !project.IsValidProjectID(input.ExpectedProjectID) || !project.ValidScope(input.ExpectedScope) {
+		return Checkpoint{}, fmt.Errorf("%w: expected project_id and scope are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(input.Test.CommandRef) == "" {
+		return Checkpoint{}, fmt.Errorf("%w: observed test command_ref is required", ErrInvalidInput)
+	}
+	switch input.Test.Status {
+	case "observed", "passed", "failed", "stale", "untrusted", "unknown":
+	default:
+		return Checkpoint{}, fmt.Errorf("%w: invalid observed test status %q", ErrInvalidInput, input.Test.Status)
+	}
+	if scope != input.ExpectedScope || projectID != input.ExpectedProjectID {
+		return Checkpoint{}, fmt.Errorf("%w: checkpoint scope/project does not match expected target", ErrCrossScopeConflict)
+	}
+	if !project.IsValidTaskID(taskID) {
+		return Checkpoint{}, fmt.Errorf("%w: invalid task_id %q", ErrInvalidInput, taskID)
+	}
+
+	taskDir, closeAll, err := project.EnsureTaskDirAt(scopeDir, checkpointsDirName, projectID, taskID)
+	if err != nil {
+		return Checkpoint{}, mapProjectErr(err)
+	}
+	defer closeAll()
+
+	cur, err := project.ReadJSONFileAt(taskDir, input.CheckpointID+".json", Checkpoint{}, func(c Checkpoint) error {
+		return validateCheckpointRecord(c, scope, projectID, taskID, input.CheckpointID)
+	})
+	if err != nil {
+		return Checkpoint{}, mapProjectErr(err)
+	}
+	if cur.ID == "" {
+		return Checkpoint{}, fmt.Errorf("%w: checkpoint %s", ErrNotFound, input.CheckpointID)
+	}
+	if cur.Scope != input.ExpectedScope {
+		return Checkpoint{}, fmt.Errorf("%w: checkpoint scope %s does not match %s", ErrCrossScopeConflict, cur.Scope, input.ExpectedScope)
+	}
+	if cur.ProjectID != input.ExpectedProjectID {
+		return Checkpoint{}, fmt.Errorf("%w: checkpoint project_id %s does not match %s", ErrCrossScopeConflict, cur.ProjectID, input.ExpectedProjectID)
+	}
+	if cur.RegistrationRevision < 1 || cur.RegistrationRevision != input.ExpectedRegistrationRevision {
+		return Checkpoint{}, fmt.Errorf("%w: checkpoint registration_revision %d does not match %d", ErrConflict, cur.RegistrationRevision, input.ExpectedRegistrationRevision)
+	}
+	if cur.WorktreeFingerprint == "" || cur.WorktreeFingerprint != input.ExpectedWorktreeFingerprint {
+		return Checkpoint{}, fmt.Errorf("%w: checkpoint worktree_fingerprint mismatch", ErrConflict)
+	}
+
+	normalized := EvaluateObservedTestFreshness(
+		[]ObservedTest{input.Test},
+		cur.CaptureComplete,
+		cur.ChangedDuringCapture,
+		cur.WorktreeFingerprint,
+		cur.GitState.UntrackedCount,
+	)
+	cur.ObservedTests = append(append([]ObservedTest(nil), cur.ObservedTests...), normalized...)
+	if err := project.WriteJSONAtomicAt(taskDir, input.CheckpointID+".json", cur); err != nil {
+		return Checkpoint{}, err
+	}
+	return cur, nil
 }
 
 // GetCheckpoint retrieves a checkpoint by ID across allowed scopes without mutating disk.
@@ -689,6 +726,9 @@ func (s *Service) ReconcileTaskClassificationFloorLocked(
 		return "", fmt.Errorf("%w: %v", ErrPolicyDenied, err)
 	}
 	floor := defNorm
+	if taskMap.ClassificationHistoryChecked && strings.TrimSpace(taskMap.Classification) == "" {
+		return "", fmt.Errorf("%w: task %s marked classification_history_checked with empty classification", ErrUnsupportedSchema, taskMap.TaskID)
+	}
 	if taskMap.Classification != "" {
 		tc, err := project.ValidateClassification(proj.Scope, taskMap.Classification)
 		if err != nil {
@@ -768,6 +808,13 @@ func (s *Service) ReadHandoffInScopeLocked(scopeDir *os.File, scope project.Scop
 // CurrentCheckpointNotesRevisionsLocked reads the current notes_revision values for a handoff's
 // notes and machine-evidence checkpoints under an already-held scope lock.
 func (s *Service) CurrentCheckpointNotesRevisionsLocked(scopeDir *os.File, hof Handoff) (notesRev int, evidenceRev int, err error) {
+	notesRev, evidenceRev, _, err = s.CurrentCheckpointFreshnessLocked(scopeDir, hof)
+	return notesRev, evidenceRev, err
+}
+
+// CurrentCheckpointFreshnessLocked reads the current notes_revision values and live
+// machine-evidence observed-tests digest for a handoff under an already-held scope lock.
+func (s *Service) CurrentCheckpointFreshnessLocked(scopeDir *os.File, hof Handoff) (notesRev int, evidenceRev int, evidenceObservedDigest string, err error) {
 	notesChkID := hof.NotesCheckpointID
 	if notesChkID == "" {
 		notesChkID = hof.SourceCheckpointID
@@ -780,55 +827,69 @@ func (s *Service) CurrentCheckpointNotesRevisionsLocked(scopeDir *os.File, hof H
 		evidenceChkID = hof.SourceCheckpointID
 	}
 	if notesChkID == "" && evidenceChkID == "" {
-		return 0, 0, nil
+		return 0, 0, "", nil
 	}
 
 	tDir, exists, err := project.OpenTaskDirAtReadOnly(scopeDir, checkpointsDirName, hof.ProjectID, hof.TaskID)
 	if err != nil {
-		return 0, 0, mapProjectErr(err)
+		return 0, 0, "", mapProjectErr(err)
 	}
 	if !exists {
 		missing := notesChkID
 		if missing == "" {
 			missing = evidenceChkID
 		}
-		return 0, 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, missing)
+		return 0, 0, "", fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, missing)
 	}
 	defer tDir.Close()
 
-	readRev := func(chkID string) (int, error) {
+	readChk := func(chkID string) (Checkpoint, error) {
 		chk, err := project.ReadJSONFileAt(tDir, chkID+".json", Checkpoint{}, func(c Checkpoint) error {
 			return validateCheckpointRecord(c, hof.Scope, hof.ProjectID, hof.TaskID, chkID)
 		})
 		if err != nil {
-			return 0, mapProjectErr(err)
+			return Checkpoint{}, mapProjectErr(err)
 		}
 		if chk.ID == "" {
-			return 0, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, chkID)
+			return Checkpoint{}, fmt.Errorf("%w: referenced checkpoint %s not found", ErrNotFound, chkID)
 		}
-		if chk.Notes == nil {
-			return 0, nil
-		}
-		return chk.Notes.NotesRevision, nil
+		return chk, nil
 	}
 
+	var notesChk, evidenceChk Checkpoint
 	if notesChkID != "" {
-		notesRev, err = readRev(notesChkID)
+		notesChk, err = readChk(notesChkID)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, "", err
+		}
+		if notesChk.Notes != nil {
+			notesRev = notesChk.Notes.NotesRevision
 		}
 	}
 	if evidenceChkID != "" {
 		if evidenceChkID == notesChkID {
+			evidenceChk = notesChk
 			evidenceRev = notesRev
 		} else {
-			evidenceRev, err = readRev(evidenceChkID)
+			evidenceChk, err = readChk(evidenceChkID)
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, "", err
+			}
+			if evidenceChk.Notes != nil {
+				evidenceRev = evidenceChk.Notes.NotesRevision
 			}
 		}
+		capComplete := evidenceChk.CaptureComplete && evidenceChk.RepoPath != ""
+		normalized := EvaluateObservedTestFreshness(
+			evidenceChk.ObservedTests,
+			capComplete,
+			evidenceChk.ChangedDuringCapture,
+			evidenceChk.WorktreeFingerprint,
+			evidenceChk.GitState.UntrackedCount,
+		)
+		evidenceObservedDigest = ObservedTestsDigest(normalized)
 	}
-	return notesRev, evidenceRev, nil
+	return notesRev, evidenceRev, evidenceObservedDigest, nil
 }
 
 // historicalTaskFloor reads only previously published records in this task's

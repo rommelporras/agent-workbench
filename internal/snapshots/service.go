@@ -1141,16 +1141,22 @@ func writeLooseGitObjectAt(gitDirF *os.File, objType string, payload []byte) (st
 			_ = existing.Close()
 			return "", fmt.Errorf("%w: existing loose object %s exceeds bounded size", ErrConflict, sha)
 		}
-		zr, zErr := zlib.NewReader(io.LimitReader(existing, maxCompressedLooseObjectBytes+1))
+		compBytes, readFileErr := io.ReadAll(io.LimitReader(existing, maxCompressedLooseObjectBytes+1))
+		if readFileErr != nil || int64(len(compBytes)) > maxCompressedLooseObjectBytes {
+			_ = existing.Close()
+			return "", fmt.Errorf("%w: existing loose object %s unreadable or exceeds bounded size", ErrConflict, sha)
+		}
+		br := bytes.NewReader(compBytes)
+		zr, zErr := zlib.NewReader(br)
 		if zErr != nil {
 			_ = existing.Close()
 			return "", fmt.Errorf("%w: existing loose object %s is corrupt: %v", ErrConflict, sha, zErr)
 		}
 		decoded, readErr := io.ReadAll(io.LimitReader(zr, int64(len(raw))+1))
 		closeZErr := zr.Close()
-		if readErr != nil || closeZErr != nil || !bytes.Equal(decoded, raw) {
+		if readErr != nil || closeZErr != nil || br.Len() != 0 || !bytes.Equal(decoded, raw) {
 			_ = existing.Close()
-			return "", fmt.Errorf("%w: existing loose object %s content mismatch or corrupt", ErrConflict, sha)
+			return "", fmt.Errorf("%w: existing loose object %s content mismatch, trailing data, or corrupt", ErrConflict, sha)
 		}
 		if chmodErr := existing.Chmod(0o600); chmodErr != nil {
 			_ = existing.Close()

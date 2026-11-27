@@ -810,6 +810,9 @@ func (s *Store) readTasksAt(regDir *os.File) (TaskStore, error) {
 			if t.Classification != "" && ClassificationRank(t.Classification) == 0 {
 				return fmt.Errorf("%w: task[%d] classification %q", ErrUnsupportedSchema, i, t.Classification)
 			}
+			if t.ClassificationHistoryChecked && strings.TrimSpace(t.Classification) == "" {
+				return fmt.Errorf("%w: task[%d] marked classification_history_checked with empty classification", ErrUnsupportedSchema, i)
+			}
 		}
 		return nil
 	})
