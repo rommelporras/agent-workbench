@@ -83,7 +83,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  agw checkpoint <create|notes> [flags]")
 	fmt.Fprintln(w, "  agw validator <add|list|disable|run> [flags]")
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
-	fmt.Fprintln(w, "  agw board [--scope personal|work] [--project <id>] [--json]")
+	fmt.Fprintln(w, "  agw board [--scope personal|work] [--project <id>] [--drift] [--json]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
 	fmt.Fprintln(w, "  agw version")
 }
@@ -1479,6 +1479,7 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	scopeStr := fs.String("scope", "", "optional scope filter (personal|work)")
 	projID := fs.String("project", "", "optional project id filter (proj_...)")
+	drift := fs.Bool("drift", false, "compare checklist path references with Git status")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -1514,7 +1515,7 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	b, err := bSvc.Build(context.Background(), board.QueryOptions{ProjectID: strings.TrimSpace(*projID)}, scopes...)
+	b, err := bSvc.Build(context.Background(), board.QueryOptions{ProjectID: strings.TrimSpace(*projID), Drift: *drift}, scopes...)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -1533,6 +1534,9 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 			warn = fmt.Sprintf(" [repo:%s]", p.RepoWarning)
 		}
 		fmt.Fprintf(stdout, "\n[%s] %s (%s, class=%s)%s\n", p.Scope, p.Name, p.ProjectID, p.DefaultClassification, warn)
+		if p.DriftStatus != "" {
+			fmt.Fprintf(stdout, "  drift scan: %s\n", p.DriftStatus)
+		}
 		for _, t := range p.TrackedTasks {
 			chkInfo := "no-checkpoint"
 			if t.LatestCheckpoint != nil {
@@ -1555,6 +1559,11 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 				trunc = " (truncated)"
 			}
 			fmt.Fprintf(stdout, "  doc %s open=%d done=%d total=%d%s\n", d.RelPath, d.OpenCount, d.DoneCount, d.TotalCount, trunc)
+			for _, item := range d.Items {
+				for _, path := range item.ChangedPaths {
+					fmt.Fprintf(stdout, "    %s:%d changed %q\n", d.RelPath, item.Line, path)
+				}
+			}
 		}
 	}
 	return 0

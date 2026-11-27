@@ -17,7 +17,7 @@ func TestCLIBoardCommand(t *testing.T) {
 	t.Setenv("AGW_STATE_DIR", stateDir)
 
 	repo := initCLITestRepo(t, filepath.Join(base, "board-repo"))
-	if err := os.WriteFile(filepath.Join(repo, "TODO.md"), []byte("# Board\n- [ ] First task\n- [x] Done task\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "TODO.md"), []byte("# Board\n- [ ] First task `TODO.md`\n- [x] Done task\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -58,6 +58,9 @@ func TestCLIBoardCommand(t *testing.T) {
 		t.Fatalf("unexpected board text output:\n%s", out)
 	}
 
+	if code, out, _ := runCLI("board", "--drift"); code != 0 || !strings.Contains(out, "drift scan: complete") || !strings.Contains(out, `TODO.md:2 changed "TODO.md"`) {
+		t.Fatalf("unexpected drift output (%d): %s", code, out)
+	}
 	// Invalid scope exits 2.
 	if code, _, _ := runCLI("board", "--scope", "invalid"); code != 2 {
 		t.Fatalf("expected exit 2 for invalid scope, got %d", code)

@@ -144,6 +144,17 @@ func TestBoardEndpoint_ScopeGatesAndMethodCeiling(t *testing.T) {
 		t.Fatalf("unexpected personal board payload: %+v", b)
 	}
 
+	const boardURL = "http://localhost:47821/api/v1/board"
+	scan := doBoardReq(http.MethodGet, boardURL+"?drift=1")
+	var result board.Board
+	if scan.Code != http.StatusOK || json.Unmarshal(scan.Body.Bytes(), &result) != nil || len(result.Projects) != 1 || result.Projects[0].DriftStatus != "complete" || result.Projects[0].ProjectID != pProj.ID {
+		t.Fatalf("unexpected scoped drift response: %d %s", scan.Code, scan.Body)
+	}
+	for _, q := range []string{"drift=", "drift=yes", "drift=1&drift=1"} {
+		if w := doBoardReq(http.MethodGet, boardURL+"?"+q); w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: %d", q, w.Code)
+		}
+	}
 	// HEAD succeeds with empty body.
 	wHead := doBoardReq(http.MethodHead, "http://localhost:47821/api/v1/board")
 	if wHead.Code != http.StatusOK || wHead.Body.Len() != 0 {

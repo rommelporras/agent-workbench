@@ -35,8 +35,10 @@ Private scope HTTP reads remain **disabled by default** (`--enable-personal-read
 | `agw checkpoint <create\|notes>` | Capture bounded repository fingerprints and update versioned checkpoint advisory notes |
 | `agw validator <add\|list\|disable\|run>` | Manage allowlisted CLI validators (`trusted_repo_cli`, SHA-256 pinned) and attach observed test results |
 | `agw handoff <preview\|recover\|export>` | Generate/recover private handoffs, run full-artifact redaction scans, and export via CLI |
-| `agw board [--scope personal\|work] [--project <id>] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists) |
+| `agw board [--scope personal\|work] [--project <id>] [--drift] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists) |
 | `agw version` | Print binary version and Go runtime metadata |
+
+For example, a checklist item such as “Update `docs/setup.md`” appears in `agw board --drift` when Git reports that exact path changed. Both open and completed items qualify. An incomplete scan can omit matches.
 
 ## Verification
 

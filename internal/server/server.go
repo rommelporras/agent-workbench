@@ -375,7 +375,15 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		}
 		projID = strings.TrimSpace(vals[0])
 	}
-	b, err := s.board.Build(r.Context(), board.QueryOptions{ProjectID: projID}, scopes...)
+	drift := false
+	if vals, ok := query["drift"]; ok {
+		if len(vals) != 1 || vals[0] != "1" {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid drift flag"})
+			return
+		}
+		drift = true
+	}
+	b, err := s.board.Build(r.Context(), board.QueryOptions{ProjectID: projID, Drift: drift}, scopes...)
 	if err != nil {
 		writeStoreError(w, r, err)
 		return
