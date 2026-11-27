@@ -273,3 +273,70 @@ func TestEmptyHistoricalHandoffClassificationFailsClosedAndPreservesUncheckedMap
 		t.Fatalf("tasks.json mutated after fail-closed rejection: %+v", tasksAfter.Tasks[0])
 	}
 }
+
+func TestEvaluateObservedTestFreshnessAndAttachObservedTest(t *testing.T) {
+	// 1. EvaluateObservedTestFreshness downgrades passed/failed to stale on fingerprint mismatch or untracked files,
+	// preserves untrusted, and downgrades all to unknown when capture is incomplete or dirty.
+	tests := []ObservedTest{
+		{Status: "passed", CommandRef: "go-test", ExitCode: 0, TestWorktreeFingerprint: "fp-old"},
+		{Status: "failed", CommandRef: "vet", ExitCode: 1, TestWorktreeFingerprint: "fp-old"},
+		{Status: "untrusted", CommandRef: "timed-out", ExitCode: -1, TestWorktreeFingerprint: "fp-now"},
+	}
+	stale := EvaluateObservedTestFreshness(tests, true, false, "fp-now", 0)
+	if stale[0].Status != "stale" || stale[1].Status != "stale" || stale[2].Status != "untrusted" {
+		t.Fatalf("unexpected freshness statuses on fp mismatch: %+v", stale)
+	}
+	untracked := EvaluateObservedTestFreshness([]ObservedTest{{Status: "passed", CommandRef: "go-test", TestWorktreeFingerprint: "fp-now"}}, true, false, "fp-now", 1)
+	if untracked[0].Status != "stale" {
+		t.Fatalf("expected stale when untracked > 0, got %q", untracked[0].Status)
+	}
+	unknown := EvaluateObservedTestFreshness([]ObservedTest{{Status: "passed", CommandRef: "go-test", TestWorktreeFingerprint: "fp-now"}}, false, false, "fp-now", 0)
+	if unknown[0].Status != "unknown" {
+		t.Fatalf("expected unknown when capture incomplete, got %q", unknown[0].Status)
+	}
+
+	// 2. AttachObservedTest enforces project/revision/fingerprint parity and attaches cleanly.
+	svc, _, proj, _ := newFindingsEnv(t, project.ScopeWork, "internal")
+	ctx := context.Background()
+	chk, err := svc.CreateCheckpoint(ctx, CreateCheckpointInput{ProjectID: proj.ID, TaskRef: "OBS-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AttachObservedTest(AttachObservedTestInput{
+		CheckpointID:                 chk.ID,
+		ExpectedProjectID:            proj.ID,
+		ExpectedScope:                proj.Scope,
+		ExpectedRegistrationRevision: proj.RegistrationRevision,
+		ExpectedWorktreeFingerprint:  "wrong-fp",
+		Test: ObservedTest{
+			Status:                  "passed",
+			CommandRef:              "unit:go#abc123",
+			ExitCode:                0,
+			DurationMS:              42,
+			TestWorktreeFingerprint: chk.WorktreeFingerprint,
+		},
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on fingerprint mismatch, got %v", err)
+	}
+
+	attached, err := svc.AttachObservedTest(AttachObservedTestInput{
+		CheckpointID:                 chk.ID,
+		ExpectedProjectID:            proj.ID,
+		ExpectedScope:                proj.Scope,
+		ExpectedRegistrationRevision: proj.RegistrationRevision,
+		ExpectedWorktreeFingerprint:  chk.WorktreeFingerprint,
+		Test: ObservedTest{
+			Status:                  "passed",
+			CommandRef:              "unit:go#abc123",
+			ExitCode:                0,
+			DurationMS:              42,
+			TestWorktreeFingerprint: chk.WorktreeFingerprint,
+		},
+	})
+	if err != nil {
+		t.Fatalf("AttachObservedTest: %v", err)
+	}
+	if len(attached.ObservedTests) != 1 || attached.ObservedTests[0].Status != "passed" || attached.ObservedTests[0].DurationMS != 42 {
+		t.Fatalf("unexpected attached observed tests: %+v", attached.ObservedTests)
+	}
+}

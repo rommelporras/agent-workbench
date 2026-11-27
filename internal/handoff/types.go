@@ -244,14 +244,15 @@ type CheckpointNotes struct {
 
 // ObservedTest records a Workbench-observed validator run and its freshness.
 type ObservedTest struct {
-	Status                  string    `json:"status"` // "not_run" | "observed" | "stale" | "unknown"
+	Status                  string    `json:"status"` // "not_run" | "observed" | "passed" | "failed" | "stale" | "untrusted" | "unknown"
 	CommandRef              string    `json:"command_ref"`
 	ExitCode                int       `json:"exit_code"`
+	DurationMS              int64     `json:"duration_ms,omitempty"`
 	ObservedAt              time.Time `json:"observed_at"`
 	TestWorktreeFingerprint string    `json:"test_worktree_fingerprint"`
 }
 
-// EvaluateObservedTestFreshness applies Milestone 3 freshness rules to observed tests.
+// EvaluateObservedTestFreshness applies Milestone 3 / Phase 1.2 freshness rules to observed tests.
 func EvaluateObservedTestFreshness(tests []ObservedTest, captureComplete, changedDuringCapture bool, currentFingerprint string, untrackedCount int) []ObservedTest {
 	if len(tests) == 0 {
 		return []ObservedTest{}
@@ -263,8 +264,11 @@ func EvaluateObservedTestFreshness(tests []ObservedTest, captureComplete, change
 			out[i].Status = "unknown"
 			continue
 		}
-		if ot.Status == "observed" && (untrackedCount > 0 || ot.TestWorktreeFingerprint == "" || ot.TestWorktreeFingerprint != currentFingerprint) {
-			out[i].Status = "stale"
+		switch ot.Status {
+		case "observed", "passed", "failed":
+			if untrackedCount > 0 || ot.TestWorktreeFingerprint == "" || ot.TestWorktreeFingerprint != currentFingerprint {
+				out[i].Status = "stale"
+			}
 		}
 	}
 	return out
@@ -376,4 +380,14 @@ type RecoverHandoffInput struct {
 	TargetAgent    string `json:"target_agent"`
 	Mode           string `json:"mode,omitempty"`
 	Classification string `json:"classification,omitempty"`
+}
+
+// AttachObservedTestInput attaches a Workbench-observed validator result to an existing Checkpoint.
+type AttachObservedTestInput struct {
+	CheckpointID                 string
+	ExpectedProjectID            string
+	ExpectedScope                project.Scope
+	ExpectedRegistrationRevision int
+	ExpectedWorktreeFingerprint  string
+	Test                         ObservedTest
 }

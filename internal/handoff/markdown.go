@@ -166,7 +166,11 @@ func formatHandoffBody(h Handoff, drop map[string]bool) string {
 	} else {
 		b.WriteString("- **Observed Tests (Workbench):**\n")
 		for _, ot := range h.MachineVerified.ObservedTests {
-			fmt.Fprintf(&b, "  - `%s` status=`%s` exit=%d fp=`%s`\n", escapePlainTextLine(ot.CommandRef), ot.Status, ot.ExitCode, ot.TestWorktreeFingerprint)
+			if ot.DurationMS > 0 {
+				fmt.Fprintf(&b, "  - `%s` status=`%s` exit=%d duration_ms=%d fp=`%s`\n", escapePlainTextLine(ot.CommandRef), ot.Status, ot.ExitCode, ot.DurationMS, ot.TestWorktreeFingerprint)
+			} else {
+				fmt.Fprintf(&b, "  - `%s` status=`%s` exit=%d fp=`%s`\n", escapePlainTextLine(ot.CommandRef), ot.Status, ot.ExitCode, ot.TestWorktreeFingerprint)
+			}
 		}
 	}
 	if len(h.CaptureWarnings) > 0 {

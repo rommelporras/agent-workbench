@@ -128,3 +128,26 @@ func TestConfigureProcessGroupKillsDescendantAndPreservesIO(t *testing.T) {
 	var unused bytes.Buffer
 	_ = unused
 }
+
+func TestSanitizedValidatorEnvExcludesHostSecrets(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIA"+"IOSFODNN7EXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret-val")
+	t.Setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+	t.Setenv("LD_PRELOAD", "/tmp/evil.so")
+	t.Setenv("NPM_TOKEN", "npm-secret")
+	t.Setenv("GIT_SSH_COMMAND", "ssh -i /tmp/key")
+
+	tmpDir := t.TempDir()
+	env := SanitizedValidatorEnv(tmpDir)
+	joined := "\n" + strings.Join(env, "\n") + "\n"
+	for _, forbidden := range []string{"AWS_ACCESS_KEY_ID=", "AWS_SECRET_ACCESS_KEY=", "SSH_AUTH_SOCK=", "LD_PRELOAD=", "NPM_TOKEN=", "GIT_SSH_COMMAND="} {
+		if strings.Contains(joined, "\n"+forbidden) {
+			t.Fatalf("validator env leaked %q: %v", forbidden, env)
+		}
+	}
+	for _, want := range []string{"HOME=/nonexistent", "TMPDIR=" + tmpDir, "LC_ALL=C", "NO_COLOR=1", "GIT_CONFIG_GLOBAL=/dev/null"} {
+		if !strings.Contains(joined, "\n"+want+"\n") {
+			t.Fatalf("validator env missing %q: %v", want, env)
+		}
+	}
+}

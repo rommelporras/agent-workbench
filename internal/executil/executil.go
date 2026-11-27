@@ -45,6 +45,29 @@ func SanitizedGitEnv(extra ...string) []string {
 	return env
 }
 
+// SanitizedValidatorEnv returns a minimal allowlisted environment for pre-registered
+// CLI validators, stripping ambient credentials, tokens, dynamic-linker hooks, and host HOME/Git configs.
+func SanitizedValidatorEnv(tmpDir string, extra ...string) []string {
+	env := make([]string, 0, 12+len(extra))
+	env = append(env,
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=/nonexistent",
+		"LC_ALL=C",
+		"LANG=C",
+		"NO_COLOR=1",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_ALLOW_PROTOCOL=",
+	)
+	if strings.TrimSpace(tmpDir) != "" {
+		env = append(env, "TMPDIR="+tmpDir)
+	}
+	env = append(env, extra...)
+	return env
+}
+
 // BoundedBuffer is an io.Writer that retains up to Limit bytes, signals Truncated when
 // additional bytes arrive, and invokes OnTruncate once on overflow.
 type BoundedBuffer struct {

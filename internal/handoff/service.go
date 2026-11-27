@@ -210,6 +210,76 @@ func (s *Service) UpdateCheckpointNotes(input UpdateNotesInput, allowedScopes ..
 	return updated, nil
 }
 
+// AttachObservedTest atomically attaches a Workbench-observed validator result to an existing
+// Checkpoint under the scope lock, enforcing project, scope, registration, and fingerprint parity.
+func (s *Service) AttachObservedTest(input AttachObservedTestInput, allowedScopes ...project.Scope) (Checkpoint, error) {
+	if !IsValidCheckpointID(input.CheckpointID) {
+		return Checkpoint{}, fmt.Errorf("%w: invalid checkpoint_id %q", ErrInvalidInput, input.CheckpointID)
+	}
+	if strings.TrimSpace(input.Test.CommandRef) == "" {
+		return Checkpoint{}, fmt.Errorf("%w: observed test command_ref is required", ErrInvalidInput)
+	}
+	switch input.Test.Status {
+	case "observed", "passed", "failed", "stale", "untrusted", "unknown":
+	default:
+		return Checkpoint{}, fmt.Errorf("%w: invalid observed test status %q", ErrInvalidInput, input.Test.Status)
+	}
+
+	existing, err := s.GetCheckpoint(input.CheckpointID, allowedScopes...)
+	if err != nil {
+		return Checkpoint{}, err
+	}
+
+	var updated Checkpoint
+	err = s.store.WithScopeWriteLock(existing.Scope, func(scopeDir *os.File) error {
+		taskDir, closeAll, err := project.EnsureTaskDirAt(scopeDir, checkpointsDirName, existing.ProjectID, existing.TaskID)
+		if err != nil {
+			return err
+		}
+		defer closeAll()
+
+		cur, err := project.ReadJSONFileAt(taskDir, existing.ID+".json", Checkpoint{}, func(c Checkpoint) error {
+			return validateCheckpointRecord(c, existing.Scope, existing.ProjectID, existing.TaskID, existing.ID)
+		})
+		if err != nil {
+			return mapProjectErr(err)
+		}
+		if cur.ID == "" {
+			return fmt.Errorf("%w: checkpoint %s", ErrNotFound, existing.ID)
+		}
+		if input.ExpectedScope != "" && cur.Scope != input.ExpectedScope {
+			return fmt.Errorf("%w: checkpoint scope %s does not match %s", ErrCrossScopeConflict, cur.Scope, input.ExpectedScope)
+		}
+		if input.ExpectedProjectID != "" && cur.ProjectID != input.ExpectedProjectID {
+			return fmt.Errorf("%w: checkpoint project_id %s does not match %s", ErrCrossScopeConflict, cur.ProjectID, input.ExpectedProjectID)
+		}
+		if input.ExpectedRegistrationRevision > 0 && cur.RegistrationRevision != input.ExpectedRegistrationRevision {
+			return fmt.Errorf("%w: checkpoint registration_revision %d does not match %d", ErrConflict, cur.RegistrationRevision, input.ExpectedRegistrationRevision)
+		}
+		if strings.TrimSpace(input.ExpectedWorktreeFingerprint) != "" && cur.WorktreeFingerprint != input.ExpectedWorktreeFingerprint {
+			return fmt.Errorf("%w: checkpoint worktree_fingerprint mismatch", ErrConflict)
+		}
+
+		normalized := EvaluateObservedTestFreshness(
+			[]ObservedTest{input.Test},
+			cur.CaptureComplete,
+			cur.ChangedDuringCapture,
+			cur.WorktreeFingerprint,
+			cur.GitState.UntrackedCount,
+		)
+		cur.ObservedTests = append(append([]ObservedTest(nil), cur.ObservedTests...), normalized...)
+		if err := project.WriteJSONAtomicAt(taskDir, existing.ID+".json", cur); err != nil {
+			return err
+		}
+		updated = cur
+		return nil
+	})
+	if err != nil {
+		return Checkpoint{}, err
+	}
+	return updated, nil
+}
+
 // GetCheckpoint retrieves a checkpoint by ID across allowed scopes without mutating disk.
 func (s *Service) GetCheckpoint(id string, allowedScopes ...project.Scope) (Checkpoint, error) {
 	if !IsValidCheckpointID(id) {
