@@ -39,15 +39,19 @@ Private scope HTTP reads remain **disabled by default** (`--enable-personal-read
 ## Verification
 
 ```bash
+make fmt-check    # Go formatting check
 make vet          # Go static checks
 make test-go      # Full Go unit, integration, and security tests (-race)
 make test-security # End-to-end lifecycle, cross-process race, disk-full, and symlink-escape tests (-race)
 make test-web     # TypeScript typecheck
+make test-shell   # Shell script syntax & shellcheck validation
 make test-privacy # Privacy scanner self-tests and tracked-file hygiene scan
 make test-browser # Real-browser Playwright security & accessibility suite (compiled embedded SPA)
 ```
 
 ## Documentation
+- [Repository Guide](AGENTS.md)
 - [Architecture](docs/architecture.md)
 - [Phase 1 Specification](docs/phase-1-spec.md)
+- [Phase 1.2 Validator Spec (Pending Signoff)](docs/phase-1.2-validator-spec.md)
 - [Setup & Opt-In Boot Guide](docs/setup.md)

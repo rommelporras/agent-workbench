@@ -10,11 +10,13 @@ In Phase 1 (`v0.2`), `Checkpoint.ObservedTests` is always empty because Agent Wo
 
 ---
 
-## 2. Explicit Non-Goals & Trust-Boundary Disclosure
+## 2. Explicit Non-Goals & Trust-Boundary Modes
 
-- **Not a generic task runner (`agw exec`):** No arbitrary shell commands, pipelines, or user/HTTP-supplied flags are ever permitted.
-- **Not an OS container or sandbox:** Consistent with `architecture.md` §5.1, validators execute as the invoking WSL user process. A project build script, Makefile target, or test file inside a repository can read anything that user account can access; Workbench provides **selection confinement, secret-free child environments, explicit confirmation, and deterministic provenance**, not OS isolation against malicious repo code.
-- **No HTTP execution by default under zero-login localhost:** Validator execution stays CLI-only (`agw validator run ...`) under Phase 1.2 unless an independent user-bound auth mechanism is introduced later. `GET`/`HEAD` routes and background goroutines never auto-run validators.
+- **Not a generic task runner (`agw exec`):** No arbitrary shell commands, pipelines, or caller/HTTP-supplied flags are ever permitted.
+- **Explicit execution mode separation:** A fixed `make`, `npm`, or test runner binary can still execute repository-controlled build scripts, plugins, or test code, and a same-UID child inherits host filesystem/network reach even with a scrubbed environment (`architecture.md` §5.1). Phase 1.2 must therefore distinguish:
+  1. **OS-confined read-only mode:** Requires OS-enforced read-only mounts, isolated scratch, zero host secrets or inherited FDs, network denial, and descendant/resource containment; disable this mode automatically wherever kernel/sandbox enforcement is unavailable.
+  2. **Trusted-repo CLI mode:** Requires explicit user trust for repository build/test code and displays the exact same-UID exposure boundary before running.
+- **No HTTP execution by default under zero-login localhost:** Validator registration and execution stay CLI-only (`agw validator ...`) under Phase 1.2 unless an independent user-bound auth mechanism is introduced later. `GET`/`HEAD` routes and background goroutines never auto-run validators.
 
 ---
 
@@ -22,10 +24,10 @@ In Phase 1 (`v0.2`), `Checkpoint.ObservedTests` is always empty because Agent Wo
 
 Validator definitions live alongside project registrations inside the partitioned scope store under per-scope `flock` (`registry/validators.json` inside `personal/` or `work/`), never inside project repositories:
 
-1. **CLI-only registration:** Managed strictly via `agw validator add`, `agw validator list`, and `agw validator disable` (no HTTP mutation endpoints).
+1. **CLI-only registration:** Managed strictly via `agw validator add`, `agw validator list`, and `agw validator disable` (no HTTP mutation endpoints). Any definition change or project re-registration bumps `registration_revision` and invalidates prior confirmation/authorization.
 2. **Project & scope binding:** Each validator record binds explicitly to:
    - `id` (`val_<16 hex>` via `project.NewOpaqueID`), `project_id`, `scope` (`personal` or `work`), and `registration_revision`.
-   - `executable_resolved_path` (resolved offline via regular-file + executable-mode check at registration; never `/bin/sh`, `bash`, `sh`, `zsh`, `dash`, `eval`, or relative `.` paths).
+   - `executable_resolved_path` (resolved offline via regular-file + executable-mode check at registration; reject shell interpreters `/bin/sh`, `bash`, `sh`, `zsh`, `dash`, `eval`, relative `.` paths, and any repo-resolved executables inside `RepoPath` or `GitCommonDir`).
    - `fixed_argv` (`[]string` allowlisted arguments fixed at registration; zero runtime caller-supplied args or interpolation).
    - `worktree_rel_subdir` (optional clean relative subdirectory verified within `RepoPath` using `openat` + `O_NOFOLLOW`, rejecting escapes/symlinks).
    - `timeout_seconds` (capped at a hard Phase 1.2 maximum, e.g., `<= 120s`).
@@ -37,27 +39,29 @@ Validator definitions live alongside project registrations inside the partitione
 
 Before spawning any child process, `agw validator run --project <id> --validator <id>` must verify:
 
-1. **Executable integrity (TOCTOU reduction):** Open `executable_resolved_path` via no-follow FD checks, verify regular file (not world-writable, mode/owner matches current UID or root system binary directory), and reject symlinks or modified binaries whose recorded size/inode or SHA-256 drifted since registration (requiring explicit CLI re-registration).
-2. **Repository identity parity:** Re-resolve registered `Project` (`RepoPath`, `GitCommonDir`, `RegistrationRevision`) via `internal/project` + `internal/executil`; abort on repo drift or worktree relocation.
-3. **Hostile & secret-free child environment:** Construct child env via a dedicated `internal/executil` validator helper (explicit tiny allowlist: `PATH` from trusted system dirs, `HOME=/nonexistent`, `TMPDIR` to a private `0700` per-run directory, `LC_ALL=C`, `NO_COLOR=1`, plus `GIT_CONFIG_GLOBAL=/dev/null` / `GIT_CONFIG_NOSYSTEM=1`).
-   - **Never inherit ambient host environment:** Zero `AWS_*` credentials, cloud tokens, SSH agent sockets (`SSH_AUTH_SOCK`), `DOCKER_*`, npm/PyPI tokens, proxy secrets, or `LD_PRELOAD`/`DYLD_*`.
+1. **Execute outside scope locks:** Read/validate registration metadata under short scope read/write locks, release all scope `flock` FDs before spawning the child process, and re-acquire the lock only after completion/revalidation to attach results.
+2. **Executable integrity (TOCTOU reduction):** Open `executable_resolved_path` via no-follow FD checks, verify regular file (not world-writable, mode/owner matches current UID or root system binary directory, outside repo), and reject symlinks or modified binaries whose recorded size/inode or SHA-256 drifted since registration (requiring explicit CLI re-registration).
+3. **Repository identity parity:** Re-resolve registered `Project` (`RepoPath`, `GitCommonDir`, `RegistrationRevision`) and validator `registration_revision` via `internal/project` + `internal/executil`; abort on repo drift, cross-scope mismatch, or definition change.
+4. **Hostile & secret-free child environment:** Construct child env via a dedicated `internal/executil` validator helper (explicit tiny allowlist: `PATH` from trusted system dirs, `HOME=/nonexistent`, `TMPDIR` to a private `0700` per-run directory, `LC_ALL=C`, `NO_COLOR=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`).
+   - **Never inherit ambient host environment or extra FDs:** Close non-stdio FDs, and exclude `AWS_*` credentials, cloud tokens, SSH agent sockets (`SSH_AUTH_SOCK`), `DOCKER_*`, npm/PyPI tokens, proxy secrets, and `LD_PRELOAD`/`DYLD_*`.
    - **`work` vs `personal` AWS separation:** Live AWS tests continue to run manually in Kiro CLI outside Workbench (`architecture.md` §5.1 invariant 1).
-4. **Explicit confirmation:** Interactive CLI confirmation displaying project, resolved repo path, executable path, exact fixed argv, and redacted environment policy before execution (or explicit `--confirm-exec` flag naming the expected `registration_revision`).
-5. **Bounded execution & cleanup:** Use `executil.ConfigureProcessGroup`, `executil.BoundedBuffer` for combined stdout/stderr caps (`OnTruncate` cancels context + `SIGKILL` process group), hard deadline timer, and removal of temporary `TMPDIR`.
+5. **Explicit confirmation:** Interactive CLI confirmation displaying project, scope, execution mode, resolved repo path, executable path, exact fixed argv, and redacted environment policy before execution (or explicit `--confirm-exec` flag bound to the exact validator ID and `registration_revision`).
+6. **Bounded runtime, concurrency, memory & cleanup:** Enforce per-project concurrency cap, child process count/memory bounds (or disable confined mode when unsupported), `executil.ConfigureProcessGroup` (`SIGKILL` process group + `WaitDelay`), child reaping, `executil.BoundedBuffer` stdout/stderr caps, hard deadline timer, and removal of temporary `TMPDIR`.
 
 ---
 
-## 5. Freshness Binding to `Checkpoint.ObservedTests`
+## 5. Freshness Binding to `Checkpoint.ObservedTests` & Required Negative Tests
 
 Every completed validator run creates an immutable `ObservedTest` attachment candidate ONLY when wired into checkpoint creation (`agw checkpoint` / validator workflow):
 
-1. Capture pre-run and post-run offline Git `WorktreeFingerprint` (`internal/gitops`).
+1. Capture pre-run and post-run offline Git `WorktreeFingerprint` (`internal/gitops`), and revalidate project registration, scope, and validator `registration_revision` before recording results.
 2. Compute `ObservedTest` (extending Phase 1's `handoff.ObservedTest` schema in `internal/handoff/types.go`, which currently supports `"not_run" | "observed" | "stale" | "unknown"` without `DurationMS`):
-   - `Status`: `"passed"` (exit `0`, non-timed-out, un-truncated), `"failed"` (non-zero exit), or `"stale"` / `"untrusted"` if pre- vs post-run `WorktreeFingerprint` changed during execution (`changed_during_capture`), repo drifted, or output truncated.
+   - `Status`: `"passed"` (exit `0`, non-timed-out, un-truncated, unchanged fingerprint), `"failed"` (non-zero exit), or `"stale"` / `"untrusted"` if pre- vs post-run `WorktreeFingerprint` changed during execution (`changed_during_capture`), repo drifted, or output truncated.
    - `TestWorktreeFingerprint`: exact `WorktreeFingerprint` verified after run exit.
    - `ExitCode`, `CommandRef`, `DurationMS`, `ObservedAt`.
 3. **Never auto-mark green when dirty/inconclusive:** Phase 1.2 updates `handoff.EvaluateObservedTestFreshness` so it downgrades `"passed"` (and `"observed"` / `"failed"` when stale) whenever `TestWorktreeFingerprint` mismatches the exported checkpoint's fingerprint or `CaptureComplete == false`.
-4. **Output & DLP hygiene:** Full raw validator logs stay off canonical handoffs (either discarded or stored separately outside exports); `CommandRef` and any surfaced summary remain scanned by `internal/redaction` (`ScanArtifact` checks `ObservedTests[].CommandRef`).
+4. **Output & DLP hygiene:** Full raw validator logs stay off canonical handoffs (either discarded or stored separately outside exports); `CommandRef` and any surfaced summary remain scanned independently by `internal/redaction` (`ScanArtifact` checks `ObservedTests[].CommandRef`), invalidating prior export approvals on mismatch.
+5. **Required negative tests before Phase 1.2 merge:** Timeout kill/reap, worktree mutation during execution (`stale`/`changed_during_capture`), denied execution (repo-local binary, shell binary, changed definition/registration, missing confirmation), incomplete capture downgrade, and cross-scope validator reuse rejection.
 
 ---
 

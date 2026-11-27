@@ -280,12 +280,19 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     const repoDir = path.join(tmpRoot, "repo");
     fs.mkdirSync(repoDir, { recursive: true });
 
-    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
-    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
-    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    const gitEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: "/nonexistent",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, env: gitEnv });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir, env: gitEnv });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, env: gitEnv });
     fs.writeFileSync(path.join(repoDir, "README.md"), "# M3 Browser Test\n", "utf8");
-    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
-    execFileSync("git", ["commit", "-m", "initial commit"], { cwd: repoDir });
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, env: gitEnv });
+    execFileSync("git", ["commit", "-m", "initial commit"], { cwd: repoDir, env: gitEnv });
 
     const binPath = path.resolve(currentDir, "../../../bin/agw");
     const cliEnv = { ...process.env, AGW_STATE_DIR: stateDir };
@@ -333,12 +340,12 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     const workRepoDir = path.join(tmpRoot, "work-repo");
     fs.mkdirSync(workRepoDir, { recursive: true });
-    execFileSync("git", ["init", "-b", "main"], { cwd: workRepoDir });
-    execFileSync("git", ["config", "user.name", "Test User"], { cwd: workRepoDir });
-    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workRepoDir });
+    execFileSync("git", ["init", "-b", "main"], { cwd: workRepoDir, env: gitEnv });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: workRepoDir, env: gitEnv });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workRepoDir, env: gitEnv });
     fs.writeFileSync(path.join(workRepoDir, "README.md"), "# Hidden Work Repo\n", "utf8");
-    execFileSync("git", ["add", "README.md"], { cwd: workRepoDir });
-    execFileSync("git", ["commit", "-m", "init work"], { cwd: workRepoDir });
+    execFileSync("git", ["add", "README.md"], { cwd: workRepoDir, env: gitEnv });
+    execFileSync("git", ["commit", "-m", "init work"], { cwd: workRepoDir, env: gitEnv });
     execFileSync(
       binPath,
       ["project", "add", "--scope", "work", "--name", "hidden-work-secret-proj", "--path", workRepoDir, "--agent", "kiro-cli", "--classification", "sensitive", "--json"],

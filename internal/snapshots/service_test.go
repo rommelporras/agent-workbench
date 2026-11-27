@@ -1069,14 +1069,35 @@ func TestSnapshotHEADSymlinkCorruptLooseObjectAndTightenError(t *testing.T) {
 			return err
 		}
 		targetObj := filepath.Join(gitDir, "objects", sha[:2], sha[2:])
-		if err := os.Chmod(targetObj, 0o600); err != nil {
+		if err := os.Chmod(targetObj, 0o644); err != nil {
 			return err
+		}
+		if reusedSHA, err := writeLooseGitObjectAt(gitDirF, "blob", []byte("corrupt-check\n")); err != nil || reusedSHA != sha {
+			return fmt.Errorf("valid loose object reuse failed: sha=%q err=%v", reusedSHA, err)
+		}
+		stObj, err := os.Stat(targetObj)
+		if err != nil {
+			return err
+		}
+		if stObj.Mode().Perm() != 0o600 {
+			return fmt.Errorf("reused loose object mode = %04o, want 0600", stObj.Mode().Perm())
 		}
 		if err := os.WriteFile(targetObj, []byte("not-zlib"), 0o600); err != nil {
 			return err
 		}
 		if _, err := writeLooseGitObjectAt(gitDirF, "blob", []byte("corrupt-check\n")); !errors.Is(err, ErrConflict) {
 			return fmt.Errorf("expected ErrConflict on corrupt loose object, got %v", err)
+		}
+		if err := os.Remove(targetObj); err != nil {
+			return err
+		}
+		if err := os.Symlink("/etc/passwd", targetObj); err != nil {
+			return err
+		}
+		_, symErr := writeLooseGitObjectAt(gitDirF, "blob", []byte("corrupt-check\n"))
+		_ = os.Remove(targetObj)
+		if !errors.Is(symErr, project.ErrInsecurePermissions) {
+			return fmt.Errorf("expected ErrInsecurePermissions on symlink loose object, got %v", symErr)
 		}
 		return nil
 	})
