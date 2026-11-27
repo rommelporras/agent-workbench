@@ -294,6 +294,17 @@ func TestValidatorNegativeSecurityGatesAndDrift(t *testing.T) {
 	}
 	_ = os.Remove(repoBin)
 
+	repoSymBin := filepath.Join(repo, "repo-sym-bin")
+	if err := os.Symlink(bin, repoSymBin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := valSvc.AddValidator(AddValidatorInput{
+		ProjectID: proj.ID, Label: "bad-repo-sym", ExecutablePath: repoSymBin,
+	}); !errors.Is(err, ErrPolicyDenied) {
+		t.Fatalf("symlink-inside-repo binary err = %v, want ErrPolicyDenied", err)
+	}
+	_ = os.Remove(repoSymBin)
+
 	badModeBin := filepath.Join(base, "writable-bin")
 	if err := os.WriteFile(badModeBin, rawBin, 0o777); err != nil {
 		t.Fatal(err)
@@ -518,5 +529,47 @@ func TestValidatorTimeoutTruncationDirtyWorktreeIncompleteAndOutsideLocks(t *tes
 	}
 	if resInc.ObservedTest.Status != "unknown" {
 		t.Fatalf("expected Status=unknown on incomplete capture, got %+v", resInc)
+	}
+	// Incomplete capture with CheckpointID fails closed instead of attaching with empty fingerprint.
+	if _, err := valTiny.RunValidator(ctx, RunValidatorInput{
+		ProjectID: proj.ID, ValidatorID: vPass2.ID, CheckpointID: chk.ID, ConfirmExec: true,
+		ExpectedProjectRevision: proj.RegistrationRevision, ExpectedDefinitionRevision: vPass2.DefinitionRevision,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("attaching incomplete capture result err = %v, want ErrConflict", err)
+	}
+
+	// 4. Binary swap before spawn (via beforeSpawnHook after openVerifiedExecutableFD) still executes
+	// verified original FD inode and fails post-exec check with ErrBinaryDrift without attaching.
+	swapSrc := compileHelperBinary(t, t.TempDir())
+	rawPassBin, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valSvc.beforeSpawnHook = func() error {
+		tmpSwap := bin + ".new"
+		swapBytes, err := os.ReadFile(swapSrc)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(tmpSwap, append(swapBytes, '\n'), 0o700); err != nil {
+			return err
+		}
+		return os.Rename(tmpSwap, bin)
+	}
+	_, swapErr := valSvc.RunValidator(ctx, RunValidatorInput{
+		ProjectID: proj.ID, ValidatorID: vPass2.ID, CheckpointID: chk.ID, ConfirmExec: true,
+		ExpectedProjectRevision: proj.RegistrationRevision, ExpectedDefinitionRevision: vPass2.DefinitionRevision,
+	})
+	valSvc.beforeSpawnHook = nil
+	_ = os.WriteFile(bin, rawPassBin, 0o700)
+	if !errors.Is(swapErr, ErrBinaryDrift) {
+		t.Fatalf("binary rename swap before spawn err = %v, want ErrBinaryDrift", swapErr)
+	}
+	afterChk, err := hofSvc.GetCheckpoint(chk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterChk.ObservedTests) != 0 {
+		t.Fatalf("checkpoint mutated despite binary swap TOCTOU failure: %+v", afterChk.ObservedTests)
 	}
 }

@@ -12,10 +12,12 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agent-workbench/agent-workbench/internal/executil"
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
@@ -60,9 +62,10 @@ type Service struct {
 	limits   gitops.Limits
 	now      func() time.Time
 
-	mu             sync.Mutex
-	activeProjects map[string]bool
-	beforeExecHook func() error
+	mu              sync.Mutex
+	activeProjects  map[string]bool
+	beforeExecHook  func() error
+	beforeSpawnHook func() error
 }
 
 // NewService constructs a validator Service backed by store and hofSvc.
@@ -82,12 +85,13 @@ func NewService(store *project.Store, hofSvc *handoff.Service) (*Service, error)
 // WithLimits returns a shallow copy using custom Git inspection limits (for tests).
 func (s *Service) WithLimits(limits gitops.Limits) *Service {
 	return &Service{
-		store:          s.store,
-		handoffs:       s.handoffs,
-		limits:         limits,
-		now:            s.now,
-		activeProjects: make(map[string]bool),
-		beforeExecHook: s.beforeExecHook,
+		store:           s.store,
+		handoffs:        s.handoffs,
+		limits:          limits,
+		now:             s.now,
+		activeProjects:  make(map[string]bool),
+		beforeExecHook:  s.beforeExecHook,
+		beforeSpawnHook: s.beforeSpawnHook,
 	}
 }
 
@@ -410,6 +414,14 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 		return RunResult{}, fmt.Errorf("%w: registered repository path or git_common_dir drifted since registration", ErrConflict)
 	}
 
+	// Inspect pinned executable once before pre-run git capture, then re-open and hold the
+	// verified descriptor after pre-run inspection to close path-swap TOCTOU gaps.
+	if s.beforeExecHook != nil {
+		if err := s.beforeExecHook(); err != nil {
+			return RunResult{}, err
+		}
+	}
+
 	resolvedExe, liveSHA, err := inspectPinnedExecutable(val.ExecutableResolvedPath, proj.RepoPath, proj.GitCommonDir, false)
 	if err != nil {
 		return RunResult{}, err
@@ -422,18 +434,40 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 		return RunResult{}, err
 	}
 
-	if s.beforeExecHook != nil {
-		if err := s.beforeExecHook(); err != nil {
-			return RunResult{}, err
-		}
-	}
-
 	preInsp, preErr := gitops.InspectWithOptions(ctx, proj.RepoPath, s.limits, gitops.InspectOptions{
 		ExpectedRepoPath:     proj.RepoPath,
 		ExpectedGitCommonDir: proj.GitCommonDir,
 	})
 	if preErr != nil && !isNonFatalCaptureErr(preErr) {
 		return RunResult{}, fmt.Errorf("%w: pre-run git capture failed: %v", ErrConflict, preErr)
+	}
+
+	// Revalidate registration/validator and pin an open regular-file descriptor immediately before spawn.
+	curVal, curProj, err := s.loadValidatedForRun(val.ID, proj.ID, []project.Scope{proj.Scope})
+	if err != nil {
+		return RunResult{}, err
+	}
+	if curVal.Disabled ||
+		curVal.DefinitionRevision != val.DefinitionRevision ||
+		curVal.ExecutableSHA256 != val.ExecutableSHA256 ||
+		curProj.RegistrationRevision != proj.RegistrationRevision ||
+		curProj.RepoPath != proj.RepoPath ||
+		curProj.GitCommonDir != proj.GitCommonDir {
+		return RunResult{}, fmt.Errorf("%w: project or validator definition changed before execution", ErrConflict)
+	}
+	exeF, resolvedExe, liveSHA, err := openVerifiedExecutableFD(val.ExecutableResolvedPath, proj.RepoPath, proj.GitCommonDir, false)
+	if err != nil {
+		return RunResult{}, err
+	}
+	defer exeF.Close()
+	if resolvedExe != val.ExecutableResolvedPath || liveSHA != val.ExecutableSHA256 {
+		return RunResult{}, fmt.Errorf("%w: pinned validator executable changed before spawn", ErrBinaryDrift)
+	}
+
+	if s.beforeSpawnHook != nil {
+		if err := s.beforeSpawnHook(); err != nil {
+			return RunResult{}, err
+		}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "agw-val-*")
@@ -449,7 +483,10 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, val.ExecutableResolvedPath, val.FixedArgv...)
+	// Execute via the already-verified open file descriptor (/proc/self/fd/<fd>) so a concurrent
+	// rename at val.ExecutableResolvedPath cannot swap the executing inode.
+	cmd := exec.CommandContext(runCtx, fmt.Sprintf("/proc/self/fd/%d", exeF.Fd()), val.FixedArgv...)
+	cmd.Args[0] = val.ExecutableResolvedPath
 	cmd.Dir = workDir
 	cmd.Env = executil.SanitizedValidatorEnv(tmpDir)
 	cmd.Stdin = nil
@@ -463,6 +500,7 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 	startedAt := s.now()
 	startMono := time.Now()
 	runErr := cmd.Run()
+	runtime.KeepAlive(exeF)
 	durationMS := time.Since(startMono).Milliseconds()
 	if durationMS < 1 {
 		durationMS = 1
@@ -488,7 +526,14 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 		return RunResult{}, fmt.Errorf("%w: post-run git capture failed: %v", ErrConflict, postErr)
 	}
 
-	// Revalidate project registration and validator definition after execution before accepting result.
+	// Revalidate project registration, validator definition, and on-disk binary after execution.
+	postExe, postSHA, err := inspectPinnedExecutable(val.ExecutableResolvedPath, proj.RepoPath, proj.GitCommonDir, false)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if postExe != val.ExecutableResolvedPath || postSHA != val.ExecutableSHA256 {
+		return RunResult{}, fmt.Errorf("%w: pinned validator executable changed during execution", ErrBinaryDrift)
+	}
 	reVal, reProj, err := s.loadValidatedForRun(val.ID, proj.ID, []project.Scope{proj.Scope})
 	if err != nil {
 		return RunResult{}, err
@@ -549,6 +594,9 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 	}
 
 	if input.CheckpointID != "" {
+		if strings.TrimSpace(postInsp.WorktreeFingerprint) == "" {
+			return RunResult{}, fmt.Errorf("%w: cannot attach observed test without captured post-run worktree_fingerprint", ErrConflict)
+		}
 		if _, err := s.handoffs.AttachObservedTest(handoff.AttachObservedTestInput{
 			CheckpointID:                 input.CheckpointID,
 			ExpectedProjectID:            reProj.ID,
@@ -636,7 +684,7 @@ func validateAndDigestArgv(raw []string) ([]string, string, error) {
 		argv[i] = a
 		_, _ = fmt.Fprintf(h, "%d:%s\x00", len(a), a)
 	}
-	return argv, hex.EncodeToString(h.Sum(nil))[:12], nil
+	return argv, hex.EncodeToString(h.Sum(nil))[:16], nil
 }
 
 func cleanRelSubdir(raw string) (string, error) {
@@ -667,6 +715,15 @@ func scanRegistrationSecrets(label string, argv []string, cmdRef string) error {
 }
 
 func inspectPinnedExecutable(rawPath, repoPath, gitCommonDir string, isRegistration bool) (string, string, error) {
+	f, resolved, sha, err := openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir, isRegistration)
+	if err != nil {
+		return "", "", err
+	}
+	_ = f.Close()
+	return resolved, sha, nil
+}
+
+func openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir string, isRegistration bool) (*os.File, string, string, error) {
 	errKind := ErrBinaryDrift
 	if isRegistration {
 		errKind = ErrPolicyDenied
@@ -674,37 +731,37 @@ func inspectPinnedExecutable(rawPath, repoPath, gitCommonDir string, isRegistrat
 
 	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
 	if cleaned == "" || cleaned == "." || !filepath.IsAbs(cleaned) || strings.ContainsRune(cleaned, 0) {
-		return "", "", fmt.Errorf("%w: executable path must be an absolute path", errKind)
+		return nil, "", "", fmt.Errorf("%w: executable path must be an absolute path", errKind)
 	}
 
 	rawBase := strings.ToLower(filepath.Base(cleaned))
 	if _, banned := disallowedExecutables[rawBase]; banned {
-		return "", "", fmt.Errorf("%w: shell or wrapper executable %q is prohibited", ErrPolicyDenied, rawBase)
+		return nil, "", "", fmt.Errorf("%w: shell or wrapper executable %q is prohibited", ErrPolicyDenied, rawBase)
 	}
 
 	resolved, err := filepath.EvalSymlinks(cleaned)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if isRegistration {
-				return "", "", fmt.Errorf("%w: executable %q not found", ErrInvalidInput, cleaned)
+				return nil, "", "", fmt.Errorf("%w: executable %q not found", ErrInvalidInput, cleaned)
 			}
-			return "", "", fmt.Errorf("%w: pinned executable %q missing", ErrBinaryDrift, cleaned)
+			return nil, "", "", fmt.Errorf("%w: pinned executable %q missing", ErrBinaryDrift, cleaned)
 		}
-		return "", "", fmt.Errorf("%w: resolve executable %q: %v", errKind, cleaned, err)
+		return nil, "", "", fmt.Errorf("%w: resolve executable %q: %v", errKind, cleaned, err)
 	}
 
 	resolvedBase := strings.ToLower(filepath.Base(resolved))
 	if _, banned := disallowedExecutables[resolvedBase]; banned {
-		return "", "", fmt.Errorf("%w: resolved executable %q is a prohibited shell/wrapper", ErrPolicyDenied, resolvedBase)
+		return nil, "", "", fmt.Errorf("%w: resolved executable %q is a prohibited shell/wrapper", ErrPolicyDenied, resolvedBase)
 	}
 
-	if isWithinAnyBase(resolved, repoPath, gitCommonDir) || isWithinAnyBase(cleaned, repoPath, gitCommonDir) {
-		return "", "", fmt.Errorf("%w: repository-local executable %q is prohibited", ErrPolicyDenied, resolved)
+	if isWithinAnyBase(resolved, true, repoPath, gitCommonDir) || isWithinAnyBase(cleaned, false, repoPath, gitCommonDir) {
+		return nil, "", "", fmt.Errorf("%w: repository-local executable %q is prohibited", ErrPolicyDenied, resolved)
 	}
 
 	parentDir, err := openAbsDirChainNoFollow(filepath.Dir(resolved))
 	if err != nil {
-		return "", "", fmt.Errorf("%w: open executable parent dir: %v", errKind, err)
+		return nil, "", "", fmt.Errorf("%w: open executable parent dir: %v", errKind, err)
 	}
 	defer parentDir.Close()
 
@@ -712,50 +769,61 @@ func inspectPinnedExecutable(rawPath, repoPath, gitCommonDir string, isRegistrat
 	fd, err := syscall.Openat(int(parentDir.Fd()), leafName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) {
-			return "", "", fmt.Errorf("%w: unsafe executable leaf %q (%v)", errKind, resolved, err)
+			return nil, "", "", fmt.Errorf("%w: unsafe executable leaf %q (%v)", errKind, resolved, err)
 		}
-		return "", "", fmt.Errorf("%w: open executable %q: %v", errKind, resolved, err)
+		return nil, "", "", fmt.Errorf("%w: open executable %q: %v", errKind, resolved, err)
 	}
 	f := os.NewFile(uintptr(fd), leafName)
-	defer f.Close()
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			_ = f.Close()
+		}
+	}()
 
 	var st syscall.Stat_t
 	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
-		return "", "", fmt.Errorf("%w: fstat executable %q: %v", errKind, resolved, err)
+		return nil, "", "", fmt.Errorf("%w: fstat executable %q: %v", errKind, resolved, err)
 	}
 	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
-		return "", "", fmt.Errorf("%w: executable %q must be a regular file", errKind, resolved)
+		return nil, "", "", fmt.Errorf("%w: executable %q must be a regular file", errKind, resolved)
+	}
+	if st.Mode&(syscall.S_ISUID|syscall.S_ISGID) != 0 {
+		return nil, "", "", fmt.Errorf("%w: executable %q must not have setuid/setgid bits (mode %05o)", errKind, resolved, st.Mode&0o7777)
 	}
 	perm := st.Mode & 0o777
 	if perm&0o111 == 0 {
-		return "", "", fmt.Errorf("%w: %q is not executable (mode %04o)", errKind, resolved, perm)
+		return nil, "", "", fmt.Errorf("%w: %q is not executable (mode %04o)", errKind, resolved, perm)
 	}
 	if perm&0o022 != 0 {
-		return "", "", fmt.Errorf("%w: executable %q must not be group/world writable (mode %04o)", errKind, resolved, perm)
+		return nil, "", "", fmt.Errorf("%w: executable %q must not be group/world writable (mode %04o)", errKind, resolved, perm)
 	}
 	uid := uint32(os.Geteuid())
 	if st.Uid != 0 && st.Uid != uid {
-		return "", "", fmt.Errorf("%w: executable %q owner uid=%d must be 0 or current uid=%d", errKind, resolved, st.Uid, uid)
+		return nil, "", "", fmt.Errorf("%w: executable %q owner uid=%d must be 0 or current uid=%d", errKind, resolved, st.Uid, uid)
 	}
 	if st.Size < 0 || st.Size > MaxExecutableBytes {
-		return "", "", fmt.Errorf("%w: executable %q exceeds %d bytes", errKind, resolved, MaxExecutableBytes)
+		return nil, "", "", fmt.Errorf("%w: executable %q exceeds %d bytes", errKind, resolved, MaxExecutableBytes)
 	}
 
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, MaxExecutableBytes+1))
 	if err != nil {
-		return "", "", fmt.Errorf("%w: hash executable %q: %v", errKind, resolved, err)
+		return nil, "", "", fmt.Errorf("%w: hash executable %q: %v", errKind, resolved, err)
 	}
 	if n > MaxExecutableBytes {
-		return "", "", fmt.Errorf("%w: executable %q exceeds %d bytes", errKind, resolved, MaxExecutableBytes)
+		return nil, "", "", fmt.Errorf("%w: executable %q exceeds %d bytes", errKind, resolved, MaxExecutableBytes)
 	}
-	return resolved, "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+	keepOpen = true
+	return f, resolved, "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func isWithinAnyBase(candidate string, bases ...string) bool {
+func isWithinAnyBase(candidate string, resolveCand bool, bases ...string) bool {
 	cleanCand := filepath.Clean(candidate)
-	if resCand, err := filepath.EvalSymlinks(cleanCand); err == nil {
-		cleanCand = resCand
+	if resolveCand {
+		if resCand, err := filepath.EvalSymlinks(cleanCand); err == nil {
+			cleanCand = resCand
+		}
 	}
 	for _, b := range bases {
 		if strings.TrimSpace(b) == "" {
@@ -849,8 +917,14 @@ func validateValidatorStore(vs ValidatorStore, scope project.Scope) error {
 		return fmt.Errorf("%w: validators schema_version=%d", ErrUnsupportedSchema, vs.SchemaVersion)
 	}
 	for _, v := range vs.Validators {
+		if v.SchemaVersion != SchemaVersion {
+			return fmt.Errorf("%w: validator %s schema_version=%d", ErrUnsupportedSchema, v.ID, v.SchemaVersion)
+		}
 		if !IsValidValidatorID(v.ID) || !project.IsValidProjectID(v.ProjectID) {
 			return fmt.Errorf("%w: corrupt validator record ID", ErrUnsupportedSchema)
+		}
+		if v.DefinitionRevision < 1 || v.ProjectRegistrationRevision < 1 {
+			return fmt.Errorf("%w: validator %s has invalid revision numbers", ErrUnsupportedSchema, v.ID)
 		}
 		if v.Scope != scope {
 			return fmt.Errorf("%w: validator %s scope=%q in %s store", ErrCrossScopeConflict, v.ID, v.Scope, scope)
@@ -865,7 +939,15 @@ func summarizeEphemeralOutput(raw string) string {
 	if len(collapsed) <= MaxSummaryBytes {
 		return collapsed
 	}
-	return collapsed[:MaxSummaryBytes]
+	trimmed := collapsed[:MaxSummaryBytes]
+	for len(trimmed) > 0 && !utf8.ValidString(trimmed) {
+		_, size := utf8.DecodeLastRuneInString(trimmed)
+		if size == 0 {
+			break
+		}
+		trimmed = trimmed[:len(trimmed)-size]
+	}
+	return trimmed
 }
 
 func isNonFatalCaptureErr(err error) bool {

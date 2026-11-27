@@ -216,6 +216,18 @@ func (s *Service) AttachObservedTest(input AttachObservedTestInput, allowedScope
 	if !IsValidCheckpointID(input.CheckpointID) {
 		return Checkpoint{}, fmt.Errorf("%w: invalid checkpoint_id %q", ErrInvalidInput, input.CheckpointID)
 	}
+	if !project.ValidScope(input.ExpectedScope) {
+		return Checkpoint{}, fmt.Errorf("%w: expected_scope is required", ErrInvalidInput)
+	}
+	if !project.IsValidProjectID(input.ExpectedProjectID) {
+		return Checkpoint{}, fmt.Errorf("%w: valid expected_project_id is required", ErrInvalidInput)
+	}
+	if input.ExpectedRegistrationRevision < 1 {
+		return Checkpoint{}, fmt.Errorf("%w: expected_registration_revision must be >= 1", ErrInvalidInput)
+	}
+	if strings.TrimSpace(input.ExpectedWorktreeFingerprint) == "" {
+		return Checkpoint{}, fmt.Errorf("%w: expected_worktree_fingerprint is required", ErrInvalidInput)
+	}
 	if strings.TrimSpace(input.Test.CommandRef) == "" {
 		return Checkpoint{}, fmt.Errorf("%w: observed test command_ref is required", ErrInvalidInput)
 	}
@@ -247,16 +259,16 @@ func (s *Service) AttachObservedTest(input AttachObservedTestInput, allowedScope
 		if cur.ID == "" {
 			return fmt.Errorf("%w: checkpoint %s", ErrNotFound, existing.ID)
 		}
-		if input.ExpectedScope != "" && cur.Scope != input.ExpectedScope {
+		if cur.Scope != input.ExpectedScope {
 			return fmt.Errorf("%w: checkpoint scope %s does not match %s", ErrCrossScopeConflict, cur.Scope, input.ExpectedScope)
 		}
-		if input.ExpectedProjectID != "" && cur.ProjectID != input.ExpectedProjectID {
+		if cur.ProjectID != input.ExpectedProjectID {
 			return fmt.Errorf("%w: checkpoint project_id %s does not match %s", ErrCrossScopeConflict, cur.ProjectID, input.ExpectedProjectID)
 		}
-		if input.ExpectedRegistrationRevision > 0 && cur.RegistrationRevision != input.ExpectedRegistrationRevision {
+		if cur.RegistrationRevision < 1 || cur.RegistrationRevision != input.ExpectedRegistrationRevision {
 			return fmt.Errorf("%w: checkpoint registration_revision %d does not match %d", ErrConflict, cur.RegistrationRevision, input.ExpectedRegistrationRevision)
 		}
-		if strings.TrimSpace(input.ExpectedWorktreeFingerprint) != "" && cur.WorktreeFingerprint != input.ExpectedWorktreeFingerprint {
+		if cur.WorktreeFingerprint == "" || cur.WorktreeFingerprint != input.ExpectedWorktreeFingerprint {
 			return fmt.Errorf("%w: checkpoint worktree_fingerprint mismatch", ErrConflict)
 		}
 

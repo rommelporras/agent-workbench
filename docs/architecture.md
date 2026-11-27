@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Architecture
 
-> **Status:** Phase 1 Architecture — **Implemented (`v0.2`, Milestones 0–8)**.
+> **Status:** Architecture — **Implemented (`Phase 1` `v0.2` + `Phase 1.2` CLI Validator Runner)**.
 
 ## 1. Product Thesis & Non-Goals
 
@@ -13,7 +13,7 @@
 - **No forced config migration.** Native tool configurations stay in their native locations (`~/.kiro/`, `~/.gemini/`, `~/.claude/`, `~/.codex/`, and project-local `.kiro/` / `.agents/`).
 - **No bidirectional Markdown task editing in Phase 1.** Existing repository task documents remain authoritative and read-only from Workbench.
 - **No live hook telemetry daemon in Phase 1.** Cross-tool hooks are asymmetric across CLI and Desktop surfaces; handoffs rely on Git ground truth and explicit checkpoints instead.
-- **No SQLite, MCP server, or validator execution in v0.1.** SQLite (as a disposable cache) and MCP remain deferred; pre-registered read-only validators are deferred to Phase 1.2.
+- **No SQLite or MCP server in Phase 1 / Phase 1.2.** SQLite (as a disposable cache) and MCP remain deferred; pre-registered CLI-only validators are implemented in Phase 1.2.
 
 ---
 
@@ -83,7 +83,8 @@ Personal and Work data are **physically partitioned** on disk so Work state can 
     ├── registry/
     │   ├── projects.json
     │   ├── config-roots.json
-    │   └── tasks.json
+    │   ├── tasks.json
+    │   └── validators.json
     ├── checkpoints/<project-id>/<task-id>/
     ├── handoffs/<project-id>/<task-id>/
     ├── redactions/

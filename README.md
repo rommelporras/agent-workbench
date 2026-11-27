@@ -2,7 +2,7 @@
 
 A local-first development control plane for switching across multiple AI coding tools (Kiro, Claude Code, Codex, Antigravity) while managing their native configurations safely.
 
-> **Current Status:** **Phase 1 Complete (`v0.2` — Milestones 0–8)**. Foreground WSL2 runtime, CLI registry & dual-scope locking, bounded Git inspection, handoffs/recovery, payload-bound redaction & CLI export, read-only Config Studio, allowlisted snapshots, CLI single-file atomic restore, and end-to-end security hardening are implemented and verified.
+> **Current Status:** **Phase 1 + Phase 1.2 Complete (`v0.2` — Milestones 0–8 + Allowlisted CLI Validator Runner)**. Foreground WSL2 runtime, CLI registry & dual-scope locking, bounded Git inspection, handoffs/recovery, payload-bound redaction & CLI export, read-only Config Studio, allowlisted snapshots, CLI single-file atomic restore, CLI-only allowlisted validator execution, and end-to-end security hardening are implemented and verified.
 
 ## Quickstart (`v0.2`)
 

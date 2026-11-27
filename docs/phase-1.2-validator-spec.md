@@ -37,7 +37,7 @@ Validator definitions live alongside project registrations inside the partitione
 
 ## 4. Runtime Verification, Environment Scrubbing & Confinement
 
-Before spawning any child process, `agw validator run --project <id> --validator <id>` must verify:
+Before spawning any child process, `agw validator run --project <id> --id <id> --expected-project-revision <n> --expected-definition-revision <m> --confirm-exec` must verify:
 
 1. **Execute outside scope locks:** Read/validate registration metadata under short scope read/write locks, release all scope `flock` FDs before spawning the child process, and re-acquire the lock only after completion/revalidation to attach results.
 2. **Executable integrity (TOCTOU reduction):** Open `executable_resolved_path` via no-follow FD checks, verify regular file (not world-writable, mode/owner matches current UID or root system binary directory, outside repo), and reject symlinks or modified binaries whose recorded size/inode or SHA-256 drifted since registration (requiring explicit CLI re-registration).
@@ -55,7 +55,7 @@ Before spawning any child process, `agw validator run --project <id> --validator
 Every completed validator run creates an immutable `ObservedTest` attachment candidate ONLY when wired into checkpoint creation (`agw checkpoint` / validator workflow):
 
 1. Capture pre-run and post-run offline Git `WorktreeFingerprint` (`internal/gitops`), and revalidate project registration, scope, and validator `registration_revision` before recording results.
-2. Compute `ObservedTest` (extending Phase 1's `handoff.ObservedTest` schema in `internal/handoff/types.go`, which currently supports `"not_run" | "observed" | "stale" | "unknown"` without `DurationMS`):
+2. Compute `ObservedTest` (in `internal/handoff/types.go`, supporting `"not_run" | "observed" | "passed" | "failed" | "stale" | "untrusted" | "unknown"` and `DurationMS`):
    - `Status`: `"passed"` (exit `0`, non-timed-out, un-truncated, unchanged fingerprint), `"failed"` (non-zero exit), or `"stale"` / `"untrusted"` if pre- vs post-run `WorktreeFingerprint` changed during execution (`changed_during_capture`), repo drifted, or output truncated.
    - `TestWorktreeFingerprint`: exact `WorktreeFingerprint` verified after run exit.
    - `ExitCode`, `CommandRef`, `DurationMS`, `ObservedAt`.

@@ -318,6 +318,16 @@ func TestEvaluateObservedTestFreshnessAndAttachObservedTest(t *testing.T) {
 	}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict on fingerprint mismatch, got %v", err)
 	}
+	if _, err := svc.AttachObservedTest(AttachObservedTestInput{
+		CheckpointID: chk.ID,
+		Test: ObservedTest{
+			Status:                  "passed",
+			CommandRef:              "unit:go#abc123",
+			TestWorktreeFingerprint: chk.WorktreeFingerprint,
+		},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput on zero-value expectation bypass, got %v", err)
+	}
 
 	attached, err := svc.AttachObservedTest(AttachObservedTestInput{
 		CheckpointID:                 chk.ID,

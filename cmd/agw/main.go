@@ -71,7 +71,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — v0.2 (Phase 1)")
+	fmt.Fprintln(w, "Agent Workbench (agw) — v0.2 (Phase 1 + Phase 1.2)")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
@@ -104,6 +104,17 @@ func (s *stringListFlag) Set(val string) error {
 			*s = append(*s, trimmed)
 		}
 	}
+	return nil
+}
+
+type argvListFlag []string
+
+func (a *argvListFlag) String() string {
+	return strings.Join(*a, " ")
+}
+
+func (a *argvListFlag) Set(val string) error {
+	*a = append(*a, val)
 	return nil
 }
 
@@ -1279,8 +1290,8 @@ func runValidatorAdd(args []string, stdout, stderr io.Writer) int {
 	projID := fs.String("project", "", "project id (proj_...)")
 	label := fs.String("label", "", "validator label")
 	exePath := fs.String("exe", "", "resolved executable path outside repository")
-	var fixedArgs stringListFlag
-	fs.Var(&fixedArgs, "arg", "fixed validator argument (repeatable or comma-separated)")
+	var fixedArgs argvListFlag
+	fs.Var(&fixedArgs, "arg", "fixed validator argument (repeatable; preserves commas and spaces)")
 	subdir := fs.String("subdir", "", "optional clean relative repository subdirectory")
 	timeout := fs.Int("timeout", validators.DefaultTimeoutSeconds, "timeout seconds (1..120)")
 	mode := fs.String("mode", validators.ModeTrustedRepoCLI, "execution mode (trusted_repo_cli)")
@@ -1430,7 +1441,7 @@ func runValidatorRun(args []string, stdout, stderr io.Writer) int {
 	if !*confirmExec {
 		fmt.Fprintf(stderr,
 			"error: explicit confirmation required to run validator %s (%s) in %s mode (same-UID user process, scrubbed env, outside scope locks).\nRe-run with: agw validator run --project %s --id %s --expected-project-revision %d --expected-definition-revision %d --confirm-exec\n",
-			val.ID, val.ExecutableResolvedPath, val.Mode, *projID, val.ID, val.ProjectRegistrationRevision, val.DefinitionRevision)
+			val.ID, val.ExecutableResolvedPath, val.Mode, val.ProjectID, val.ID, val.ProjectRegistrationRevision, val.DefinitionRevision)
 		return 1
 	}
 	res, err := svc.RunValidator(context.Background(), validators.RunValidatorInput{
