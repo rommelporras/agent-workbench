@@ -1,6 +1,7 @@
 package board
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 )
@@ -44,7 +46,12 @@ type scopeData struct {
 
 // Build aggregates registered projects, tracked tasks, checkpoints, handoffs, and
 // allowlisted repository Markdown checklists across allowedScopes.
-func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Board, error) {
+func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ...project.Scope) (Board, error) {
+	if opts.Drift {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, gitops.DefaultLimits().MaxElapsed)
+		defer cancel()
+	}
 	projectFilter := strings.TrimSpace(opts.ProjectID)
 	if projectFilter != "" && !project.IsValidProjectID(projectFilter) {
 		return Board{}, fmt.Errorf("%w: invalid project_id %q", project.ErrInvalidInput, opts.ProjectID)
@@ -100,7 +107,7 @@ func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Boar
 			sd.tasks = tasks
 			sd.checkpoints = chks
 			sd.handoffs = hofs
-			return out.appendScopeLocked(sd)
+			return out.appendScopeLocked(ctx, sd, opts.Drift)
 		})
 		if err != nil {
 			return Board{}, mapBoardErr(err)
@@ -127,7 +134,7 @@ func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Boar
 }
 
 // Keep the registration stable until all reads from its repository finish.
-func (out *Board) appendScopeLocked(sd scopeData) error {
+func (out *Board) appendScopeLocked(ctx context.Context, sd scopeData, drift bool) error {
 	tasksByProject := make(map[string][]project.TaskMapping)
 	for _, t := range sd.tasks {
 		if t.Classification != "" && !validBoardClassification(sd.scope, t.Classification) {
@@ -153,7 +160,7 @@ func (out *Board) appendScopeLocked(sd scopeData) error {
 		if !validBoardClassification(p.Scope, p.DefaultClassification) {
 			return fmt.Errorf("%w: invalid default classification", project.ErrUnsupportedSchema)
 		}
-		pb := buildProjectBoard(p, tasksByProject[p.ID], chksByKey, hofsByKey)
+		pb := buildProjectBoard(ctx, drift, p, tasksByProject[p.ID], chksByKey, hofsByKey)
 		out.Projects = append(out.Projects, pb)
 		out.Summary.ProjectCount++
 		out.Summary.TrackedTaskCount += len(pb.TrackedTasks)
@@ -171,6 +178,7 @@ func (out *Board) appendScopeLocked(sd scopeData) error {
 }
 
 func buildProjectBoard(
+	ctx context.Context, drift bool,
 	proj project.Project,
 	tasks []project.TaskMapping,
 	chksByKey map[string][]handoff.Checkpoint,
@@ -179,7 +187,7 @@ func buildProjectBoard(
 	allowed := make([]string, len(proj.AllowedAgents))
 	copy(allowed, proj.AllowedAgents)
 
-	accessible, warning, docs := inspectProjectMarkdownDocs(proj.RepoPath)
+	accessible, warning, docs, driftStatus := inspectProjectMarkdownDocs(ctx, proj, drift)
 
 	tracked := make([]TrackedTask, 0, len(tasks))
 	for _, t := range tasks {
@@ -228,6 +236,7 @@ func buildProjectBoard(
 		DefaultClassification: proj.DefaultClassification,
 		AllowedAgents:         allowed,
 		RegistrationRevision:  proj.RegistrationRevision,
+		DriftStatus:           driftStatus,
 		RepoAccessible:        accessible,
 		RepoWarning:           warning,
 		TrackedTasks:          tracked,

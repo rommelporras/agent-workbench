@@ -375,7 +375,7 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		}
 		projID = strings.TrimSpace(vals[0])
 	}
-	b, err := s.board.Build(board.QueryOptions{ProjectID: projID}, scopes...)
+	b, err := s.board.Build(r.Context(), board.QueryOptions{ProjectID: projID}, scopes...)
 	if err != nil {
 		writeStoreError(w, r, err)
 		return

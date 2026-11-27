@@ -1514,7 +1514,7 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	b, err := bSvc.Build(board.QueryOptions{ProjectID: strings.TrimSpace(*projID)}, scopes...)
+	b, err := bSvc.Build(context.Background(), board.QueryOptions{ProjectID: strings.TrimSpace(*projID)}, scopes...)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1

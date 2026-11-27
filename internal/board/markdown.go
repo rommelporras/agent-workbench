@@ -2,51 +2,70 @@ package board
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-
-	"github.com/agent-workbench/agent-workbench/internal/project"
 	"strings"
 	"syscall"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/agent-workbench/agent-workbench/internal/gitops"
+	"github.com/agent-workbench/agent-workbench/internal/project"
 )
 
 // inspectProjectMarkdownDocs reads only the fixed AllowlistedMarkdownDocs inside repoPath
 // using FD-confined openat(..., O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC) calls.
-func inspectProjectMarkdownDocs(repoPath string) (bool, string, []ChecklistDoc) {
+func inspectProjectMarkdownDocs(ctx context.Context, proj project.Project, drift bool) (bool, string, []ChecklistDoc, string) {
+	repoPath := proj.RepoPath
+	driftStatus := ""
+	if drift {
+		driftStatus = "incomplete"
+	}
 	if !filepath.IsAbs(repoPath) || filepath.Clean(repoPath) != repoPath {
-		return false, "repo_inaccessible", []ChecklistDoc{}
+		return false, "repo_inaccessible", []ChecklistDoc{}, driftStatus
 	}
 	parent, err := project.OpenAbsDirChainNoFollow(filepath.Dir(repoPath))
 	if err != nil {
-		return false, classifyRepoOpenErr(err), []ChecklistDoc{}
+		return false, classifyRepoOpenErr(err), []ChecklistDoc{}, driftStatus
 	}
 	defer parent.Close()
 	rootFD, err := syscall.Openat(int(parent.Fd()), filepath.Base(repoPath), syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return false, classifyRepoOpenErr(err), []ChecklistDoc{}
+		return false, classifyRepoOpenErr(err), []ChecklistDoc{}, driftStatus
 	}
 	defer syscall.Close(rootFD)
 
 	var st syscall.Stat_t
 	if err := syscall.Fstat(rootFD, &st); err != nil {
-		return false, "repo_inaccessible", []ChecklistDoc{}
+		return false, "repo_inaccessible", []ChecklistDoc{}, driftStatus
 	}
 	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
-		return false, "repo_not_directory", []ChecklistDoc{}
+		return false, "repo_not_directory", []ChecklistDoc{}, driftStatus
 	}
 
+	var changed map[string]bool
+	if drift {
+		var complete bool
+		changed, complete, err = gitops.ChangedPaths(ctx, fmt.Sprintf("/proc/self/fd/%d", rootFD), gitops.InspectOptions{ExpectedRepoPath: repoPath, ExpectedGitCommonDir: proj.GitCommonDir})
+		if err == nil && complete {
+			driftStatus = "complete"
+		}
+	}
 	docs := make([]ChecklistDoc, 0, len(AllowlistedMarkdownDocs))
 	for _, relPath := range AllowlistedMarkdownDocs {
-		doc, include := readAllowlistedMarkdownAt(rootFD, relPath)
+		doc, include := readAllowlistedMarkdownAt(rootFD, relPath, changed)
 		if include {
+			if drift && (doc.Truncated || doc.Status != DocStatusOK) {
+				driftStatus = "incomplete"
+			}
 			docs = append(docs, doc)
 		}
 	}
-	return true, "", docs
+	return true, "", docs, driftStatus
 }
 
 func classifyRepoOpenErr(err error) string {
@@ -62,7 +81,7 @@ func classifyRepoOpenErr(err error) string {
 	}
 }
 
-func readAllowlistedMarkdownAt(rootFD int, relPath string) (ChecklistDoc, bool) {
+func readAllowlistedMarkdownAt(rootFD int, relPath string, changed map[string]bool) (ChecklistDoc, bool) {
 	parts := strings.Split(relPath, "/")
 	curFD := rootFD
 	var openedDirs []int
@@ -190,10 +209,10 @@ func readAllowlistedMarkdownAt(rootFD int, relPath string) (ChecklistDoc, bool) 
 		}, true
 	}
 
-	return parseChecklistMarkdown(relPath, raw), true
+	return parseChecklistMarkdown(relPath, raw, changed), true
 }
 
-func parseChecklistMarkdown(relPath string, raw []byte) ChecklistDoc {
+func parseChecklistMarkdown(relPath string, raw []byte, changed map[string]bool) ChecklistDoc {
 	if !utf8.Valid(raw) {
 		return ChecklistDoc{
 			RelPath: relPath,
@@ -255,10 +274,11 @@ func parseChecklistMarkdown(relPath string, raw []byte) ChecklistDoc {
 		doc.TotalCount++
 		if len(doc.Items) < MaxItemsPerDoc {
 			doc.Items = append(doc.Items, ChecklistItem{
-				Line:    lineNo,
-				Done:    done,
-				Section: curSection,
-				Text:    text,
+				Line:         lineNo,
+				Done:         done,
+				Section:      curSection,
+				Text:         text,
+				ChangedPaths: changedReferences(trimmed, changed),
 			})
 		} else {
 			doc.Truncated = true

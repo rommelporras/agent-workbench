@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -66,7 +67,7 @@ func TestParseChecklistMarkdown_BoundsAndFences(t *testing.T) {
 		"- [y] invalid checkbox",
 	}, "\n")
 
-	doc := parseChecklistMarkdown("TODO.md", []byte(md))
+	doc := parseChecklistMarkdown("TODO.md", []byte(md), nil)
 	if doc.Status != DocStatusOK {
 		t.Fatalf("expected status ok, got %q", doc.Status)
 	}
@@ -93,7 +94,7 @@ func TestParseChecklistMarkdown_ItemCapPreservesExactTotals(t *testing.T) {
 			fmt.Fprintf(&buf, "- [x] done %d\n", i)
 		}
 	}
-	doc := parseChecklistMarkdown("TASKS.md", buf.Bytes())
+	doc := parseChecklistMarkdown("TASKS.md", buf.Bytes(), nil)
 	if doc.Status != DocStatusOK {
 		t.Fatalf("expected status ok, got %q", doc.Status)
 	}
@@ -150,7 +151,7 @@ func TestInspectProjectMarkdownDocs_BoundariesAndConfinement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	accessible, warning, docs := inspectProjectMarkdownDocs(repoDir)
+	accessible, warning, docs, _ := inspectProjectMarkdownDocs(context.Background(), project.Project{RepoPath: repoDir}, false)
 	if !accessible || warning != "" {
 		t.Fatalf("expected accessible repo, got accessible=%v warning=%q", accessible, warning)
 	}
@@ -180,7 +181,7 @@ func TestInspectProjectMarkdownDocs_BoundariesAndConfinement(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "TODO.md"), []byte{0xff, 0xfe, 0xfd}, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, _, docs2 := inspectProjectMarkdownDocs(repoDir)
+	_, _, docs2, _ := inspectProjectMarkdownDocs(context.Background(), project.Project{RepoPath: repoDir}, false)
 	if docs2[0].Status != DocStatusInvalidUTF8 || docs2[0].Reason != "invalid_utf8" {
 		t.Fatalf("expected invalid_utf8, got %+v", docs2[0])
 	}
@@ -190,13 +191,13 @@ func TestInspectProjectMarkdownDocs_BoundariesAndConfinement(t *testing.T) {
 	if err := os.Symlink(repoDir, repoLink); err != nil {
 		t.Fatal(err)
 	}
-	accLink, warnLink, linkDocs := inspectProjectMarkdownDocs(repoLink)
+	accLink, warnLink, linkDocs, _ := inspectProjectMarkdownDocs(context.Background(), project.Project{RepoPath: repoLink}, false)
 	if accLink || warnLink != "repo_symlink_blocked" || len(linkDocs) != 0 {
 		t.Fatalf("expected symlink repo blocked, got acc=%v warn=%q docs=%d", accLink, warnLink, len(linkDocs))
 	}
 
 	// Repository ancestors must also remain real directories.
-	accessible, _, docs = inspectProjectMarkdownDocs(filepath.Join(repoLink, "docs"))
+	accessible, _, docs, _ = inspectProjectMarkdownDocs(context.Background(), project.Project{RepoPath: filepath.Join(repoLink, "docs")}, false)
 	if accessible || len(docs) != 0 {
 		t.Fatal("accepted a symlinked ancestor")
 	}
@@ -209,7 +210,7 @@ func TestInspectProjectMarkdownDocs_BoundariesAndConfinement(t *testing.T) {
 	if err := os.Symlink(outsideDir, filepath.Join(symDirRepo, "docs")); err != nil {
 		t.Fatal(err)
 	}
-	accSym, _, symDocs := inspectProjectMarkdownDocs(symDirRepo)
+	accSym, _, symDocs, _ := inspectProjectMarkdownDocs(context.Background(), project.Project{RepoPath: symDirRepo}, false)
 	if !accSym || len(symDocs) != 2 {
 		t.Fatalf("expected 2 skipped docs for symlinked docs/ dir, got acc=%v docs=%+v", accSym, symDocs)
 	}
@@ -298,7 +299,7 @@ func TestServiceBuild_ScopePartitioningAndJoin(t *testing.T) {
 	}
 
 	// Personal-only query must not leak work scope.
-	personalBoard, err := bSvc.Build(QueryOptions{}, project.ScopePersonal)
+	personalBoard, err := bSvc.Build(context.Background(), QueryOptions{}, project.ScopePersonal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,17 +315,17 @@ func TestServiceBuild_ScopePartitioningAndJoin(t *testing.T) {
 	}
 
 	// Cross-scope project filter must return ErrNotFound.
-	if _, err := bSvc.Build(QueryOptions{ProjectID: wProj.ID}, project.ScopePersonal); !errors.Is(err, project.ErrNotFound) {
+	if _, err := bSvc.Build(context.Background(), QueryOptions{ProjectID: wProj.ID}, project.ScopePersonal); !errors.Is(err, project.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for work project in personal scope, got %v", err)
 	}
 
 	// Invalid project ID fails closed with ErrInvalidInput.
-	if _, err := bSvc.Build(QueryOptions{ProjectID: "../bad"}, project.ScopePersonal); !errors.Is(err, project.ErrInvalidInput) {
+	if _, err := bSvc.Build(context.Background(), QueryOptions{ProjectID: "../bad"}, project.ScopePersonal); !errors.Is(err, project.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for bad project_id, got %v", err)
 	}
 
 	// Work-only query preserves monotonic sensitive task classification floor.
-	workBoard, err := bSvc.Build(QueryOptions{}, project.ScopeWork)
+	workBoard, err := bSvc.Build(context.Background(), QueryOptions{}, project.ScopeWork)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,9 +354,52 @@ func TestServiceBuild_ScopePartitioningAndJoin(t *testing.T) {
 		if err := os.WriteFile(recordPath, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := bSvc.Build(QueryOptions{}, project.ScopeWork); !errors.Is(err, project.ErrUnsupportedSchema) {
+		if _, err := bSvc.Build(context.Background(), QueryOptions{}, project.ScopeWork); !errors.Is(err, project.ErrUnsupportedSchema) {
 			t.Fatalf("historical classification %q: got %v", invalid, err)
 		}
 	}
 
+}
+
+func TestDriftUsesExactChecklistReferencesAndBoundedStatus(t *testing.T) {
+	root := t.TempDir()
+	initTestRepo(t, root)
+	proj := project.Project{RepoPath: root, GitCommonDir: filepath.Join(root, ".git")}
+	if err := os.Rename(filepath.Join(root, "README.md"), filepath.Join(root, "new  name")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "add", "-A")
+	body := "- [x] Move `README.md` to `./new  name`\n- [ ] Ignore README.md and `../README.md` and ``README.md``\n"
+	if err := os.WriteFile(filepath.Join(root, "TODO.md"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scan := func(drift bool) ([]ChecklistItem, string) {
+		t.Helper()
+		_, _, docs, status := inspectProjectMarkdownDocs(context.Background(), proj, drift)
+		if len(docs) != 1 {
+			t.Fatalf("unexpected docs: %v", docs)
+		}
+		return docs[0].Items, status
+	}
+	items, status := scan(false)
+	if status != "" || len(items[0].ChangedPaths) != 0 {
+		t.Fatal("ordinary board included drift")
+	}
+	items, status = scan(true)
+	if status != "complete" || !slices.Equal(items[0].ChangedPaths, []string{"README.md", "new  name"}) || len(items[1].ChangedPaths) != 0 {
+		t.Fatalf("unexpected drift %s %+v", status, items)
+	}
+	for i := range 201 {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("extra-%d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, status = scan(true); status != "incomplete" {
+		t.Fatal("truncated status reported complete")
+	}
+	proj.GitCommonDir = filepath.Join(root, "other")
+	items, status = scan(true)
+	if status != "incomplete" || len(items[0].ChangedPaths) != 0 {
+		t.Fatal("identity mismatch reported evidence")
+	}
 }

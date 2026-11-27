@@ -202,6 +202,8 @@ Listener bind (`127.0.0.1:<port>`), exact `Host` (`localhost:<port>`), and canon
 
 The task board pins each repository ancestor before reading allowlisted Markdown files. Validators use the same no-follow directory walk. The scope read lock keeps the registration stable until checklist reads finish.
 
+Phase 2B optionally compares literal repo-relative paths in single-backtick checklist spans with staged, unstaged, deleted, and untracked Git paths. Both sides of a rename are eligible. The ordinary board load performs no Git calls. Drift inspection runs from the pinned repository directory under the scope lock, verifies the registered Git identity, and uses the existing bounded offline Git runner. Only paths referenced by returned checklist items can appear in drift results. The scan covers the registered worktree and excludes submodules. A shared five-second Git budget, a truncated status inventory (200 entries), or skipped or truncated checklist documents can yield incomplete evidence.
+
 String-prefix checks on resolved paths are insufficient. Workbench uses FD-confined directory traversal and leaf access (`openat(..., O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)` combined with `fstat` and `statfs` filesystem-type checks from §4.4, mapping `ELOOP`/`ENXIO` fail-closed) rather than trusting lexical paths or `os.Root` alone:
 
 | Edge Case | Required Behavior |

@@ -33,6 +33,7 @@ var AllowlistedMarkdownDocs = []string{
 // QueryOptions filters a read-only multi-repo task board query.
 type QueryOptions struct {
 	ProjectID string
+	Drift     bool
 }
 
 // BoardSummary holds aggregate counts across all projects in a Board snapshot.
@@ -62,6 +63,7 @@ type ProjectBoard struct {
 	DefaultClassification string         `json:"default_classification"`
 	AllowedAgents         []string       `json:"allowed_agents"`
 	RegistrationRevision  int            `json:"registration_revision"`
+	DriftStatus           string         `json:"drift_status,omitempty"`
 	RepoAccessible        bool           `json:"repo_accessible"`
 	RepoWarning           string         `json:"repo_warning,omitempty"`
 	TrackedTasks          []TrackedTask  `json:"tracked_tasks"`
@@ -117,8 +119,9 @@ type ChecklistDoc struct {
 
 // ChecklistItem is one parsed Markdown task list entry (`- [ ]` or `- [x]`).
 type ChecklistItem struct {
-	Line    int    `json:"line"`
-	Done    bool   `json:"done"`
-	Section string `json:"section,omitempty"`
-	Text    string `json:"text"`
+	Line         int      `json:"line"`
+	Done         bool     `json:"done"`
+	Section      string   `json:"section,omitempty"`
+	Text         string   `json:"text"`
+	ChangedPaths []string `json:"changed_paths,omitempty"`
 }
