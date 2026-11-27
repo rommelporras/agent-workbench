@@ -35,6 +35,7 @@ func NewService(store *project.Store, handoffs *handoff.Service) (*Service, erro
 }
 
 type scopeData struct {
+	scope       project.Scope
 	projects    []project.Project
 	tasks       []project.TaskMapping
 	checkpoints []handoff.Checkpoint
@@ -55,7 +56,7 @@ func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Boar
 
 	collected := make([]scopeData, 0, len(selected))
 	for _, sc := range selected {
-		var sd scopeData
+		sd := scopeData{scope: sc}
 		err := s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
 			if !exists || scopeDir == nil {
 				return nil
@@ -114,6 +115,9 @@ func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Boar
 	for _, sd := range collected {
 		tasksByProject := make(map[string][]project.TaskMapping)
 		for _, t := range sd.tasks {
+			if t.Classification != "" && !validBoardClassification(sd.scope, t.Classification) {
+				return Board{}, fmt.Errorf("%w: invalid task classification", project.ErrUnsupportedSchema)
+			}
 			tasksByProject[t.ProjectID] = append(tasksByProject[t.ProjectID], t)
 		}
 		chksByKey := make(map[string][]handoff.Checkpoint)
@@ -123,11 +127,17 @@ func (s *Service) Build(opts QueryOptions, allowedScopes ...project.Scope) (Boar
 		}
 		hofsByKey := make(map[string][]handoff.Handoff)
 		for _, h := range sd.handoffs {
+			if !validBoardClassification(sd.scope, h.Classification) {
+				return Board{}, fmt.Errorf("%w: invalid historical handoff classification", project.ErrUnsupportedSchema)
+			}
 			key := h.ProjectID + "/" + h.TaskID
 			hofsByKey[key] = append(hofsByKey[key], h)
 		}
 
 		for _, p := range sd.projects {
+			if !validBoardClassification(p.Scope, p.DefaultClassification) {
+				return Board{}, fmt.Errorf("%w: invalid default classification", project.ErrUnsupportedSchema)
+			}
 			pb := buildProjectBoard(p, tasksByProject[p.ID], chksByKey, hofsByKey)
 			out.Projects = append(out.Projects, pb)
 			out.Summary.ProjectCount++
@@ -226,6 +236,11 @@ func buildProjectBoard(
 		TrackedTasks:          tracked,
 		ChecklistDocs:         docs,
 	}
+}
+
+func validBoardClassification(scope project.Scope, class string) bool {
+	normalized, err := project.ValidateClassification(scope, class)
+	return err == nil && normalized == class
 }
 
 func effectiveBoardClassification(projectDefault, taskFloor string, hofs []handoff.Handoff) string {

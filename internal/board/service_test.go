@@ -3,6 +3,7 @@ package board
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -334,4 +335,27 @@ func TestServiceBuild_ScopePartitioningAndJoin(t *testing.T) {
 	if wt.Classification != "sensitive" || wt.HandoffCount != 1 || wt.LatestHandoff == nil {
 		t.Fatalf("expected sensitive work task with 1 handoff, got %+v", wt)
 	}
+	recordPath := filepath.Join(stateDir, "work", "handoffs", wProj.ID, wt.TaskID, wt.LatestHandoff.ID+".json")
+	raw, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record handoff.Handoff
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"", "personal", "invalid"} {
+		record.Classification = invalid
+		raw, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(recordPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bSvc.Build(QueryOptions{}, project.ScopeWork); !errors.Is(err, project.ErrUnsupportedSchema) {
+			t.Fatalf("historical classification %q: got %v", invalid, err)
+		}
+	}
+
 }
