@@ -280,16 +280,16 @@ func EvaluateObservedTestFreshness(tests []ObservedTest, captureComplete, change
 // ObservedTestsDigest returns a deterministic digest for a slice of ObservedTests.
 // Empty/nil slices return "" so legacy empty-evidence records remain compatible while
 // any newly attached observation produces a distinct non-empty digest.
-func ObservedTestsDigest(tests []ObservedTest) string {
+func ObservedTestsDigest(tests []ObservedTest) (string, error) {
 	if len(tests) == 0 {
-		return ""
+		return "", nil
 	}
 	raw, err := json.Marshal(tests)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("%w: encode observed tests: %v", ErrUnsupportedSchema, err)
 	}
 	sum := sha256.Sum256(raw)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
 // Checkpoint represents a persisted machine-verified repository snapshot + optional advisory notes.

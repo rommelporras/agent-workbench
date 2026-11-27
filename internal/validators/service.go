@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -526,6 +527,9 @@ func (s *Service) RunValidator(ctx context.Context, input RunValidatorInput, all
 
 	startedAt := s.now()
 	startMono := time.Now()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
 	if startErr := cmd.Start(); startErr != nil {
 		runtime.KeepAlive(exeF)
 		runtime.KeepAlive(workDirF)
@@ -859,6 +863,9 @@ func validateAndDigestArgv(raw []string) ([]string, string, error) {
 	h := sha256.New()
 	totalBytes := 0
 	for i, a := range raw {
+		if !utf8.ValidString(a) {
+			return nil, "", fmt.Errorf("%w: fixed_argv[%d] must be UTF-8", ErrInvalidInput, i)
+		}
 		if strings.ContainsRune(a, 0) {
 			return nil, "", fmt.Errorf("%w: fixed_argv[%d] contains NUL byte", ErrInvalidInput, i)
 		}
@@ -981,7 +988,32 @@ func openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir string, isRegistra
 		return nil, "", "", fmt.Errorf("%w: executable %q must not have setuid/setgid bits (mode %05o)", errKind, resolved, st.Mode&0o7777)
 	}
 	perm := st.Mode & 0o777
-	if perm&0o111 == 0 {
+	var fsStat syscall.Statfs_t
+	if err := syscall.Fstatfs(int(f.Fd()), &fsStat); err != nil {
+		return nil, "", "", fmt.Errorf("%w: fstatfs executable %q: %v", errKind, resolved, err)
+	}
+	const stNoExec = 0x8
+	if fsStat.Flags&stNoExec != 0 {
+		return nil, "", "", fmt.Errorf("%w: executable %q resides on a noexec mount", errKind, resolved)
+	}
+	mask := uint32(0o001)
+	switch uid := uint32(os.Geteuid()); {
+	case uid == 0:
+		mask = 0o111
+	case uid == st.Uid:
+		mask = 0o100
+	case uint32(os.Getegid()) == st.Gid:
+		mask = 0o010
+	default:
+		groups, err := os.Getgroups()
+		if err != nil {
+			return nil, "", "", fmt.Errorf("%w: read supplementary groups: %v", errKind, err)
+		}
+		if slices.Contains(groups, int(st.Gid)) {
+			mask = 0o010
+		}
+	}
+	if perm&mask == 0 {
 		return nil, "", "", fmt.Errorf("%w: %q is not executable (mode %04o)", errKind, resolved, perm)
 	}
 	if perm&0o022 != 0 {

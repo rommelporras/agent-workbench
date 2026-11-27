@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 func main() {
@@ -41,6 +42,12 @@ func main() {
 	}
 	switch mode {
 	case "cwd-marker":
+		var sig int32
+		_, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, syscall.PR_GET_PDEATHSIG, uintptr(unsafe.Pointer(&sig)), 0, 0, 0, 0)
+		if errno != 0 || syscall.Signal(sig) != syscall.SIGKILL {
+			fmt.Fprintf(os.Stderr, "unexpected parent-death signal %d (%v)", sig, errno)
+			os.Exit(3)
+		}
 		b, err := os.ReadFile("marker.txt")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "read marker: %v\n", err)
@@ -595,6 +602,14 @@ func TestValidatorStoreRejectsTamperedPersistedRowsOnLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, err = valSvc.AddValidator(AddValidatorInput{ProjectID: proj.ID, Label: "bad-argv", ExecutablePath: exe, FixedArgv: []string{"\xff"}})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("non-UTF-8 registration: %v", err)
+	}
+	rows, err := valSvc.ListValidators(proj.ID)
+	if err != nil || len(rows) != 1 || rows[0].ID != val.ID {
+		t.Fatalf("registry after rejected argv: %v, %v", rows, err)
+	}
 	var vs ValidatorStore
 	if err := json.Unmarshal(raw, &vs); err != nil {
 		t.Fatal(err)
@@ -626,4 +641,45 @@ func TestValidatorStoreRejectsTamperedPersistedRowsOnLoad(t *testing.T) {
 	if _, err := valSvc.ListValidators(proj.ID, proj.Scope); !errors.Is(err, ErrUnsupportedSchema) {
 		t.Fatalf("expected ErrUnsupportedSchema for tampered worktree_rel_subdir, got %v", err)
 	}
+}
+
+func TestSourceModeDeniesCallerExecution(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may execute any file with an execute bit")
+	}
+	file := filepath.Join(t.TempDir(), "validator")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o641); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := inspectPinnedExecutable(file, "", "", true); !errors.Is(err, ErrPolicyDenied) {
+		t.Fatalf("owner-denied mode: %v", err)
+	}
+}
+
+func TestSourceMountDeniesExecution(t *testing.T) {
+	for _, dir := range []string{"/dev/shm", "/run/lock", os.TempDir()} {
+		var st syscall.Statfs_t
+		if syscall.Statfs(dir, &st) != nil || st.Flags&0x8 == 0 {
+			continue
+		}
+		f, err := os.CreateTemp(dir, "validator-*")
+		if err != nil {
+			continue
+		}
+		defer os.Remove(f.Name())
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(f.Name(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := inspectPinnedExecutable(f.Name(), "", "", true); !errors.Is(err, ErrPolicyDenied) || !strings.Contains(err.Error(), "noexec") {
+			t.Fatalf("executable on noexec mount: %v", err)
+		}
+		return
+	}
+	t.Skip("no writable noexec test mount")
 }

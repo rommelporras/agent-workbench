@@ -1,6 +1,7 @@
 package redaction
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -50,6 +51,7 @@ func TestPostApprovalObservedTestInvalidatesExportApproval(t *testing.T) {
 	}
 
 	// Attach a passing observation before creating handoff and approving export.
+	observedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	if _, err := hofSvc.AttachObservedTest(handoff.AttachObservedTestInput{
 		CheckpointID:                 chk.ID,
 		ExpectedProjectID:            proj.ID,
@@ -61,7 +63,7 @@ func TestPostApprovalObservedTestInvalidatesExportApproval(t *testing.T) {
 			CommandRef:              "unit:helper#0123456789abcdef",
 			ExitCode:                0,
 			DurationMS:              12,
-			ObservedAt:              time.Now().UTC(),
+			ObservedAt:              observedAt,
 			TestWorktreeFingerprint: chk.WorktreeFingerprint,
 		},
 	}, proj.Scope); err != nil {
@@ -135,6 +137,26 @@ func TestPostApprovalObservedTestInvalidatesExportApproval(t *testing.T) {
 		DeliveryChannel: ChannelFile,
 	}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict on PreviewRedaction for stale handoff, got %v", err)
+	}
+
+	// A timestamp accepted on read can still be impossible to encode in an evidence digest.
+	checkpointPath := filepath.Join(base, "state", "work", "checkpoints", proj.ID, chk.TaskID, chk.ID+".json")
+	raw, err := os.ReadFile(checkpointPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = bytes.Replace(raw, []byte(observedAt.Format(time.RFC3339)), []byte("2026-01-01T00:00:00+24:00"), 1)
+	if err := os.WriteFile(checkpointPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redSvc.PreviewRedaction(PreviewInput{HandoffID: hof.ID, TargetAgent: "codex-cli", DeliveryChannel: ChannelFile}); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("preview with invalid timestamp: %v", err)
+	}
+	if _, err := redSvc.ApproveRedaction(ApproveInput{ReportID: rep.ID}); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("approval with invalid timestamp: %v", err)
+	}
+	if _, err := redSvc.ExportHandoff(ExportInput{HandoffID: hof.ID, ReportID: rep.ID, TargetAgent: "codex-cli", DeliveryChannel: ChannelFile}); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("export with invalid timestamp: %v", err)
 	}
 }
 
@@ -238,5 +260,13 @@ func TestRedactTextMergesOverlappingSecretSpans(t *testing.T) {
 	}
 	if !strings.Contains(out, "prefix ") || !strings.Contains(out, " suffix") {
 		t.Fatalf("expected surrounding non-secret text preserved, got: %q", out)
+	}
+}
+
+func TestUnencodableObservedTestsCannotMatchEmptyEvidence(t *testing.T) {
+	hof := handoff.Handoff{LiveCheckpointID: "checkpoint"}
+	hof.MachineVerified.ObservedTests = []handoff.ObservedTest{{ObservedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("invalid", 24*3600))}}
+	if err := validateHandoffNotesFreshness(hof, 0, 0, "", ErrApprovalInvalid); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("invalid observation timestamp: %v", err)
 	}
 }

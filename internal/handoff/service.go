@@ -887,7 +887,10 @@ func (s *Service) CurrentCheckpointFreshnessLocked(scopeDir *os.File, hof Handof
 			evidenceChk.WorktreeFingerprint,
 			evidenceChk.GitState.UntrackedCount,
 		)
-		evidenceObservedDigest = ObservedTestsDigest(normalized)
+		evidenceObservedDigest, err = ObservedTestsDigest(normalized)
+		if err != nil {
+			return 0, 0, "", err
+		}
 	}
 	return notesRev, evidenceRev, evidenceObservedDigest, nil
 }

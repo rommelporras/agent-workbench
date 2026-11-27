@@ -542,7 +542,11 @@ func validateHandoffNotesFreshness(curHof handoff.Handoff, notesRev, evidenceRev
 		return fmt.Errorf("%w: evidence checkpoint %s received newer notes (notes_revision=%d); regenerate handoff preview",
 			staleErr, evidenceChkID, evidenceRev)
 	}
-	if evidenceChkID != "" && handoff.ObservedTestsDigest(curHof.MachineVerified.ObservedTests) != liveObservedDigest {
+	digest, err := handoff.ObservedTestsDigest(curHof.MachineVerified.ObservedTests)
+	if err != nil {
+		return mapHandoffErr(err)
+	}
+	if evidenceChkID != "" && digest != liveObservedDigest {
 		return fmt.Errorf("%w: evidence checkpoint %s observed tests changed since handoff %s creation; regenerate handoff preview",
 			staleErr, evidenceChkID, curHof.ID)
 	}

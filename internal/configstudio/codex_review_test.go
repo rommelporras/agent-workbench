@@ -25,3 +25,14 @@ func TestBuildUnifiedDiffBoundedSkewedDimensionsAndByteCap(t *testing.T) {
 		t.Fatalf("unexpected diff output: %q", diffText)
 	}
 }
+
+func TestBuildUnifiedDiffRejectsSingleOversizedLine(t *testing.T) {
+	line := []byte(strings.Repeat("x", 512<<10))
+	b := diffWriter{maxBytes: 256 << 10}
+	if b.write("+", string(line)) || b.Cap() >= len(line) {
+		t.Fatalf("oversized line grew diff buffer to %d bytes", b.Cap())
+	}
+	if diff, err := buildUnifiedDiffBounded("snapshot", nil, line, 256<<10); diff != "" || !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("oversized line returned %d bytes, %v", len(diff), err)
+	}
+}

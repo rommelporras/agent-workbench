@@ -1359,13 +1359,32 @@ func buildUnifiedDiff(relPath string, oldBytes, newBytes []byte) string {
 	return s
 }
 
-func buildUnifiedDiffBounded(relPath string, oldBytes, newBytes []byte, maxBytes int) (string, error) {
-	if bytes.IndexByte(oldBytes, 0) >= 0 || bytes.IndexByte(newBytes, 0) >= 0 || !utf8.Valid(oldBytes) || !utf8.Valid(newBytes) {
-		out := fmt.Sprintf("--- a/%s\n+++ b/%s\nBinary or non-UTF-8 files differ (old=%d bytes, new=%d bytes)\n", relPath, relPath, len(oldBytes), len(newBytes))
-		if maxBytes > 0 && len(out) > maxBytes {
-			return "", fmt.Errorf("%w: diff exceeds %d bytes", ErrLimitExceeded, maxBytes)
+type diffWriter struct {
+	strings.Builder
+	maxBytes int
+}
+
+func (b *diffWriter) write(parts ...string) bool {
+	for _, part := range parts {
+		if b.maxBytes > 0 && len(part) > b.maxBytes-b.Len() {
+			return false
 		}
-		return out, nil
+		b.WriteString(part)
+	}
+	return true
+}
+
+func buildUnifiedDiffBounded(relPath string, oldBytes, newBytes []byte, maxBytes int) (string, error) {
+	b := diffWriter{maxBytes: maxBytes}
+	limitError := func() error { return fmt.Errorf("%w: diff exceeds %d bytes", ErrLimitExceeded, maxBytes) }
+	if !b.write("--- a/", relPath, "\n+++ b/", relPath, "\n") {
+		return "", limitError()
+	}
+	if bytes.IndexByte(oldBytes, 0) >= 0 || bytes.IndexByte(newBytes, 0) >= 0 || !utf8.Valid(oldBytes) || !utf8.Valid(newBytes) {
+		if !b.write(fmt.Sprintf("Binary or non-UTF-8 files differ (old=%d bytes, new=%d bytes)\n", len(oldBytes), len(newBytes))) {
+			return "", limitError()
+		}
+		return b.String(), nil
 	}
 
 	oldLines := splitLinesKeepNL(string(oldBytes))
@@ -1457,11 +1476,6 @@ func buildUnifiedDiffBounded(relPath string, oldBytes, newBytes []byte, maxBytes
 		}
 	}
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", relPath, relPath)
-	if maxBytes > 0 && b.Len() > maxBytes {
-		return "", fmt.Errorf("%w: diff exceeds %d bytes", ErrLimitExceeded, maxBytes)
-	}
 	oldLineNo, newLineNo := 0, 0
 	cursor := 0
 	for _, h := range hunks {
@@ -1497,40 +1511,34 @@ func buildUnifiedDiffBounded(relPath string, oldBytes, newBytes []byte, maxBytes
 		if newCount > 0 {
 			newHdrStart++
 		}
-		fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", oldHdrStart, oldCount, newHdrStart, newCount)
-		if maxBytes > 0 && b.Len() > maxBytes {
-			return "", fmt.Errorf("%w: diff exceeds %d bytes", ErrLimitExceeded, maxBytes)
+		if !b.write(fmt.Sprintf("@@ -%d,%d +%d,%d @@\n", oldHdrStart, oldCount, newHdrStart, newCount)) {
+			return "", limitError()
 		}
 		for k := h.start; k < h.end; k++ {
+			var prefix string
 			switch ops[k].kind {
 			case diffEqual:
-				writeDiffLine(&b, " ", ops[k].line)
+				prefix = " "
 				oldLineNo++
 				newLineNo++
 			case diffDel:
-				writeDiffLine(&b, "-", ops[k].line)
+				prefix = "-"
 				oldLineNo++
 			case diffAdd:
-				writeDiffLine(&b, "+", ops[k].line)
+				prefix = "+"
 				newLineNo++
 			}
-			if maxBytes > 0 && b.Len() > maxBytes {
-				return "", fmt.Errorf("%w: diff exceeds %d bytes", ErrLimitExceeded, maxBytes)
+			line := ops[k].line
+			if !b.write(prefix, line) {
+				return "", limitError()
+			}
+			if !strings.HasSuffix(line, "\n") && !b.write("\n\\ No newline at end of file\n") {
+				return "", limitError()
 			}
 		}
 		cursor = h.end
 	}
 	return b.String(), nil
-}
-
-func writeDiffLine(b *strings.Builder, prefix, line string) {
-	b.WriteString(prefix)
-	if strings.HasSuffix(line, "\n") {
-		b.WriteString(line)
-		return
-	}
-	b.WriteString(line)
-	b.WriteString("\n\\ No newline at end of file\n")
 }
 
 func splitLinesKeepNL(s string) []string {
