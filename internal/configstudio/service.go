@@ -888,7 +888,7 @@ func (s *Service) walkDirNoFollow(
 			if relDir != "." {
 				rel = path.Join(relDir, name)
 			}
-			mode, size, nlink, lerr := lstatAt(int(dirFile.Fd()), name)
+			mode, _, _, lerr := lstatAt(int(dirFile.Fd()), name)
 			if lerr != nil {
 				out.FilesTotal++
 				if len(out.Files) < MaxWalkEntries {
@@ -1022,9 +1022,9 @@ func (s *Service) walkDirNoFollow(
 			}
 			fileFSType := s.statFSFn(int(leafF.Fd()))
 			_ = leafF.Close()
-			size = leafInfo.Size()
+			size := leafInfo.Size()
 			mode = leafInfo.Mode()
-			nlink = statNlink(leafInfo)
+			nlink := statNlink(leafInfo)
 
 			browseAllowed, snapshotAllowed, reason := EvaluateEligibility(cfgRoot, rel)
 			snapshotAllowed, reason = applyFSSnapshotEligibility(browseAllowed, snapshotAllowed, reason, fileFSType)

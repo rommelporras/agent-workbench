@@ -97,10 +97,6 @@ func (s *Store) WithScopeReadLock(scope Scope, fn func(scopeDir *os.File, exists
 	return fn(lk.scopeDir, true)
 }
 
-func (s *Store) storePath(scope Scope, fileName string) string {
-	return filepath.Join(s.stateDir, string(scope), registryDirName, fileName)
-}
-
 // ResolveGitRepo resolves a candidate repository root using constrained, offline Git flags.
 func ResolveGitRepo(path string) (GitResolution, error) {
 	if strings.TrimSpace(path) == "" {
