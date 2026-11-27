@@ -12,6 +12,9 @@ export function TaskBoardCard() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState<string>("");
+  const [scope, setScope] = useState("");
+  const [projectID, setProjectID] = useState("");
+  const [classification, setClassification] = useState("");
   const [checklistFilter, setChecklistFilter] = useState<ChecklistFilter>("all");
   const reqSeqRef = useRef<number>(0);
 
@@ -25,6 +28,7 @@ export function TaskBoardCard() {
       setBoard(data);
     } catch (err) {
       if (seq !== reqSeqRef.current) return;
+      setBoard(null);
       setError(err instanceof Error ? err.message : "Failed to load task board");
     } finally {
       if (seq === reqSeqRef.current) {
@@ -45,7 +49,9 @@ export function TaskBoardCard() {
   const filteredProjects = useMemo(() => {
     if (!board) return [];
     return board.projects
+      .filter((proj) => (!scope || proj.scope === scope) && (!projectID || proj.project_id === projectID))
       .map((proj) => {
+        const defaultMatches = !classification || proj.default_classification === classification;
         const projMatches =
           normalizedQuery === "" ||
           proj.name.toLowerCase().includes(normalizedQuery) ||
@@ -53,6 +59,7 @@ export function TaskBoardCard() {
           proj.scope.toLowerCase().includes(normalizedQuery);
 
         const trackedTasks = proj.tracked_tasks.filter((task) => {
+          if (classification && task.classification !== classification) return false;
           if (projMatches) return true;
           return (
             task.external_ref.toLowerCase().includes(normalizedQuery) ||
@@ -61,7 +68,7 @@ export function TaskBoardCard() {
           );
         });
 
-        const checklistDocs = proj.checklist_docs.map((doc) => {
+        const checklistDocs = (defaultMatches ? proj.checklist_docs : []).map((doc) => {
           const items = doc.items.filter((item) => {
             if (checklistFilter === "open" && item.done) return false;
             if (checklistFilter === "done" && !item.done) return false;
@@ -75,7 +82,7 @@ export function TaskBoardCard() {
         });
 
         const hasMatchingDoc = checklistDocs.some((d) => d.items.length > 0 || (projMatches && d.status !== "ok"));
-        if (!projMatches && trackedTasks.length === 0 && !hasMatchingDoc) {
+        if (!(projMatches && defaultMatches) && trackedTasks.length === 0 && !hasMatchingDoc) {
           return null;
         }
         return {
@@ -85,7 +92,7 @@ export function TaskBoardCard() {
         };
       })
       .filter((p): p is NonNullable<typeof p> => p !== null);
-  }, [board, checklistFilter, normalizedQuery]);
+  }, [board, checklistFilter, normalizedQuery, scope, projectID, classification]);
 
   return (
     <Card data-testid="task-board-card">
@@ -144,6 +151,25 @@ export function TaskBoardCard() {
             ))}
           </div>
         </div>
+
+        {board && (
+          <div className="flex flex-wrap gap-2 text-sm">
+            <select aria-label="Board scope" value={scope} onChange={(e) => { setScope(e.target.value); setProjectID(""); }} className="rounded bg-zinc-900 p-1">
+              <option value="">All scopes</option>
+              {board.scopes.map((sc) => <option key={sc} value={sc}>{sc}</option>)}
+            </select>
+            <select aria-label="Board project" value={projectID} onChange={(e) => setProjectID(e.target.value)} className="max-w-full rounded bg-zinc-900 p-1">
+              <option value="">All projects</option>
+              {board.projects.filter((p) => !scope || p.scope === scope).map((p) => (
+                <option key={p.project_id} value={p.project_id}>{p.name}</option>
+              ))}
+            </select>
+            <select aria-label="Board classification" value={classification} onChange={(e) => setClassification(e.target.value)} className="rounded bg-zinc-900 p-1">
+              <option value="">All classifications</option>
+              {["personal", "general_development", "internal", "sensitive"].map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </div>
+        )}
 
         {error && (
           <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">

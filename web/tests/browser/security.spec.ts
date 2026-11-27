@@ -734,6 +734,14 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     const xssFired = await page.evaluate(() => Boolean((window as unknown as { __boardxss?: unknown }).__boardxss));
     expect(xssFired).toBe(false);
 
+    await boardCard.getByLabel("Board scope").selectOption("personal");
+    await boardCard.getByLabel("Board project").selectOption({ label: "m3-demo" });
+    await boardCard.getByLabel("Board classification").selectOption("sensitive");
+    await expect(boardCard).toContainText("No projects or tasks match");
+    await expect(boardCard).not.toContainText("PROJ-99");
+    await boardCard.getByLabel("Board classification").selectOption("personal");
+    await expect(boardCard).toContainText("PROJ-99");
+
     // Filter to Open only -> done item hidden, open item remains.
     await boardCard.getByRole("button", { name: "Open", exact: true }).click();
     await expect(boardCard).toContainText("Ship task board");
