@@ -27,6 +27,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
 	"github.com/agent-workbench/agent-workbench/internal/snapshots"
+	"github.com/agent-workbench/agent-workbench/internal/validators"
 )
 
 var version = "0.2.0"
@@ -50,6 +51,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runConfig(args[1:], stdout, stderr)
 	case "checkpoint":
 		return runCheckpoint(args[1:], stdout, stderr)
+	case "validator":
+		return runValidator(args[1:], stdout, stderr)
 	case "handoff":
 		return runHandoff(args[1:], stdout, stderr)
 	case "version":
@@ -74,6 +77,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
 	fmt.Fprintln(w, "  agw config <list|add|inspect|snapshot|restore> [flags]")
 	fmt.Fprintln(w, "  agw checkpoint <create|notes> [flags]")
+	fmt.Fprintln(w, "  agw validator <add|list|disable|run> [flags]")
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
 	fmt.Fprintln(w, "  agw version")
@@ -1235,4 +1239,218 @@ func defaultClipboardWriter(payload string) error {
 		return nil
 	}
 	return fmt.Errorf("no supported clipboard utility found (clip.exe, wl-copy, xclip)")
+}
+
+func runValidator(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: agw validator <add|list|disable|run> [flags]")
+		return 2
+	}
+	switch args[0] {
+	case "add":
+		return runValidatorAdd(args[1:], stdout, stderr)
+	case "list":
+		return runValidatorList(args[1:], stdout, stderr)
+	case "disable":
+		return runValidatorDisable(args[1:], stdout, stderr)
+	case "run":
+		return runValidatorRun(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown validator subcommand %q\n", args[0])
+		return 2
+	}
+}
+
+func openValidatorService() (*validators.Service, error) {
+	store, err := openStore()
+	if err != nil {
+		return nil, err
+	}
+	hofSvc, err := handoff.NewService(store)
+	if err != nil {
+		return nil, err
+	}
+	return validators.NewService(store, hofSvc)
+}
+
+func runValidatorAdd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("validator add", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	projID := fs.String("project", "", "project id (proj_...)")
+	label := fs.String("label", "", "validator label")
+	exePath := fs.String("exe", "", "resolved executable path outside repository")
+	var fixedArgs stringListFlag
+	fs.Var(&fixedArgs, "arg", "fixed validator argument (repeatable or comma-separated)")
+	subdir := fs.String("subdir", "", "optional clean relative repository subdirectory")
+	timeout := fs.Int("timeout", validators.DefaultTimeoutSeconds, "timeout seconds (1..120)")
+	mode := fs.String("mode", validators.ModeTrustedRepoCLI, "execution mode (trusted_repo_cli)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	svc, err := openValidatorService()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	val, err := svc.AddValidator(validators.AddValidatorInput{
+		ProjectID:         *projID,
+		Label:             *label,
+		Mode:              *mode,
+		ExecutablePath:    *exePath,
+		FixedArgv:         fixedArgs,
+		WorktreeRelSubdir: *subdir,
+		TimeoutSeconds:    *timeout,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(val)
+		return 0
+	}
+	fmt.Fprintf(stdout, "registered %s (project=%s, scope=%s, mode=%s, exe=%s, def_rev=%d, proj_rev=%d)\n",
+		val.ID, val.ProjectID, val.Scope, val.Mode, val.ExecutableResolvedPath, val.DefinitionRevision, val.ProjectRegistrationRevision)
+	return 0
+}
+
+func runValidatorList(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("validator list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	projID := fs.String("project", "", "optional project id filter")
+	scopeFlag := fs.String("scope", "", "optional scope filter (personal|work)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	var scopes []project.Scope
+	if *scopeFlag != "" {
+		sc := project.Scope(*scopeFlag)
+		if !project.ValidScope(sc) {
+			fmt.Fprintf(stderr, "invalid scope %q\n", *scopeFlag)
+			return 2
+		}
+		scopes = []project.Scope{sc}
+	}
+	svc, err := openValidatorService()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	list, err := svc.ListValidators(*projID, scopes...)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(map[string]any{"validators": list})
+		return 0
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(stdout, "no validators registered")
+		return 0
+	}
+	for _, v := range list {
+		state := "active"
+		if v.Disabled {
+			state = "disabled"
+		}
+		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\tdef_rev=%d\tproj_rev=%d\n",
+			v.ID, v.Scope, v.ProjectID, v.Label, state, v.DefinitionRevision, v.ProjectRegistrationRevision)
+	}
+	return 0
+}
+
+func runValidatorDisable(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("validator disable", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	valID := fs.String("id", "", "validator id (val_...)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	svc, err := openValidatorService()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	val, err := svc.DisableValidator(*valID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(val)
+		return 0
+	}
+	fmt.Fprintf(stdout, "disabled %s (def_rev=%d)\n", val.ID, val.DefinitionRevision)
+	return 0
+}
+
+func runValidatorRun(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("validator run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	projID := fs.String("project", "", "project id (proj_...)")
+	valID := fs.String("id", "", "validator id (val_...)")
+	chkID := fs.String("checkpoint", "", "optional checkpoint id to attach result (chk_...)")
+	confirmExec := fs.Bool("confirm-exec", false, "confirm trusted-repo CLI validator execution")
+	expProjRev := fs.Int("expected-project-revision", 0, "expected project registration_revision")
+	expDefRev := fs.Int("expected-definition-revision", 0, "expected validator definition_revision")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	svc, err := openValidatorService()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	val, err := svc.GetValidator(*valID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if !*confirmExec {
+		fmt.Fprintf(stderr,
+			"error: explicit confirmation required to run validator %s (%s) in %s mode (same-UID user process, scrubbed env, outside scope locks).\nRe-run with: agw validator run --project %s --id %s --expected-project-revision %d --expected-definition-revision %d --confirm-exec\n",
+			val.ID, val.ExecutableResolvedPath, val.Mode, *projID, val.ID, val.ProjectRegistrationRevision, val.DefinitionRevision)
+		return 1
+	}
+	res, err := svc.RunValidator(context.Background(), validators.RunValidatorInput{
+		ProjectID:                  *projID,
+		ValidatorID:                *valID,
+		CheckpointID:               *chkID,
+		ConfirmExec:                *confirmExec,
+		ExpectedProjectRevision:    *expProjRev,
+		ExpectedDefinitionRevision: *expDefRev,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(res)
+		return 0
+	}
+	fmt.Fprintf(stdout, "validator %s status=%s exit=%d duration_ms=%d fp=%s attached=%t\n",
+		res.Validator.ID, res.ObservedTest.Status, res.ObservedTest.ExitCode, res.ObservedTest.DurationMS,
+		res.ObservedTest.TestWorktreeFingerprint, res.AttachedToCheckpoint)
+	return 0
 }

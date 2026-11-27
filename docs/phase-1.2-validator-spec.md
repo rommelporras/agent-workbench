@@ -1,6 +1,6 @@
-# Phase 1.2 Design Spec — Allowlisted Read-Only Validator Runner (Pending Signoff)
+# Phase 1.2 Design Spec — Allowlisted CLI Validator Runner (Approved & Implemented)
 
-> **Status:** Draft specification (`F-18`). Phase 1.2 implementation remains paused until the user explicitly reviews and approves the trust boundary, validator registration model, and execution contract below.
+> **Status:** **Approved & Implemented (`Phase 1.2`)**. Signed-off configuration: `trusted_repo_cli` execution mode (`os_confined_readonly` disabled), resolved path + owner/non-writable mode + exact SHA-256 binary pinning, 120s hard timeout cap, and ephemeral redacted summaries (64 KiB output cap, zero raw logs persisted).
 
 ---
 
@@ -65,9 +65,10 @@ Every completed validator run creates an immutable `ObservedTest` attachment can
 
 ---
 
-## 6. Signoff Criteria Before Implementation Starts
+## 6. Approved Signoff Decisions
 
-Phase 1.2 code edits remain gated until the user confirms:
-1. CLI-only registration & execution (`agw validator ...`) with zero HTTP run routes in Phase 1.2.
-2. Exact fixed binary SHA-256 / inode pinning semantics for registered validators on WSL ext4 (vs system binaries updated by `apt`/Homebrew).
-3. Maximum allowed validator timeout and bounded log retention policy (ephemeral exit/summary only vs private run logs under `~/.local/share/agent-workbench/<scope>/`).
+User signoff confirmed for Phase 1.2 implementation (`83ac98a+`):
+1. **CLI-only registration & execution:** Managed exclusively via `agw validator <add|list|disable|run>` with zero HTTP execution or registration routes in Phase 1.2.
+2. **Execution trust mode:** **Explicit `trusted_repo_cli` mode only** (runs outside scope locks with scrubbed env and explicit confirmation + pinned revisions; `os_confined_readonly` fails closed with `ErrUnsupportedMode`).
+3. **Binary pinning:** Pinned resolved absolute path + owner (`0` or current UID) + non-group/world-writable (`mode&0o022 == 0`) + exact SHA-256 (`ErrBinaryDrift` on change; requires re-registration).
+4. **Timeout & output policy:** Hard `120s` maximum timeout cap; ephemeral bounded capture (`64 KiB` cap) yielding redacted summary text (`<= 240` bytes) with zero persisted raw validator logs under `~/.local/share/agent-workbench/`.

@@ -68,7 +68,8 @@ Personal and Work data are **physically partitioned** on disk so Work state can 
 │   ├── registry/
 │   │   ├── projects.json
 │   │   ├── config-roots.json
-│   │   └── tasks.json
+│   │   ├── tasks.json
+│   │   └── validators.json
 │   ├── checkpoints/<project-id>/<task-id>/
 │   ├── handoffs/<project-id>/<task-id>/
 │   ├── redactions/
@@ -231,7 +232,7 @@ All repository-derived and agent-generated content (Markdown, diffs, filenames, 
 Project Git inspection (`internal/gitops`) uses a fixed allowlist of read-only subcommands with `--no-optional-locks`, disabled external diff/textconv/fsmonitor/hooks helpers, sanitized `GIT_*` environment overrides, `GIT_TERMINAL_PROMPT=0`, no network fetching (`--no-lazy-fetch` or verified offline equivalent for supported Git, local upstream refs only), plus explicit bounds on **bytes read, elapsed time, and child processes**. Symlinks are hashed as links, raw non-UTF-8 paths are safely encoded at JSON boundaries, and incomplete inspections (limits exceeded or missing partial-clone objects) return incomplete/unknown rather than expanding privileges. No generic Git command endpoint is exposed.
 
 ### 5.9 Local Execution Boundary & Corporate Device Caveat
-- No generic `agw exec` or arbitrary command runner. Pre-registered allowlisted validators are deferred to **Phase 1.2** (fixed executable, fixed argv, scrubbed env without AWS credentials, timeout, explicit confirmation).
+- No generic `agw exec` or arbitrary command runner. Pre-registered allowlisted validators are CLI-only (`agw validator <add|list|disable|run>`, Phase 1.2 `trusted_repo_cli` mode): resolved non-shell/non-repo executable pinned by owner, mode, and SHA-256, fixed argv, scrubbed `executil.SanitizedValidatorEnv` without AWS/host credentials, out-of-lock execution, `120s` max timeout, `64 KiB` output cap, explicit confirmation + revision pinning, and zero persisted raw logs.
 - Physical `personal/` vs. `work/` partitioning isolates local Workbench data cleanly, but does **not** override corporate endpoint monitoring, backups, or retention policies on a company-managed laptop.
 
 ---
@@ -251,6 +252,7 @@ agent-workbench/
 │   ├── redaction/      # Milestone 4: full-artifact scanner & export-time approval
 │   ├── configstudio/   # Milestones 5 & 7: per-file ownership, fs-type checks, CLI restore
 │   ├── snapshots/      # Milestone 6: allowlisted configs.git blob-buffer snapshot store
+│   ├── validators/     # Phase 1.2: CLI-only allowlisted validator runner & freshness binding
 │   ├── security/       # Milestone 0+: Host/Origin/Fetch-Metadata/CSP & RouteSpec matching
 │   └── server/         # Milestone 0+: net/http limits, single route table, embedded SPA
 ├── deploy/

@@ -1134,11 +1134,17 @@ func TestSingleRouteTableParityAndSafeLogging(t *testing.T) {
 		"/api/v1//projects",
 		"/api/v1/config-roots/bad-cfg/files",
 		"/api/v1/config-roots/" + cfg.ID + "/unknown",
+		"/api/v1/validators",
+		"/api/v1/validators/run",
 	} {
 		w404 := reqWith(http.MethodGet, bad, true)
 		if w404.Code != http.StatusNotFound {
 			t.Fatalf("GET %s = %d, want 404 (must not 301 redirect)", bad, w404.Code)
 		}
+	}
+	w404Post := reqWith(http.MethodPost, "/api/v1/validators/run", true)
+	if w404Post.Code != http.StatusNotFound {
+		t.Fatalf("POST /api/v1/validators/run = %d, want 404 (CLI-only)", w404Post.Code)
 	}
 
 	logs := logBuf.String()

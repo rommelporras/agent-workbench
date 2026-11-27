@@ -554,3 +554,123 @@ func TestCLIConfigInspectWorkflow(t *testing.T) {
 		t.Fatalf("restored bytes = %q, want # rule", restoredBytes)
 	}
 }
+
+func TestCLIValidatorWorkflow(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	t.Setenv("AGW_STATE_DIR", stateDir)
+
+	repoDir := initCLITestRepo(t, filepath.Join(base, "repo"))
+
+	// Compile a tiny Go binary outside repoDir (/bin/sh is policy-denied).
+	srcDir := filepath.Join(base, "helper-src")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module helper\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte("package main\nimport \"fmt\"\nfunc main(){ fmt.Println(\"cli validator ok\") }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(base, "cli-validator-bin")
+	buildCmd := exec.Command("go", "build", "-o", exePath, ".")
+	buildCmd.Dir = srcDir
+	if buildOut, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build validator binary: %v\n%s", err, buildOut)
+	}
+	if err := os.Chmod(exePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf strings.Builder
+	if code := run([]string{"project", "add", "--scope", "work", "--name", "cli-val", "--path", repoDir, "--agent", "kiro-cli", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("project add failed (%d): %s", code, errBuf.String())
+	}
+	var projResp struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(out.String()), &projResp); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"checkpoint", "create", "--project", projResp.ID, "--task", "VAL-CLI", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("checkpoint create failed (%d): %s", code, errBuf.String())
+	}
+	var chkResp struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(out.String()), &chkResp); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"validator", "add", "--project", projResp.ID, "--label", "smoke-go", "--exe", exePath, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("validator add failed (%d): %s", code, errBuf.String())
+	}
+	var valResp struct {
+		ID                          string `json:"id"`
+		CommandRef                  string `json:"command_ref"`
+		ProjectRegistrationRevision int    `json:"project_registration_revision"`
+		DefinitionRevision          int    `json:"definition_revision"`
+	}
+	if err := json.Unmarshal([]byte(out.String()), &valResp); err != nil || !strings.HasPrefix(valResp.ID, "val_") {
+		t.Fatalf("parse validator add: %v %s", err, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"validator", "list", "--project", projResp.ID, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("validator list failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), valResp.ID) {
+		t.Fatalf("validator list missing %s: %s", valResp.ID, out.String())
+	}
+
+	// Refuses execution without --confirm-exec.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"validator", "run", "--project", projResp.ID, "--id", valResp.ID, "--expected-project-revision", "1", "--expected-definition-revision", "1"}, &out, &errBuf); code != 1 {
+		t.Fatalf("validator run without confirm-exec = %d, want 1", code)
+	}
+
+	// Executes and attaches to checkpoint with explicit confirmation + pinned revisions.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{
+		"validator", "run",
+		"--project", projResp.ID,
+		"--id", valResp.ID,
+		"--checkpoint", chkResp.ID,
+		"--expected-project-revision", "1",
+		"--expected-definition-revision", "1",
+		"--confirm-exec",
+		"--json",
+	}, &out, &errBuf); code != 0 {
+		t.Fatalf("validator run failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"attached_to_checkpoint":true`) || !strings.Contains(out.String(), `"status":"passed"`) {
+		t.Fatalf("unexpected validator run output: %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"handoff", "preview", "--project", projResp.ID, "--task", "VAL-CLI", "--checkpoint", chkResp.ID, "--source-agent", "kiro-cli", "--target-agent", "kiro-cli", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("handoff preview failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), valResp.CommandRef) {
+		t.Fatalf("handoff preview missing validator command_ref %q: %s", valResp.CommandRef, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"validator", "disable", "--id", valResp.ID, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("validator disable failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"disabled":true`) {
+		t.Fatalf("expected disabled=true, got %s", out.String())
+	}
+}

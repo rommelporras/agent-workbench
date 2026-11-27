@@ -33,6 +33,7 @@ Private scope HTTP reads remain **disabled by default** (`--enable-personal-read
 | `agw project <list\|add\|rebind\|inspect>` | Manage and inspect registered Git repositories under dual-scope locking |
 | `agw config <list\|add\|inspect\|snapshot\|restore>` | Inspect native config roots, create allowlisted `configs.git` snapshots, and run CLI single-file restore |
 | `agw checkpoint <create\|notes>` | Capture bounded repository fingerprints and update versioned checkpoint advisory notes |
+| `agw validator <add\|list\|disable\|run>` | Manage allowlisted CLI validators (`trusted_repo_cli`, SHA-256 pinned) and attach observed test results |
 | `agw handoff <preview\|recover\|export>` | Generate/recover private handoffs, run full-artifact redaction scans, and export via CLI |
 | `agw version` | Print binary version and Go runtime metadata |
 
@@ -53,5 +54,5 @@ make test-browser # Real-browser Playwright security & accessibility suite (comp
 - [Repository Guide](AGENTS.md)
 - [Architecture](docs/architecture.md)
 - [Phase 1 Specification](docs/phase-1-spec.md)
-- [Phase 1.2 Validator Spec (Pending Signoff)](docs/phase-1.2-validator-spec.md)
+- [Phase 1.2 Validator Spec (Approved & Implemented)](docs/phase-1.2-validator-spec.md)
 - [Setup & Opt-In Boot Guide](docs/setup.md)
