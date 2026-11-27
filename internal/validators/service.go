@@ -955,7 +955,7 @@ func openVerifiedExecutableFD(rawPath, repoPath, gitCommonDir string, isRegistra
 		return nil, "", "", fmt.Errorf("%w: repository-local executable %q is prohibited", ErrPolicyDenied, resolved)
 	}
 
-	parentDir, err := openAbsDirChainNoFollow(filepath.Dir(resolved))
+	parentDir, err := project.OpenAbsDirChainNoFollow(filepath.Dir(resolved))
 	if err != nil {
 		return nil, "", "", fmt.Errorf("%w: open executable parent dir: %v", errKind, err)
 	}
@@ -1073,39 +1073,8 @@ func isWithinAnyBase(candidate string, resolveCand bool, bases ...string) bool {
 	return false
 }
 
-func openAbsDirChainNoFollow(absDir string) (*os.File, error) {
-	cleaned := filepath.Clean(absDir)
-	if !filepath.IsAbs(cleaned) {
-		return nil, fmt.Errorf("directory %q is not absolute", absDir)
-	}
-	curFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	cur := os.NewFile(uintptr(curFD), "/")
-	trimmed := strings.TrimPrefix(cleaned, string(filepath.Separator))
-	if trimmed == "" {
-		return cur, nil
-	}
-	for _, seg := range strings.Split(trimmed, string(filepath.Separator)) {
-		if seg == "" || seg == "." {
-			continue
-		}
-		nextFD, err := syscall.Openat(int(cur.Fd()), seg, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		_ = cur.Close()
-		if err != nil {
-			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
-				return nil, fmt.Errorf("%w: symlinked or non-directory component %q", project.ErrInsecurePermissions, seg)
-			}
-			return nil, err
-		}
-		cur = os.NewFile(uintptr(nextFD), seg)
-	}
-	return cur, nil
-}
-
 func openWorktreeDirFD(repoPath, relSubdir string) (*os.File, string, error) {
-	cur, err := openAbsDirChainNoFollow(repoPath)
+	cur, err := project.OpenAbsDirChainNoFollow(repoPath)
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: open repo directory: %v", ErrConflict, err)
 	}

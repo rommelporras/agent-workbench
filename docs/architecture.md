@@ -2,6 +2,8 @@
 
 > **Status:** Architecture — **Implemented (`Phase 1` `v0.2` + `Phase 1.2` CLI Validator Runner + `Phase 2A` Read-Only Multi-Repo Task Board)**.
 
+The task board pins each repository ancestor before reading allowlisted Markdown files. Validators use the same no-follow directory walk.
+
 ## 1. Product Thesis & Non-Goals
 
 **Agent Workbench (`agw`)** is a local-first development control plane for switching across multiple AI coding tools (such as Kiro, Claude Code, Codex, and Antigravity) while managing their native configurations safely.

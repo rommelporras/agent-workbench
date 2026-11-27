@@ -702,3 +702,35 @@ func writeBytesAtomicAt(regDir *os.File, fileName string, payload []byte) error 
 	}
 	return nil
 }
+
+// OpenAbsDirChainNoFollow pins an absolute directory without following symlinks in its ancestors.
+func OpenAbsDirChainNoFollow(absDir string) (*os.File, error) {
+	cleaned := filepath.Clean(absDir)
+	if !filepath.IsAbs(cleaned) {
+		return nil, fmt.Errorf("directory %q is not absolute", absDir)
+	}
+	curFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	cur := os.NewFile(uintptr(curFD), "/")
+	trimmed := strings.TrimPrefix(cleaned, string(filepath.Separator))
+	if trimmed == "" {
+		return cur, nil
+	}
+	for _, seg := range strings.Split(trimmed, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		nextFD, err := syscall.Openat(int(cur.Fd()), seg, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		_ = cur.Close()
+		if err != nil {
+			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+				return nil, fmt.Errorf("%w: symlinked or non-directory component %q", ErrInsecurePermissions, seg)
+			}
+			return nil, err
+		}
+		cur = os.NewFile(uintptr(nextFD), seg)
+	}
+	return cur, nil
+}

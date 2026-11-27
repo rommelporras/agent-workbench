@@ -5,6 +5,9 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
+
+	"github.com/agent-workbench/agent-workbench/internal/project"
 	"strings"
 	"syscall"
 	"unicode"
@@ -14,10 +17,15 @@ import (
 // inspectProjectMarkdownDocs reads only the fixed AllowlistedMarkdownDocs inside repoPath
 // using FD-confined openat(..., O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC) calls.
 func inspectProjectMarkdownDocs(repoPath string) (bool, string, []ChecklistDoc) {
-	if strings.TrimSpace(repoPath) == "" {
+	if !filepath.IsAbs(repoPath) || filepath.Clean(repoPath) != repoPath {
 		return false, "repo_inaccessible", []ChecklistDoc{}
 	}
-	rootFD, err := syscall.Open(repoPath, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	parent, err := project.OpenAbsDirChainNoFollow(filepath.Dir(repoPath))
+	if err != nil {
+		return false, classifyRepoOpenErr(err), []ChecklistDoc{}
+	}
+	defer parent.Close()
+	rootFD, err := syscall.Openat(int(parent.Fd()), filepath.Base(repoPath), syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return false, classifyRepoOpenErr(err), []ChecklistDoc{}
 	}
@@ -47,7 +55,7 @@ func classifyRepoOpenErr(err error) string {
 		return "repo_symlink_blocked"
 	case errors.Is(err, syscall.ENOENT):
 		return "repo_missing"
-	case errors.Is(err, syscall.ENOTDIR):
+	case errors.Is(err, project.ErrInsecurePermissions), errors.Is(err, syscall.ENOTDIR):
 		return "repo_not_directory"
 	default:
 		return "repo_inaccessible"

@@ -194,6 +194,12 @@ func TestInspectProjectMarkdownDocs_BoundariesAndConfinement(t *testing.T) {
 		t.Fatalf("expected symlink repo blocked, got acc=%v warn=%q docs=%d", accLink, warnLink, len(linkDocs))
 	}
 
+	// Repository ancestors must also remain real directories.
+	accessible, _, docs = inspectProjectMarkdownDocs(filepath.Join(repoLink, "docs"))
+	if accessible || len(docs) != 0 {
+		t.Fatal("accepted a symlinked ancestor")
+	}
+
 	// Symlink intermediate docs/ directory is rejected fail-closed.
 	symDirRepo := filepath.Join(base, "symdir-repo")
 	if err := os.MkdirAll(symDirRepo, 0o755); err != nil {
