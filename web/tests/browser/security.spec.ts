@@ -225,6 +225,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
     const ceilingStatuses = await page.evaluate(async () => {
       const headers = { "X-AGW-Request": "1" };
       const getProjects = await fetch("/api/v1/projects", { headers });
+      const getBoard = await fetch("/api/v1/board", { headers });
       const getHandoffs = await fetch("/api/v1/handoffs", { headers });
       const getConfigs = await fetch("/api/v1/config-roots", { headers });
       const postExport = await fetch("/api/v1/handoffs/export", {
@@ -239,6 +240,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
       });
       return {
         getProjects: getProjects.status,
+        getBoard: getBoard.status,
         getHandoffs: getHandoffs.status,
         getConfigs: getConfigs.status,
         postExport: postExport.status,
@@ -246,6 +248,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
       };
     });
     expect(ceilingStatuses.getProjects).toBe(403);
+    expect(ceilingStatuses.getBoard).toBe(403);
     expect(ceilingStatuses.getHandoffs).toBe(403);
     expect(ceilingStatuses.getConfigs).toBe(403);
     expect([403, 404]).toContain(ceilingStatuses.postExport);
@@ -291,7 +294,12 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir, env: gitEnv });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, env: gitEnv });
     fs.writeFileSync(path.join(repoDir, "README.md"), "# M3 Browser Test\n", "utf8");
-    execFileSync("git", ["add", "README.md"], { cwd: repoDir, env: gitEnv });
+    fs.writeFileSync(
+      path.join(repoDir, "TODO.md"),
+      "# Phase 2A\n- [ ] Ship task board <img src=x onerror=\"window.__boardxss=1\">\n- [x] Verify board spec\n",
+      "utf8",
+    );
+    execFileSync("git", ["add", "README.md", "TODO.md"], { cwd: repoDir, env: gitEnv });
     execFileSync("git", ["commit", "-m", "initial commit"], { cwd: repoDir, env: gitEnv });
 
     const binPath = path.resolve(currentDir, "../../../bin/agw");
@@ -344,7 +352,8 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     execFileSync("git", ["config", "user.name", "Test User"], { cwd: workRepoDir, env: gitEnv });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workRepoDir, env: gitEnv });
     fs.writeFileSync(path.join(workRepoDir, "README.md"), "# Hidden Work Repo\n", "utf8");
-    execFileSync("git", ["add", "README.md"], { cwd: workRepoDir, env: gitEnv });
+    fs.writeFileSync(path.join(workRepoDir, "TODO.md"), "- [ ] secret-work-board-item\n", "utf8");
+    execFileSync("git", ["add", "README.md", "TODO.md"], { cwd: workRepoDir, env: gitEnv });
     execFileSync("git", ["commit", "-m", "init work"], { cwd: workRepoDir, env: gitEnv });
     execFileSync(
       binPath,
@@ -633,12 +642,13 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     const scopeStatuses = await page.evaluate(async () => {
       const headers = { "X-AGW-Request": "1" };
       const proj = await fetch("/api/v1/projects?scope=work", { headers });
+      const board = await fetch("/api/v1/board?scope=work", { headers });
       const cfgs = await fetch("/api/v1/config-roots?scope=work", { headers });
       const hofs = await fetch("/api/v1/handoffs?scope=work", { headers });
-      return { proj: proj.status, cfgs: cfgs.status, hofs: hofs.status };
+      return { proj: proj.status, board: board.status, cfgs: cfgs.status, hofs: hofs.status };
     });
-    expect(scopeStatuses).toEqual({ proj: 403, cfgs: 403, hofs: 403 });
-    expect(expected403Count).toBeLessThanOrEqual(3);
+    expect(scopeStatuses).toEqual({ proj: 403, board: 403, cfgs: 403, hofs: 403 });
+    expect(expected403Count).toBeLessThanOrEqual(4);
 
     // Landmark, current-page navigation, and sequential heading hierarchy checks.
     await expect(page.locator("header")).toHaveCount(1);
@@ -690,6 +700,52 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     }
 
     // Both desktop and split-screen viewports render cleanly with zero horizontal overflow.
+    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+      await page.setViewportSize(vp);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+      expect(overflow, `horizontal overflow at ${vp.width}`).toBe(false);
+    }
+
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
+  test("Phase 2A read-only Task Board renders checklists, filters safely, and enforces scope isolation", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+
+    const boardCard = page.getByTestId("task-board-card");
+    await expect(boardCard).toBeVisible();
+    await expect(boardCard).toContainText("m3-demo");
+    await expect(boardCard).toContainText("PROJ-99");
+    await expect(boardCard).toContainText("TODO.md");
+    await expect(boardCard).toContainText("Ship task board");
+    await expect(boardCard).toContainText("Verify board spec");
+    await expect(boardCard).not.toContainText("secret-work-board-item");
+    await expect(boardCard).not.toContainText("hidden-work-secret-proj");
+
+    const xssFired = await page.evaluate(() => Boolean((window as unknown as { __boardxss?: unknown }).__boardxss));
+    expect(xssFired).toBe(false);
+
+    // Filter to Open only -> done item hidden, open item remains.
+    await boardCard.getByRole("button", { name: "Open", exact: true }).click();
+    await expect(boardCard).toContainText("Ship task board");
+    await expect(boardCard).not.toContainText("Verify board spec");
+
+    // Filter to Done only -> open item hidden, done item remains.
+    await boardCard.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(boardCard).toContainText("Verify board spec");
+    await expect(boardCard).not.toContainText("Ship task board");
+
+    // Reset to All and verify zero overflow at desktop and split-screen viewports.
+    await boardCard.getByRole("button", { name: "All", exact: true }).click();
     for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
       await page.setViewportSize(vp);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);

@@ -339,3 +339,93 @@ export async function createRestorePreview(
   const data = await readJSON<{ restore_preview: RestorePreview }>(res, "Restore preview");
   return data.restore_preview;
 }
+
+export interface BoardSummary {
+  project_count: number;
+  tracked_task_count: number;
+  checkpoint_count: number;
+  handoff_count: number;
+  checklist_open: number;
+  checklist_done: number;
+  checklist_total: number;
+}
+
+export interface BoardCheckpointSummary {
+  id: string;
+  branch: string;
+  head_sha: string;
+  dirty: boolean;
+  capture_complete: boolean;
+  changed_during_capture: boolean;
+  captured_at: string;
+  notes_revision: number;
+  objective?: string;
+  observed_test_status: string;
+}
+
+export interface BoardHandoffSummary {
+  id: string;
+  handoff_kind: string;
+  classification: string;
+  target_agent: string;
+  created_at: string;
+}
+
+export interface BoardTrackedTask {
+  task_id: string;
+  external_ref: string;
+  classification: string;
+  created_at: string;
+  checkpoint_count: number;
+  handoff_count: number;
+  latest_checkpoint?: BoardCheckpointSummary;
+  latest_handoff?: BoardHandoffSummary;
+}
+
+export interface BoardChecklistItem {
+  line: number;
+  done: boolean;
+  section?: string;
+  text: string;
+}
+
+export interface BoardChecklistDoc {
+  rel_path: string;
+  status: string;
+  reason?: string;
+  open_count: number;
+  done_count: number;
+  total_count: number;
+  truncated: boolean;
+  items: BoardChecklistItem[];
+}
+
+export interface ProjectBoard {
+  project_id: string;
+  name: string;
+  scope: string;
+  default_classification: string;
+  allowed_agents: string[];
+  registration_revision: number;
+  repo_accessible: boolean;
+  repo_warning?: string;
+  tracked_tasks: BoardTrackedTask[];
+  checklist_docs: BoardChecklistDoc[];
+}
+
+export interface BoardResponse {
+  generated_at: string;
+  scopes: string[];
+  summary: BoardSummary;
+  projects: ProjectBoard[];
+}
+
+export async function fetchBoard(scope?: string): Promise<BoardResponse> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : "";
+  const res = await fetch(`/api/v1/board${qs}`, {
+    method: "GET",
+    headers: { "X-AGW-Request": "1" },
+    cache: "no-store",
+  });
+  return readJSON<BoardResponse>(res, "Task board fetch");
+}

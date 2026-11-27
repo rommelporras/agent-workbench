@@ -35,6 +35,7 @@ Private scope HTTP reads remain **disabled by default** (`--enable-personal-read
 | `agw checkpoint <create\|notes>` | Capture bounded repository fingerprints and update versioned checkpoint advisory notes |
 | `agw validator <add\|list\|disable\|run>` | Manage allowlisted CLI validators (`trusted_repo_cli`, SHA-256 pinned) and attach observed test results |
 | `agw handoff <preview\|recover\|export>` | Generate/recover private handoffs, run full-artifact redaction scans, and export via CLI |
+| `agw board [--scope personal\|work] [--project <id>] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists) |
 | `agw version` | Print binary version and Go runtime metadata |
 
 ## Verification
@@ -55,4 +56,5 @@ make test-browser # Real-browser Playwright security & accessibility suite (comp
 - [Architecture](docs/architecture.md)
 - [Phase 1 Specification](docs/phase-1-spec.md)
 - [Phase 1.2 Validator Spec (Approved & Implemented)](docs/phase-1.2-validator-spec.md)
+- [Phase 2A Read-Only Multi-Repo Task Board Spec](docs/phase-2a-task-board-spec.md)
 - [Setup & Opt-In Boot Guide](docs/setup.md)

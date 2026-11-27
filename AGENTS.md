@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Repository Guide
 
-> **Scope:** Local-first Go + embedded React/TypeScript control plane (`Phase 1` + `Phase 1.2` complete).
+> **Scope:** Local-first Go + embedded React/TypeScript control plane (`Phase 1` + `Phase 1.2` + `Phase 2A` Read-Only Task Board).
 
 ## 1. Architecture & Package Boundaries
 
@@ -14,6 +14,7 @@
   - `internal/configstudio`: Read-only config inspection, 6-dimension ownership, WSL `ext4` vs `9p`/drvfs filesystem checks, `buildUnifiedDiff` (3-line context hunks, binary/UTF-8 check, bounded DP), and CLI single-file `RestoreService`.
   - `internal/snapshots`: Allowlisted `configs.git` loose-object blob storage with pre-object exact-buffer secret scanning, child `umask 077`, loose-object verification/chmod, and atomic manifest/ref reconciliation.
   - `internal/validators`: Phase 1.2 CLI-only allowlisted validator registration (`registry/validators.json`), SHA-256 + FD binary pinning, out-of-lock execution (`trusted_repo_cli`), `120s` timeout cap, and `ObservedTest` attachment.
+  - `internal/board`: Phase 2A read-only multi-repo task board aggregating projects, tracked tasks, checkpoints, handoffs, and FD-confined allowlisted Markdown checklists (`TODO.md`, `TASKS.md`, `docs/TODO.md`, `docs/TASKS.md`, `256 KiB` cap).
   - `internal/security`: Loopback `Authority` (`Host`, `Origin`, `Sec-Fetch-Site: same-origin`, `X-AGW-Request: 1`, `OPTIONS -> 403`), `RouteSpec` matching (`MatchAPIRoute`), `SafeRouteLabel`, and strict CSP. **Must stay independent of domain packages** (`project`, `handoff`, etc.).
   - `internal/server`: HTTP timeouts/body limits, single `apiRouteTable` driving `http.ServeMux`, `security.Wrap`, and `withSafeLogging`, and `embed.FS` serving `internal/server/static/`.
   - `web/`: React 19 + TypeScript (`strict: true`) + Vite + Tailwind CSS SPA and Playwright compiled-bundle suite.
