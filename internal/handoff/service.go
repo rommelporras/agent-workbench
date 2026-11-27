@@ -527,6 +527,30 @@ func (s *Service) ListHandoffs(projectID string, allowedScopes ...project.Scope)
 	return out, nil
 }
 
+// ListCheckpointsInScopeLocked reads checkpoints in scopeDir for callers already holding the scope lock.
+func (s *Service) ListCheckpointsInScopeLocked(scopeDir *os.File, scope project.Scope, projectID string) ([]Checkpoint, error) {
+	if projectID != "" && !project.IsValidProjectID(projectID) {
+		return nil, fmt.Errorf("%w: invalid project_id %q", ErrInvalidInput, projectID)
+	}
+	chks, err := readAllCheckpointsInScope(scopeDir, scope, projectID)
+	if err != nil {
+		return nil, mapProjectErr(err)
+	}
+	return chks, nil
+}
+
+// ListHandoffsInScopeLocked reads handoffs in scopeDir for callers already holding the scope lock.
+func (s *Service) ListHandoffsInScopeLocked(scopeDir *os.File, scope project.Scope, projectID string) ([]Handoff, error) {
+	if projectID != "" && !project.IsValidProjectID(projectID) {
+		return nil, fmt.Errorf("%w: invalid project_id %q", ErrInvalidInput, projectID)
+	}
+	hofs, err := readAllHandoffsInScope(scopeDir, scope, projectID)
+	if err != nil {
+		return nil, mapProjectErr(err)
+	}
+	return hofs, nil
+}
+
 func (s *Service) validateHandoffPolicy(projectID, taskRef, sourceAgent, targetAgent, rawMode, requestedClass string, allowedScopes ...project.Scope) (
 	proj project.Project, taskMap project.TaskMapping, byteLimit int, mode string, err error,
 ) {

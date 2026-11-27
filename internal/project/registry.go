@@ -657,6 +657,57 @@ func (s *Store) GetTaskInScopeLocked(scopeDir *os.File, projectID, taskID string
 	return TaskMapping{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 }
 
+// ListProjectsInScopeLocked reads all projects in scopeDir for callers already holding the scope lock.
+func (s *Store) ListProjectsInScopeLocked(scopeDir *os.File, scope Scope) ([]Project, error) {
+	if !ValidScope(scope) {
+		return nil, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
+	}
+	regDir, exists, err := OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return []Project{}, nil
+	}
+	defer regDir.Close()
+	st, err := s.readProjectsAt(regDir, scope)
+	if err != nil {
+		return nil, err
+	}
+	if st.Projects == nil {
+		return []Project{}, nil
+	}
+	return st.Projects, nil
+}
+
+// ListTasksInScopeLocked reads tasks in scopeDir (optionally filtered by projectID)
+// for callers already holding the scope lock.
+func (s *Store) ListTasksInScopeLocked(scopeDir *os.File, projectID string) ([]TaskMapping, error) {
+	if projectID != "" && !IsValidProjectID(projectID) {
+		return nil, fmt.Errorf("%w: invalid project id %q", ErrInvalidInput, projectID)
+	}
+	regDir, exists, err := OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return []TaskMapping{}, nil
+	}
+	defer regDir.Close()
+	ts, err := s.readTasksAt(regDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TaskMapping, 0, len(ts.Tasks))
+	for _, t := range ts.Tasks {
+		if projectID != "" && t.ProjectID != projectID {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
 // RaiseTaskClassificationLocked merges the proposed floor with the current mapping.
 // The caller holds the scope write lock and includes historical handoffs in the
 // proposed floor on the first publication after upgrading.
