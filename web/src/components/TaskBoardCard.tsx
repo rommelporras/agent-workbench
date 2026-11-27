@@ -12,6 +12,7 @@ export function TaskBoardCard() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState<string>("");
+  const [drift, setDrift] = useState(false);
   const [scope, setScope] = useState("");
   const [projectID, setProjectID] = useState("");
   const [classification, setClassification] = useState("");
@@ -23,7 +24,7 @@ export function TaskBoardCard() {
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchBoard();
+      const data = await fetchBoard(undefined, drift);
       if (seq !== reqSeqRef.current) return;
       setBoard(data);
     } catch (err) {
@@ -35,7 +36,7 @@ export function TaskBoardCard() {
         setLoading(false);
       }
     }
-  }, []);
+  }, [drift]);
 
   useEffect(() => {
     void loadBoard();
@@ -116,6 +117,10 @@ export function TaskBoardCard() {
                 </Badge>
               </>
             )}
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={drift} onChange={(event) => setDrift(event.target.checked)} />
+              Compare Git changes
+            </label>
             <Button variant="secondary" className="px-2.5 py-1 text-xs" onClick={() => void loadBoard()} disabled={loading}>
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               Refresh Board
@@ -204,6 +209,11 @@ export function TaskBoardCard() {
                   <Badge variant="outline" className="border-zinc-700 text-zinc-300">
                     {proj.default_classification}
                   </Badge>
+                  {drift && proj.drift_status && (
+                    <Badge variant="outline">
+                      {proj.drift_status === "incomplete" ? "Git scan incomplete" : "Git scan complete"}
+                    </Badge>
+                  )}
                   {!proj.repo_accessible && (
                     <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-amber-300">
                       repo: {proj.repo_warning || "inaccessible"}
@@ -301,6 +311,9 @@ export function TaskBoardCard() {
                                     {item.text}
                                   </span>
                                   <span className="ml-1.5 font-mono text-zinc-500">L{item.line}</span>
+                                  {drift && item.changed_paths && (
+                                    <div className="break-all text-amber-300">Changed in Git: {item.changed_paths.join(", ")}</div>
+                                  )}
                                 </div>
                               </li>
                             ))}

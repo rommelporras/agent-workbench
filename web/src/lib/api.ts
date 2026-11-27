@@ -383,6 +383,7 @@ export interface BoardTrackedTask {
 }
 
 export interface BoardChecklistItem {
+  changed_paths?: string[];
   line: number;
   done: boolean;
   section?: string;
@@ -401,6 +402,7 @@ export interface BoardChecklistDoc {
 }
 
 export interface ProjectBoard {
+  drift_status?: "complete" | "incomplete";
   project_id: string;
   name: string;
   scope: string;
@@ -420,8 +422,11 @@ export interface BoardResponse {
   projects: ProjectBoard[];
 }
 
-export async function fetchBoard(scope?: string): Promise<BoardResponse> {
-  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : "";
+export async function fetchBoard(scope?: string, drift = false): Promise<BoardResponse> {
+  const params = new URLSearchParams();
+  if (scope) params.set("scope", scope);
+  if (drift) params.set("drift", "1");
+  const qs = params.size ? `?${params}` : "";
   const res = await fetch(`/api/v1/board${qs}`, {
     method: "GET",
     headers: { "X-AGW-Request": "1" },

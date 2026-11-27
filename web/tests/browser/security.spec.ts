@@ -296,12 +296,13 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     fs.writeFileSync(path.join(repoDir, "README.md"), "# M3 Browser Test\n", "utf8");
     fs.writeFileSync(
       path.join(repoDir, "TODO.md"),
-      "# Phase 2A\n- [ ] Ship task board <img src=x onerror=\"window.__boardxss=1\">\n- [x] Verify board spec\n",
+      "# Phase 2A\n- [ ] Ship task board `README.md` <img src=x onerror=\"window.__boardxss=1\">\n- [x] Verify board spec\n",
       "utf8",
     );
     execFileSync("git", ["add", "README.md", "TODO.md"], { cwd: repoDir, env: gitEnv });
     execFileSync("git", ["commit", "-m", "initial commit"], { cwd: repoDir, env: gitEnv });
 
+    fs.appendFileSync(path.join(repoDir, "README.md"), "Pending changes\n");
     const binPath = path.resolve(currentDir, "../../../bin/agw");
     const cliEnv = { ...process.env, AGW_STATE_DIR: stateDir };
 
@@ -730,6 +731,16 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await expect(boardCard).toContainText("Verify board spec");
     await expect(boardCard).not.toContainText("secret-work-board-item");
     await expect(boardCard).not.toContainText("hidden-work-secret-proj");
+
+    const compare = boardCard.getByRole("checkbox", { name: "Compare Git changes" });
+    await expect(compare).not.toBeChecked();
+    await expect(boardCard).not.toContainText("Changed in Git:");
+    await compare.check();
+    await expect(boardCard).toContainText("Changed in Git: README.md");
+    await expect(boardCard).toContainText("Git scan complete");
+    await expect(boardCard).not.toContainText("secret-work-board-item");
+    await compare.uncheck();
+    await expect(boardCard).not.toContainText("Changed in Git:");
 
     const xssFired = await page.evaluate(() => Boolean((window as unknown as { __boardxss?: unknown }).__boardxss));
     expect(xssFired).toBe(false);

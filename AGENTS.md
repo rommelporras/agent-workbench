@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Repository Guide
 
-> **Scope:** Local-first Go + embedded React/TypeScript control plane (`Phase 1` + `Phase 1.2` + `Phase 2A` Read-Only Task Board).
+> **Scope:** Local-first Go + embedded React/TypeScript control plane (`Phase 1` + `Phase 1.2` + `Phase 2A` Read-Only Task Board + `Phase 2B` opt-in Git drift).
 
 ## 1. Architecture & Package Boundaries
 

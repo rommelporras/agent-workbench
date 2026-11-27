@@ -2,7 +2,7 @@
 
 A local-first development control plane for switching across multiple AI coding tools (Kiro, Claude Code, Codex, Antigravity) while managing their native configurations safely.
 
-> **Current Status:** **Phase 1 + Phase 1.2 Complete (`v0.2` — Milestones 0–8 + Allowlisted CLI Validator Runner)**. Foreground WSL2 runtime, CLI registry & dual-scope locking, bounded Git inspection, handoffs/recovery, payload-bound redaction & CLI export, read-only Config Studio, allowlisted snapshots, CLI single-file atomic restore, CLI-only allowlisted validator execution, and end-to-end security hardening are implemented and verified.
+> **Current status.** Phase 1 and 1.2 provide the local registry, checkpoints, handoffs, config snapshots and CLI validators. Phase 2A and 2B add the read-only multi-repo task board and optional Git drift detection.
 
 ## Quickstart (`v0.2`)
 
@@ -38,7 +38,7 @@ Private scope HTTP reads remain **disabled by default** (`--enable-personal-read
 | `agw board [--scope personal\|work] [--project <id>] [--drift] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists) |
 | `agw version` | Print binary version and Go runtime metadata |
 
-For example, a checklist item such as “Update `docs/setup.md`” appears in `agw board --drift` when Git reports that exact path changed. Both open and completed items qualify. An incomplete scan can omit matches.
+For example, a checklist item such as “Update `docs/setup.md`” appears in `agw board --drift` when Git reports that exact path changed. Both open and completed items qualify. Select **Compare Git changes** in the board to see the same matches. An incomplete scan can omit matches.
 
 ## Verification
 
