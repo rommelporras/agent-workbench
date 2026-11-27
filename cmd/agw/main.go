@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/board"
 	"github.com/agent-workbench/agent-workbench/internal/configstudio"
 	"github.com/agent-workbench/agent-workbench/internal/executil"
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
@@ -56,6 +57,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runValidator(args[1:], stdout, stderr)
 	case "handoff":
 		return runHandoff(args[1:], stdout, stderr)
+	case "board":
+		return runBoard(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "agw %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -80,6 +83,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  agw checkpoint <create|notes> [flags]")
 	fmt.Fprintln(w, "  agw validator <add|list|disable|run> [flags]")
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
+	fmt.Fprintln(w, "  agw board [--scope personal|work] [--project <id>] [--json]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
 	fmt.Fprintln(w, "  agw version")
 }
@@ -1467,5 +1471,91 @@ func runValidatorRun(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "validator %s status=%s exit=%d duration_ms=%d fp=%s attached=%t\n",
 		res.Validator.ID, res.ObservedTest.Status, res.ObservedTest.ExitCode, res.ObservedTest.DurationMS,
 		res.ObservedTest.TestWorktreeFingerprint, res.AttachedToCheckpoint)
+	return 0
+}
+
+func runBoard(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("board", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "optional scope filter (personal|work)")
+	projID := fs.String("project", "", "optional project id filter (proj_...)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	var scopes []project.Scope
+	if s := strings.TrimSpace(*scopeStr); s != "" {
+		sc := project.Scope(s)
+		if !project.ValidScope(sc) {
+			fmt.Fprintf(stderr, "error: invalid scope %q (must be personal or work)\n", s)
+			return 2
+		}
+		scopes = []project.Scope{sc}
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	hSvc, err := handoff.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	bSvc, err := board.NewService(store, hSvc)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	b, err := bSvc.Build(board.QueryOptions{ProjectID: strings.TrimSpace(*projID)}, scopes...)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(b)
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "board: projects=%d tracked_tasks=%d checkpoints=%d handoffs=%d checklist=%d open / %d done (%d total)\n",
+		b.Summary.ProjectCount, b.Summary.TrackedTaskCount, b.Summary.CheckpointCount, b.Summary.HandoffCount,
+		b.Summary.ChecklistOpen, b.Summary.ChecklistDone, b.Summary.ChecklistTotal)
+	for _, p := range b.Projects {
+		warn := ""
+		if !p.RepoAccessible {
+			warn = fmt.Sprintf(" [repo:%s]", p.RepoWarning)
+		}
+		fmt.Fprintf(stdout, "\n[%s] %s (%s, class=%s)%s\n", p.Scope, p.Name, p.ProjectID, p.DefaultClassification, warn)
+		for _, t := range p.TrackedTasks {
+			chkInfo := "no-checkpoint"
+			if t.LatestCheckpoint != nil {
+				dirty := "clean"
+				if t.LatestCheckpoint.Dirty {
+					dirty = "dirty"
+				}
+				chkInfo = fmt.Sprintf("branch=%s %s tests=%s", t.LatestCheckpoint.Branch, dirty, t.LatestCheckpoint.ObservedTestStatus)
+			}
+			fmt.Fprintf(stdout, "  task %s (%s) class=%s chks=%d hofs=%d %s\n",
+				t.ExternalRef, t.TaskID, t.Classification, t.CheckpointCount, t.HandoffCount, chkInfo)
+		}
+		for _, d := range p.ChecklistDocs {
+			if d.Status != board.DocStatusOK {
+				fmt.Fprintf(stdout, "  doc %s status=%s reason=%s\n", d.RelPath, d.Status, d.Reason)
+				continue
+			}
+			trunc := ""
+			if d.Truncated {
+				trunc = " (truncated)"
+			}
+			fmt.Fprintf(stdout, "  doc %s open=%d done=%d total=%d%s\n", d.RelPath, d.OpenCount, d.DoneCount, d.TotalCount, trunc)
+		}
+	}
 	return 0
 }

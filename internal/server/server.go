@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/board"
 	"github.com/agent-workbench/agent-workbench/internal/configstudio"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
@@ -47,6 +48,7 @@ type Server struct {
 	logger       *slog.Logger
 	opts         Options
 	handoffs     *handoff.Service
+	board        *board.Service
 	redactions   *redaction.Service
 	configStudio *configstudio.Service
 	snapshots    *snapshots.Service
@@ -76,6 +78,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 	}
 
 	var hSvc *handoff.Service
+	var bSvc *board.Service
 	var rSvc *redaction.Service
 	var csSvc *configstudio.Service
 	var snapSvc *snapshots.Service
@@ -83,6 +86,10 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 	if opts.Store != nil {
 		var err error
 		hSvc, err = handoff.NewService(opts.Store)
+		if err != nil {
+			return nil, err
+		}
+		bSvc, err = board.NewService(opts.Store, hSvc)
 		if err != nil {
 			return nil, err
 		}
@@ -112,6 +119,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		logger:       logger,
 		opts:         opts,
 		handoffs:     hSvc,
+		board:        bSvc,
 		redactions:   rSvc,
 		configStudio: csSvc,
 		snapshots:    snapSvc,
@@ -128,6 +136,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		{muxPattern: "/api/v1/smoke", handler: s.handleSmoke, spec: security.RouteSpec{Template: "/api/v1/smoke", Methods: []string{http.MethodPost}}},
 		{muxPattern: "/api/v1/projects", handler: s.handleProjects, spec: security.RouteSpec{Template: "/api/v1/projects", Methods: []string{http.MethodGet, http.MethodHead}}},
 		{muxPattern: "/api/v1/projects/", handler: s.handleProjectByID, spec: security.RouteSpec{Template: "/api/v1/projects/{id}", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidProjectID}},
+		{muxPattern: "/api/v1/board", handler: s.handleBoard, spec: security.RouteSpec{Template: "/api/v1/board", Methods: []string{http.MethodGet, http.MethodHead}}},
 		{muxPattern: "/api/v1/config-roots", handler: s.handleConfigRoots, spec: security.RouteSpec{Template: "/api/v1/config-roots", Methods: []string{http.MethodGet, http.MethodHead}}},
 		{muxPattern: "/api/v1/config-roots/", handler: s.handleConfigRootSubroute, spec: security.RouteSpec{Template: "/api/v1/config-roots/{id}/files", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidConfigRootID}},
 		{muxPattern: "/api/v1/config-roots/", handler: s.handleConfigRootSubroute, spec: security.RouteSpec{Template: "/api/v1/config-roots/{id}/diff", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidConfigRootID}},
@@ -346,6 +355,32 @@ func (s *Server) handleProjectByID(w http.ResponseWriter, r *http.Request) {
 		"project":     proj,
 		"checkpoints": chks,
 	})
+}
+
+func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	query, qerr := url.ParseQuery(r.URL.RawQuery)
+	if qerr != nil {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "malformed query string"})
+		return
+	}
+	var projID string
+	if vals, hasProj := query["project_id"]; hasProj {
+		if len(vals) != 1 || strings.TrimSpace(vals[0]) == "" {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid project_id"})
+			return
+		}
+		projID = strings.TrimSpace(vals[0])
+	}
+	b, err := s.board.Build(board.QueryOptions{ProjectID: projID}, scopes...)
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, b)
 }
 
 func (s *Server) handleConfigRoots(w http.ResponseWriter, r *http.Request) {
