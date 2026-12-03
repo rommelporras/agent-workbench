@@ -116,8 +116,11 @@ type ChecklistDoc struct {
 	Truncated     bool            `json:"truncated"`
 	Items         []ChecklistItem `json:"items"`
 	FileExists    bool            `json:"-"`
+	FileDev       uint64          `json:"-"`
+	FileIno       uint64          `json:"-"`
 	FileSize      int64           `json:"-"`
 	FileMtimeNano int64           `json:"-"`
+	FileCtimeNano int64           `json:"-"`
 }
 
 // ChecklistItem is one parsed Markdown task list entry (`- [ ]` or `- [x]`).

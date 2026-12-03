@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/agent-workbench/agent-workbench/internal/board"
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/redaction"
 )
@@ -167,11 +168,11 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 			for _, r := range roots {
 				rootIDs[r.ID] = true
 			}
-			taskIDs := make(map[string]bool, len(tasks))
+			taskProjectByID := make(map[string]string, len(tasks))
 			for _, t := range tasks {
-				taskIDs[t.TaskID] = true
+				taskProjectByID[t.TaskID] = t.ProjectID
 			}
-			if idx, ok := readCacheIndexAt(scopeDir, sc, digest, projIDs, rootIDs, taskIDs); ok {
+			if idx, ok := readCacheIndexAt(scopeDir, sc, digest, projIDs, rootIDs, taskProjectByID); ok {
 				cachedIdx = idx
 				cacheHit = true
 			}
@@ -199,8 +200,13 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 		s.beforePublishHook()
 	}
 
-	// Re-verify registrations and checklist stamps before persisting the disposable cache.
-	// Never stamp out-of-lock documents with a post-mutation digest or mismatched file stamp.
+	// Verify checklist stamps outside the write lock so external repo I/O never stalls scope writers.
+	if !verifyChecklistStamps(projsSnap, stamps) {
+		return docs, nil
+	}
+
+	// Re-verify registrations under the scope write lock before persisting the disposable cache.
+	// Never stamp out-of-lock documents with a post-mutation digest.
 	_ = s.store.WithScopeWriteLock(sc, func(scopeDir *os.File) error {
 		projs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
 		if err != nil {
@@ -232,9 +238,6 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 			return nil
 		}
 		if currentDigest != digest || len(currentProjRevs) != len(projRevs) || len(currentRootRevs) != len(rootRevs) {
-			return nil
-		}
-		if !verifyChecklistStamps(projs, stamps) {
 			return nil
 		}
 
@@ -300,8 +303,11 @@ func (s *Service) buildScopeDocumentsOutOfLock(ctx context.Context, sc project.S
 					ProjectID: p.ProjectID,
 					RelPath:   rel,
 					Exists:    true,
+					Dev:       d.FileDev,
+					Ino:       d.FileIno,
 					Size:      d.FileSize,
 					MtimeNano: d.FileMtimeNano,
+					CtimeNano: d.FileCtimeNano,
 				})
 			} else {
 				stamps = append(stamps, FileStamp{
@@ -349,10 +355,11 @@ func filterVerifiedDocuments(
 
 func buildProjectDoc(p board.ProjectBoard) Document {
 	agents := append([]string(nil), p.AllowedAgents...)
-	exactKeys := compactStrings(p.ProjectID, p.Name)
+	safeName := redaction.RedactText(p.Name)
+	exactKeys := compactStrings(p.ProjectID, safeName)
 	searchText := strings.Join(compactStrings(
 		p.ProjectID,
-		p.Name,
+		safeName,
 		string(p.Scope),
 		p.DefaultClassification,
 		strings.Join(agents, " "),
@@ -362,7 +369,7 @@ func buildProjectDoc(p board.ProjectBoard) Document {
 		Scope:          p.Scope,
 		ID:             p.ProjectID,
 		ProjectID:      p.ProjectID,
-		Title:          p.Name,
+		Title:          safeName,
 		Subtitle:       fmt.Sprintf("%s · %s", p.Scope, p.DefaultClassification),
 		Classification: p.DefaultClassification,
 		AllowedAgents:  agents,
@@ -375,22 +382,24 @@ func buildTaskDoc(p board.ProjectBoard, t board.TrackedTask) Document {
 	var objective, branch string
 	if t.LatestCheckpoint != nil {
 		objective = redaction.RedactText(t.LatestCheckpoint.Objective)
-		branch = t.LatestCheckpoint.Branch
+		branch = redaction.RedactText(t.LatestCheckpoint.Branch)
 	}
-	subtitle := p.Name
+	safeName := redaction.RedactText(p.Name)
+	safeRef := redaction.RedactText(t.ExternalRef)
+	subtitle := safeName
 	if branch != "" {
-		subtitle = fmt.Sprintf("%s · %s", p.Name, branch)
+		subtitle = fmt.Sprintf("%s · %s", safeName, branch)
 	}
 	if objective != "" {
 		subtitle = fmt.Sprintf("%s — %s", subtitle, objective)
 	}
-	exactKeys := compactStrings(t.TaskID, t.ExternalRef, branch)
+	exactKeys := compactStrings(t.TaskID, safeRef, branch)
 	searchText := strings.Join(compactStrings(
 		t.TaskID,
-		t.ExternalRef,
+		safeRef,
 		t.Classification,
 		p.ProjectID,
-		p.Name,
+		safeName,
 		branch,
 		objective,
 	), " ")
@@ -399,7 +408,7 @@ func buildTaskDoc(p board.ProjectBoard, t board.TrackedTask) Document {
 		Scope:          p.Scope,
 		ID:             t.TaskID,
 		ProjectID:      p.ProjectID,
-		Title:          t.ExternalRef,
+		Title:          safeRef,
 		Subtitle:       subtitle,
 		Classification: t.Classification,
 		ExactKeys:      exactKeys,
@@ -409,10 +418,11 @@ func buildTaskDoc(p board.ProjectBoard, t board.TrackedTask) Document {
 
 func buildChecklistDoc(p board.ProjectBoard, relPath string, item board.ChecklistItem) Document {
 	done := item.Done
+	safeName := redaction.RedactText(p.Name)
 	text := redaction.RedactText(item.Text)
 	section := redaction.RedactText(item.Section)
 	id := fmt.Sprintf("%s:%s:%d", p.ProjectID, relPath, item.Line)
-	subtitle := fmt.Sprintf("%s · %s:%d", p.Name, relPath, item.Line)
+	subtitle := fmt.Sprintf("%s · %s:%d", safeName, relPath, item.Line)
 	if section != "" {
 		subtitle = fmt.Sprintf("%s (%s)", subtitle, section)
 	}
@@ -422,7 +432,7 @@ func buildChecklistDoc(p board.ProjectBoard, relPath string, item board.Checklis
 		section,
 		relPath,
 		p.ProjectID,
-		p.Name,
+		safeName,
 	), " ")
 	return Document{
 		Kind:       KindChecklist,
@@ -441,19 +451,20 @@ func buildChecklistDoc(p board.ProjectBoard, relPath string, item board.Checklis
 }
 
 func buildConfigDoc(r project.ConfigRoot) Document {
-	exactKeys := compactStrings(r.ID, r.Tool, string(r.Surface), r.LogicalPath)
+	safeLogicalPath := redaction.RedactText(r.LogicalPath)
+	exactKeys := compactStrings(r.ID, r.Tool, string(r.Surface), safeLogicalPath)
 	searchText := strings.Join(compactStrings(
 		r.ID,
 		r.Tool,
 		string(r.Surface),
-		r.LogicalPath,
+		safeLogicalPath,
 	), " ")
 	return Document{
 		Kind:       KindConfig,
 		Scope:      r.Scope,
 		ID:         r.ID,
 		RootID:     r.ID,
-		Title:      r.LogicalPath,
+		Title:      safeLogicalPath,
 		Subtitle:   fmt.Sprintf("%s · %s", r.Tool, r.Surface),
 		Tool:       r.Tool,
 		Surface:    r.Surface,
@@ -466,7 +477,8 @@ func readCacheIndexAt(
 	scopeDir *os.File,
 	expectedScope project.Scope,
 	expectedDigest string,
-	validProjIDs, validRootIDs, validTaskIDs map[string]bool,
+	validProjIDs, validRootIDs map[string]bool,
+	taskProjectByID map[string]string,
 ) (ScopeIndex, bool) {
 	cacheDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), cacheDirName)
 	if err != nil || !exists || cacheDir == nil {
@@ -514,7 +526,8 @@ func readCacheIndexAt(
 				return ScopeIndex{}, false
 			}
 		case KindTask:
-			if !validProjIDs[d.ProjectID] || !validTaskIDs[d.ID] {
+			expectedProj, ok := taskProjectByID[d.ID]
+			if !ok || expectedProj != d.ProjectID || !validProjIDs[d.ProjectID] {
 				return ScopeIndex{}, false
 			}
 		case KindChecklist:
@@ -567,8 +580,9 @@ func computeRegistryDigest(scopeDir *os.File, sc project.Scope, projs []project.
 		}
 		names := make([]string, 0, len(entries))
 		for _, ent := range entries {
-			if strings.HasPrefix(ent.Name(), "chk_") && strings.HasSuffix(ent.Name(), ".json") {
-				names = append(names, ent.Name())
+			name := ent.Name()
+			if strings.HasSuffix(name, ".json") && handoff.IsValidCheckpointID(strings.TrimSuffix(name, ".json")) {
+				names = append(names, name)
 			}
 		}
 		sort.Strings(names)
@@ -667,8 +681,11 @@ func statRepoRelNoFollow(repoDir *os.File, projectID, relPath string) FileStamp 
 		return stamp
 	}
 	stamp.Exists = true
+	stamp.Dev = uint64(st.Dev)
+	stamp.Ino = uint64(st.Ino)
 	stamp.Size = st.Size
 	stamp.MtimeNano = st.Mtim.Sec*1e9 + st.Mtim.Nsec
+	stamp.CtimeNano = st.Ctim.Sec*1e9 + st.Ctim.Nsec
 	return stamp
 }
 

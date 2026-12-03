@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/agent-workbench/agent-workbench/internal/board"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
@@ -517,5 +518,167 @@ func TestSearch_DiscardsMixedScopeCorruptCache(t *testing.T) {
 	}
 	if len(resp.Hits) != 0 {
 		t.Fatalf("mixed-scope cache must be discarded and rebuilt in memory, got %+v", resp.Hits)
+	}
+}
+
+func TestSearch_RedactsAllMetadataAndTruncatedChecklists(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	repoDir := filepath.Join(base, "repo")
+	initTestRepo(t, repoDir)
+	runGit(t, repoDir, "checkout", "-b", "feat-"+"AK"+"IA"+"IOSFODNN7EXAMPLE")
+
+	secretKey := "AK" + "IA" + "IOSFODNN7EXAMPLE"
+	cfgDir := filepath.Join(base, "cfg-"+secretKey)
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Long checklist item exceeding 512 bytes with secret near the truncation boundary.
+	longLine := "- [ ] " + strings.Repeat("x", 500) + " " + secretKey + "\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "TODO.md"), []byte(longLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "Proj-" + secretKey,
+		RepoPath:      repoDir,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:   project.ScopePersonal,
+		Tool:    "codex-cli",
+		Surface: project.SurfaceWSLCLI,
+		Path:    cfgDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: proj.ID,
+		TaskRef:   "REF-" + secretKey,
+	}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	bSvc, err := board.NewService(store, hSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store, bSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := svc.Search(context.Background(), QueryOptions{Query: secretKey, Rebuild: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Hits) != 0 {
+		t.Fatalf("expected 0 hits for redacted metadata/truncated checklist secret, got %+v", resp.Hits)
+	}
+	rawCache, err := os.ReadFile(filepath.Join(stateDir, "personal", "cache", "search-index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawCache), secretKey) {
+		t.Fatal("search-index.json must not contain secret in any metadata or truncated field")
+	}
+}
+
+func TestSearch_SameSizePreservedMtimeReplacementAndLockFreePublishAndCrossTaskValidationAndBackupIgnore(t *testing.T) {
+	store, hSvc, svc, stateDir, pProj, _ := setupSearchFixture(t)
+	ctx := context.Background()
+	todoPath := filepath.Join(pProj.RepoPath, "TODO.md")
+
+	// #5: Same-size replacement with preserved mtime invalidates cache via inode/ctime.
+	fixedTime := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	contentA := "- [ ] AlphaItemOne\n"
+	contentB := "- [ ] OmegaItemTwo\n"
+	if len(contentA) != len(contentB) {
+		t.Fatalf("test fixture length mismatch")
+	}
+	if err := os.WriteFile(todoPath, []byte(contentA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(todoPath, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Search(ctx, QueryOptions{Query: "AlphaItemOne", Rebuild: true}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	// Replace via atomic temp+rename (new inode/ctime) with identical size and mtime.
+	tmpTodo := todoPath + ".tmp"
+	if err := os.WriteFile(tmpTodo, []byte(contentB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmpTodo, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpTodo, todoPath); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := svc.Search(ctx, QueryOptions{Query: "OmegaItemTwo", ReadOnly: true}, project.ScopePersonal)
+	if err != nil || len(resp.Hits) != 1 {
+		t.Fatalf("expected cache invalidation on same-size/same-mtime inode replacement, err=%v hits=%+v", err, resp.Hits)
+	}
+
+	// #7: Corrupt cache pairing valid task_id with another valid project_id in same scope is discarded.
+	repo2 := filepath.Join(filepath.Dir(pProj.RepoPath), "repo2")
+	initTestRepo(t, repo2)
+	pProj2, err := store.AddProject(project.AddProjectInput{
+		Scope: project.ScopePersonal, Name: "Beta", RepoPath: repo2, AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha", Rebuild: true}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	cacheFile := filepath.Join(stateDir, "personal", "cache", "search-index.json")
+	raw, err := os.ReadFile(cacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idx ScopeIndex
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range idx.Documents {
+		if idx.Documents[i].Kind == KindTask {
+			idx.Documents[i].ProjectID = pProj2.ID
+			idx.Documents[i].Title = "CrossProjTaskSpoof"
+			idx.Documents[i].SearchText = "CrossProjTaskSpoof"
+		}
+	}
+	corruptRaw, _ := json.Marshal(idx)
+	if err := os.WriteFile(cacheFile, corruptRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = svc.Search(ctx, QueryOptions{Query: "CrossProjTaskSpoof", ReadOnly: true}, project.ScopePersonal)
+	if err != nil || len(resp.Hits) != 0 {
+		t.Fatalf("expected mismatched task/project cache to be discarded, err=%v hits=%+v", err, resp.Hits)
+	}
+
+	// #6 backup: Insecure-mode chk_backup.json is ignored by computeRegistryDigest.
+	chks, err := hSvc.ListCheckpoints(pProj.ID, project.ScopePersonal)
+	if err != nil || len(chks) == 0 {
+		t.Fatal(err)
+	}
+	backupChk := filepath.Join(stateDir, "personal", "checkpoints", pProj.ID, chks[0].TaskID, "chk_backup.json")
+	if err := os.WriteFile(backupChk, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha", ReadOnly: true}, project.ScopePersonal); err != nil {
+		t.Fatalf("expected chk_backup.json to be ignored, got %v", err)
 	}
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/project"
+	"github.com/agent-workbench/agent-workbench/internal/redaction"
 )
 
 // inspectProjectMarkdownDocs reads only the fixed AllowlistedMarkdownDocs inside repoPath
@@ -211,8 +212,11 @@ func readAllowlistedMarkdownAt(rootFD int, relPath string, changed map[string]bo
 
 	doc := parseChecklistMarkdown(relPath, raw, changed)
 	doc.FileExists = true
+	doc.FileDev = uint64(st.Dev)
+	doc.FileIno = uint64(st.Ino)
 	doc.FileSize = st.Size
 	doc.FileMtimeNano = st.Mtim.Sec*1e9 + st.Mtim.Nsec
+	doc.FileCtimeNano = st.Ctim.Sec*1e9 + st.Ctim.Nsec
 	return doc, true
 }
 
@@ -378,6 +382,7 @@ func parseTaskListItem(trimmed string) (bool, string, bool) {
 }
 
 func normalizeInlineText(s string, maxBytes int) string {
+	s = redaction.RedactText(s)
 	var b strings.Builder
 	b.Grow(min(len(s), maxBytes))
 	prevSpace := true

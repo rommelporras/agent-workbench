@@ -8,7 +8,7 @@ import (
 
 const (
 	// SchemaVersion is the on-disk schema version for <scope>/cache/search-index.json.
-	SchemaVersion = 2
+	SchemaVersion = 3
 
 	// MaxCacheBytes caps the disposable per-scope search index file size (16 MiB).
 	MaxCacheBytes = 16 << 20
@@ -59,13 +59,16 @@ type Document struct {
 	SearchText     string          `json:"search_text"`
 }
 
-// FileStamp records the observed size and mtime of an allowlisted checklist file for cache invalidation.
+// FileStamp records the observed identity, size, and timestamps of an allowlisted checklist file for cache invalidation.
 type FileStamp struct {
 	ProjectID string `json:"project_id"`
 	RelPath   string `json:"rel_path"`
 	Exists    bool   `json:"exists"`
+	Dev       uint64 `json:"dev,omitempty"`
+	Ino       uint64 `json:"ino,omitempty"`
 	Size      int64  `json:"size,omitempty"`
 	MtimeNano int64  `json:"mtime_nano,omitempty"`
+	CtimeNano int64  `json:"ctime_nano,omitempty"`
 }
 
 // ScopeIndex is the disposable per-scope cache envelope stored at <scope>/cache/search-index.json.
