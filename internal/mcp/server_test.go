@@ -1,0 +1,239 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
+	"github.com/agent-workbench/agent-workbench/internal/project"
+)
+
+func initTestRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=/nonexistent",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"LC_ALL=C",
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "MCP Test")
+	runGit("config", "user.email", "mcp-test@example.invalid")
+	if err := os.WriteFile(filepath.Join(dir, "TODO.md"), []byte("- [ ] MCP task\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "TODO.md")
+	runGit("commit", "-m", "init")
+}
+
+func TestMCPServer_ScopePinningSanitizedHandoffAndZeroDiskWrites(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	pRepo := filepath.Join(base, "p-repo")
+	wRepo := filepath.Join(base, "w-repo")
+	initTestRepo(t, pRepo)
+	initTestRepo(t, wRepo)
+
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pProj, err := store.AddProject(project.AddProjectInput{
+		Scope:                 project.ScopePersonal,
+		Name:                  "p-mcp",
+		RepoPath:              pRepo,
+		DefaultClassification: "personal",
+		AllowedAgents:         []string{"claude-code"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wProj, err := store.AddProject(project.AddProjectInput{
+		Scope:                 project.ScopeWork,
+		Name:                  "w-mcp-secret",
+		RepoPath:              wRepo,
+		DefaultClassification: "sensitive",
+		AllowedAgents:         []string{"kiro-cli", "claude-code"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean personal handoff.
+	cleanNotes := handoff.UnknownAdvisoryNotes()
+	cleanNotes.Objective = "Clean personal objective"
+	if _, err := hSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID:     pProj.ID,
+		TaskRef:       "MCP-1",
+		AdvisoryNotes: &cleanNotes,
+	}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	cleanHof, err := hSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID:   pProj.ID,
+		TaskRef:     "MCP-1",
+		SourceAgent: "claude-code",
+		TargetAgent: "claude-code",
+	}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Secret-bearing personal handoff (synthetic key constructed by concatenation).
+	secretCanary := "AKIA" + "IOSFODNN7EXAMPLE"
+	badNotes := handoff.UnknownAdvisoryNotes()
+	badNotes.Objective = "Do not leak " + secretCanary
+	if _, err := hSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID:     pProj.ID,
+		TaskRef:       "MCP-2",
+		AdvisoryNotes: &badNotes,
+	}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	badHof, err := hSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID:   pProj.ID,
+		TaskRef:     "MCP-2",
+		SourceAgent: "claude-code",
+		TargetAgent: "claude-code",
+	}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sensitive work handoff.
+	if _, err := hSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: wProj.ID,
+		TaskRef:   "W-1",
+	}, project.ScopeWork); err != nil {
+		t.Fatal(err)
+	}
+	workHof, err := hSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID:   wProj.ID,
+		TaskRef:     "W-1",
+		SourceAgent: "kiro-cli",
+		TargetAgent: "kiro-cli",
+	}, project.ScopeWork)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid scope rejected.
+	if _, err := NewServer(project.Scope("other"), "test", store); err == nil {
+		t.Fatal("expected error for invalid scope")
+	}
+
+	srv, err := NewServer(project.ScopePersonal, "0.2.0", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	requests := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_board","arguments":{"project_id":"` + wProj.ID + `"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_sanitized_handoff","arguments":{"handoff_id":"` + cleanHof.ID + `","target_agent":"claude-code"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_sanitized_handoff","arguments":{"handoff_id":"` + badHof.ID + `","target_agent":"claude-code"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_sanitized_handoff","arguments":{"handoff_id":"` + workHof.ID + `","target_agent":"kiro-cli"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"write_file","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"unknown/method"}`,
+		`{"jsonrpc":"2.0","id":10,"method":"ping","params":"` + strings.Repeat("x", MaxRequestBytes+10) + `"}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(requests), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+
+	outStr := out.String()
+	if strings.Contains(outStr, secretCanary) || strings.Contains(outStr, "w-mcp-secret") {
+		t.Fatalf("MCP output leaked secret or work project:\n%s", outStr)
+	}
+
+	// Verify zero redaction report files were written on disk.
+	redactionsDir := filepath.Join(stateDir, "personal", "redactions")
+	if _, err := os.Stat(redactionsDir); !os.IsNotExist(err) {
+		t.Fatalf("expected no redactions directory created by read-only MCP, stat err=%v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(outStr), "\n")
+	if len(lines) != 10 {
+		t.Fatalf("expected 10 responses (notification omitted), got %d:\n%s", len(lines), outStr)
+	}
+
+	var r3, r4, r5, r6, r7, r8, r9, r10 Response
+	_ = json.Unmarshal([]byte(lines[2]), &r3)
+	_ = json.Unmarshal([]byte(lines[3]), &r4)
+	_ = json.Unmarshal([]byte(lines[4]), &r5)
+	_ = json.Unmarshal([]byte(lines[5]), &r6)
+	_ = json.Unmarshal([]byte(lines[6]), &r7)
+	_ = json.Unmarshal([]byte(lines[7]), &r8)
+	_ = json.Unmarshal([]byte(lines[8]), &r9)
+	_ = json.Unmarshal([]byte(lines[9]), &r10)
+
+	if r3.Error != nil || !strings.Contains(lines[2], "p-mcp") {
+		t.Fatalf("id=3 list_projects unexpected: %s", lines[2])
+	}
+	if !strings.Contains(lines[3], `"isError":true`) {
+		t.Fatalf("id=4 cross-scope board must return tool error: %s", lines[3])
+	}
+	if !strings.Contains(lines[4], "Clean personal objective") || strings.Contains(lines[4], `"isError":true`) {
+		t.Fatalf("id=5 clean handoff unexpected: %s", lines[4])
+	}
+	if !strings.Contains(lines[5], `"isError":true`) {
+		t.Fatalf("id=6 secret-bearing handoff must fail closed: %s", lines[5])
+	}
+	if !strings.Contains(lines[6], `"isError":true`) {
+		t.Fatalf("id=7 cross-scope handoff must fail closed: %s", lines[6])
+	}
+	if r8.Error == nil || r8.Error.Code != -32602 {
+		t.Fatalf("id=8 unknown tool expected -32602, got %s", lines[7])
+	}
+	if r9.Error == nil || r9.Error.Code != -32601 {
+		t.Fatalf("id=9 unknown method expected -32601, got %s", lines[8])
+	}
+	if r10.Error == nil || r10.Error.Code != -32600 {
+		t.Fatalf("id=10 oversized frame expected -32600, got %s", lines[9])
+	}
+
+	// Sensitive work handoff denied for claude-code, allowed for kiro-cli.
+	workSrv, err := NewServer(project.ScopeWork, "0.2.0", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workReqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_sanitized_handoff","arguments":{"handoff_id":"` + workHof.ID + `","target_agent":"claude-code"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_sanitized_handoff","arguments":{"handoff_id":"` + workHof.ID + `","target_agent":"kiro-cli"}}}`,
+	}, "\n") + "\n"
+	var workOut bytes.Buffer
+	if err := workSrv.Serve(context.Background(), strings.NewReader(workReqs), &workOut); err != nil {
+		t.Fatal(err)
+	}
+	wLines := strings.Split(strings.TrimSpace(workOut.String()), "\n")
+	if len(wLines) != 2 || !strings.Contains(wLines[0], `"isError":true`) || strings.Contains(wLines[1], `"isError":true`) {
+		t.Fatalf("unexpected sensitive work policy enforcement:\n%s", workOut.String())
+	}
+}
