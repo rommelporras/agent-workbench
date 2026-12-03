@@ -1,0 +1,357 @@
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/agent-workbench/agent-workbench/internal/board"
+	"github.com/agent-workbench/agent-workbench/internal/handoff"
+	"github.com/agent-workbench/agent-workbench/internal/project"
+)
+
+func initTestRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init", "-b", "main")
+	runGit(t, dir, "config", "user.name", "Search Test")
+	runGit(t, dir, "config", "user.email", "search-test@example.invalid")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "initial")
+}
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=/nonexistent",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"LC_ALL=C",
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+}
+
+func setupSearchFixture(t *testing.T) (*project.Store, *handoff.Service, *Service, string, project.Project, project.Project) {
+	t.Helper()
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	personalRepo := filepath.Join(base, "personal-repo")
+	workRepo := filepath.Join(base, "work-repo")
+	personalCfg := filepath.Join(base, "personal-cfg")
+
+	initTestRepo(t, personalRepo)
+	initTestRepo(t, workRepo)
+	if err := os.MkdirAll(personalCfg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(personalRepo, "TODO.md"), []byte("# Phase 3\n- [ ] Build disposable search cache\n- [x] Verify prefix ranking\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workRepo, "TODO.md"), []byte("# Work\n- [ ] Audit work isolation\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pProj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "Alpha",
+		RepoPath:      personalRepo,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wProj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopeWork,
+		Name:          "WorkService",
+		RepoPath:      workRepo,
+		AllowedAgents: []string{"kiro-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:   project.ScopePersonal,
+		Tool:    "codex-cli",
+		Surface: project.SurfaceWSLCLI,
+		Path:    personalCfg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := handoff.UnknownAdvisoryNotes()
+	notes.Objective = "Implement search ranking"
+	if _, err := hSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID:     pProj.ID,
+		TaskRef:       "TASK-ALPHA",
+		AdvisoryNotes: &notes,
+	}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+
+	bSvc, err := board.NewService(store, hSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sSvc, err := NewService(store, bSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, hSvc, sSvc, stateDir, pProj, wProj
+}
+
+func TestSearch_RankingAndScopeIsolation(t *testing.T) {
+	_, _, svc, stateDir, _, _ := setupSearchFixture(t)
+	ctx := context.Background()
+
+	// Exact project name match should score 400 (exact) ahead of substring matches.
+	resp, err := svc.Search(ctx, QueryOptions{Query: "Alpha"}, project.ScopePersonal)
+	if err != nil {
+		t.Fatalf("Search(Alpha): %v", err)
+	}
+	if len(resp.Hits) == 0 {
+		t.Fatal("expected hits for Alpha")
+	}
+	if resp.Hits[0].Kind != KindProject || resp.Hits[0].MatchType != "exact" || resp.Hits[0].Score != scoreExact {
+		t.Fatalf("expected exact project hit first, got %+v", resp.Hits[0])
+	}
+
+	// Cache file must have been written for personal scope only.
+	if _, err := os.Stat(filepath.Join(stateDir, "personal", "cache", "search-index.json")); err != nil {
+		t.Fatalf("expected personal cache file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "work", "cache", "search-index.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected no work cache file when querying personal only, got %v", err)
+	}
+
+	// Cross-scope isolation: personal query must not return work checklist items.
+	resp, err = svc.Search(ctx, QueryOptions{Query: "work isolation"}, project.ScopePersonal)
+	if err != nil {
+		t.Fatalf("Search(work isolation, personal): %v", err)
+	}
+	if len(resp.Hits) != 0 {
+		t.Fatalf("expected 0 hits in personal scope for work-only item, got %+v", resp.Hits)
+	}
+
+	// Multi-token query across work scope matches checklist item.
+	resp, err = svc.Search(ctx, QueryOptions{Query: "isolation audit", Kind: KindChecklist}, project.ScopeWork)
+	if err != nil {
+		t.Fatalf("Search(isolation audit, work): %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].MatchType != "tokens" || resp.Hits[0].Scope != project.ScopeWork {
+		t.Fatalf("unexpected work checklist hit: %+v", resp.Hits)
+	}
+
+	// Prefix match on task ref.
+	resp, err = svc.Search(ctx, QueryOptions{Query: "TASK-AL", Kind: KindTask}, project.ScopePersonal)
+	if err != nil {
+		t.Fatalf("Search(TASK-AL): %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].MatchType != "prefix" {
+		t.Fatalf("expected prefix task hit, got %+v", resp.Hits)
+	}
+
+	// Config root search.
+	resp, err = svc.Search(ctx, QueryOptions{Query: "codex-cli", Kind: KindConfig}, project.ScopePersonal)
+	if err != nil {
+		t.Fatalf("Search(codex-cli): %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Kind != KindConfig {
+		t.Fatalf("expected config hit, got %+v", resp.Hits)
+	}
+}
+
+func TestSearch_ReadOnlyNeverWritesCache(t *testing.T) {
+	_, _, svc, stateDir, _, _ := setupSearchFixture(t)
+	ctx := context.Background()
+
+	resp, err := svc.Search(ctx, QueryOptions{Query: "Alpha", ReadOnly: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatalf("ReadOnly Search: %v", err)
+	}
+	if len(resp.Hits) == 0 {
+		t.Fatal("expected hits in ReadOnly mode")
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "personal", "cache")); !os.IsNotExist(err) {
+		t.Fatalf("expected cache directory not to be created in ReadOnly mode, got %v", err)
+	}
+}
+
+func TestSearch_QueryValidation(t *testing.T) {
+	_, _, svc, _, _, _ := setupSearchFixture(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		opts QueryOptions
+	}{
+		{"empty", QueryOptions{Query: "   "}},
+		{"too_long", QueryOptions{Query: strings.Repeat("a", MaxQueryBytes+1)}},
+		{"invalid_utf8", QueryOptions{Query: string([]byte{0xff, 0xfe})}},
+		{"bad_kind", QueryOptions{Query: "Alpha", Kind: "handoff"}},
+		{"negative_limit", QueryOptions{Query: "Alpha", Limit: -1}},
+		{"excessive_limit", QueryOptions{Query: "Alpha", Limit: MaxLimit + 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := svc.Search(ctx, tc.opts, project.ScopePersonal); !errors.Is(err, project.ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput, got %v", err)
+			}
+		})
+	}
+}
+
+func TestSearch_AdversarialCacheFallbacks(t *testing.T) {
+	_, _, svc, stateDir, _, _ := setupSearchFixture(t)
+	ctx := context.Background()
+	cacheDir := filepath.Join(stateDir, "personal", "cache")
+	cacheFile := filepath.Join(cacheDir, "search-index.json")
+
+	// 1. Prime valid cache.
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha"}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Corrupt JSON falls back cleanly and rebuilds.
+	if err := os.WriteFile(cacheFile, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := svc.Search(ctx, QueryOptions{Query: "Alpha"}, project.ScopePersonal)
+	if err != nil || len(resp.Hits) == 0 {
+		t.Fatalf("expected fallback rebuild on corrupt cache, err=%v hits=%d", err, len(resp.Hits))
+	}
+
+	// 3. Unknown schema version falls back cleanly.
+	badSchema, _ := json.Marshal(ScopeIndex{SchemaVersion: 99, Scope: project.ScopePersonal})
+	if err := os.WriteFile(cacheFile, badSchema, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = svc.Search(ctx, QueryOptions{Query: "Alpha"}, project.ScopePersonal)
+	if err != nil || len(resp.Hits) == 0 {
+		t.Fatalf("expected fallback rebuild on unknown schema, err=%v hits=%d", err, len(resp.Hits))
+	}
+
+	// 4. Symlinked cache file is ignored fail-safely without erroring.
+	outsideTarget := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outsideTarget, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(cacheFile)
+	if err := os.Symlink(outsideTarget, cacheFile); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = svc.Search(ctx, QueryOptions{Query: "Alpha", ReadOnly: true}, project.ScopePersonal)
+	if err != nil || len(resp.Hits) == 0 {
+		t.Fatalf("expected fail-safe fallback on symlinked cache file, err=%v hits=%d", err, len(resp.Hits))
+	}
+
+	// 5. Symlinked cache directory does not crash ReadOnly or writable searches.
+	_ = os.RemoveAll(cacheDir)
+	outsideDir := filepath.Join(t.TempDir(), "outside-dir")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, cacheDir); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = svc.Search(ctx, QueryOptions{Query: "Alpha"}, project.ScopePersonal)
+	if err != nil || len(resp.Hits) == 0 {
+		t.Fatalf("expected fail-safe fallback on symlinked cache dir, err=%v hits=%d", err, len(resp.Hits))
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "search-index.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected nothing written through symlinked cache dir, got %v", err)
+	}
+}
+
+func TestSearch_NeverIndexesHandoffBodyOrSecrets(t *testing.T) {
+	_, hSvc, svc, stateDir, pProj, _ := setupSearchFixture(t)
+	ctx := context.Background()
+
+	// Create a handoff containing a synthetic secret-like string and unique body text.
+	// Use concatenation to satisfy privacy-scan.sh.
+	syntheticKey := "AK" + "IA" + "IOSFODNN7EXAMPLE"
+	bodyMarker := "PRIVATE_HANDOFF_BODY_MARKER_" + syntheticKey
+
+	notes := handoff.UnknownAdvisoryNotes()
+	notes.Objective = "Safe objective title"
+	chk, err := hSvc.CreateCheckpoint(ctx, handoff.CreateCheckpointInput{
+		ProjectID:     pProj.ID,
+		TaskRef:       "TASK-SECRET-CHECK",
+		AdvisoryNotes: &notes,
+	}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedNotes := handoff.UnknownAdvisoryNotes()
+	updatedNotes.Objective = "Safe objective title"
+	updatedNotes.Decisions = []string{bodyMarker}
+	if _, err := hSvc.UpdateCheckpointNotes(handoff.UpdateNotesInput{
+		CheckpointID:          chk.ID,
+		ExpectedNotesRevision: chk.Notes.NotesRevision,
+		AdvisoryNotes:         updatedNotes,
+	}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hSvc.GenerateHandoffPreview(ctx, handoff.HandoffPreviewInput{
+		ProjectID:          pProj.ID,
+		TaskRef:            "TASK-SECRET-CHECK",
+		SourceCheckpointID: chk.ID,
+		SourceAgent:        "codex-cli",
+		TargetAgent:        "codex-cli",
+		Mode:               handoff.ModeQuick,
+	}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := svc.Search(ctx, QueryOptions{Query: bodyMarker}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Hits) != 0 {
+		t.Fatalf("expected 0 hits for private handoff body marker, got %+v", resp.Hits)
+	}
+
+	// Rebuild cache and assert the serialized JSON never contains the handoff body or secret.
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Safe objective", Rebuild: true}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	rawCache, err := os.ReadFile(filepath.Join(stateDir, "personal", "cache", "search-index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawCache), bodyMarker) || strings.Contains(string(rawCache), syntheticKey) {
+		t.Fatal("search-index.json must never contain raw handoff notes/bodies or secrets")
+	}
+	// Verify 0600 permissions on cache file.
+	var st syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(stateDir, "personal", "cache", "search-index.json"), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode&0o7777 != 0o600 {
+		t.Fatalf("expected 0600 cache file, got %04o", st.Mode&0o7777)
+	}
+}

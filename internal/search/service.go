@@ -1,0 +1,579 @@
+package search
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/agent-workbench/agent-workbench/internal/board"
+	"github.com/agent-workbench/agent-workbench/internal/project"
+)
+
+const (
+	cacheDirName      = "cache"
+	searchIndexFile   = "search-index.json"
+	scoreExact        = 400
+	scorePrefix       = 300
+	scoreMultiToken   = 200
+	scoreSubstring    = 100
+	exactFileModePerm = 0o600
+)
+
+// Service provides offline, disposable per-scope search across safe Workbench metadata.
+type Service struct {
+	store *project.Store
+	board *board.Service
+	now   func() time.Time
+}
+
+// NewService constructs a search Service over the project registry and read-only task board.
+func NewService(store *project.Store, boardSvc *board.Service) (*Service, error) {
+	if store == nil {
+		return nil, fmt.Errorf("%w: store is required", project.ErrInvalidInput)
+	}
+	if boardSvc == nil {
+		return nil, fmt.Errorf("%w: board service is required", project.ErrInvalidInput)
+	}
+	return &Service{
+		store: store,
+		board: boardSvc,
+		now:   func() time.Time { return time.Now().UTC() },
+	}, nil
+}
+
+// ValidKind reports whether kind is empty (all kinds) or one of the supported document kinds.
+func ValidKind(kind string) bool {
+	switch kind {
+	case "", KindProject, KindTask, KindChecklist, KindConfig:
+		return true
+	default:
+		return false
+	}
+}
+
+// Search queries safe indexed metadata across allowedScopes.
+// When QueryOptions.ReadOnly is true, the disposable cache is never written.
+func (s *Service) Search(ctx context.Context, opts QueryOptions, allowedScopes ...project.Scope) (Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	query := strings.TrimSpace(opts.Query)
+	if query == "" {
+		return Response{}, fmt.Errorf("%w: search query is required", project.ErrInvalidInput)
+	}
+	if len(query) > MaxQueryBytes {
+		return Response{}, fmt.Errorf("%w: search query exceeds %d bytes", project.ErrInvalidInput, MaxQueryBytes)
+	}
+	if !utf8.ValidString(query) {
+		return Response{}, fmt.Errorf("%w: search query must be valid UTF-8", project.ErrInvalidInput)
+	}
+	kind := strings.TrimSpace(opts.Kind)
+	if !ValidKind(kind) {
+		return Response{}, fmt.Errorf("%w: unsupported search kind %q", project.ErrInvalidInput, opts.Kind)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = DefaultLimit
+	}
+	if limit < 0 || limit > MaxLimit {
+		return Response{}, fmt.Errorf("%w: limit must be between 1 and %d", project.ErrInvalidInput, MaxLimit)
+	}
+	selected, err := project.NormalizeScopeList(allowedScopes)
+	if err != nil {
+		return Response{}, err
+	}
+
+	var allDocs []Document
+	for _, sc := range selected {
+		docs, err := s.loadOrBuildScopeDocs(ctx, sc, opts.Rebuild, opts.ReadOnly)
+		if err != nil {
+			return Response{}, err
+		}
+		allDocs = append(allDocs, docs...)
+	}
+
+	hits := rankDocuments(allDocs, query, kind)
+	totalMatches := len(hits)
+	truncated := false
+	if totalMatches > limit {
+		hits = hits[:limit]
+		truncated = true
+	}
+	if hits == nil {
+		hits = []Hit{}
+	}
+
+	return Response{
+		GeneratedAt:  s.now().UTC(),
+		Scopes:       selected,
+		Query:        query,
+		Kind:         kind,
+		Limit:        limit,
+		TotalMatches: totalMatches,
+		Truncated:    truncated,
+		Hits:         hits,
+	}, nil
+}
+
+func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, rebuild, readOnly bool) ([]Document, error) {
+	var (
+		scopeExists bool
+		digest      string
+		cachedDocs  []Document
+		cacheHit    bool
+	)
+
+	err := s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
+		if !exists || scopeDir == nil {
+			return nil
+		}
+		scopeExists = true
+		projs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
+		if err != nil {
+			return err
+		}
+		roots, err := s.store.ListConfigRootsInScopeLocked(scopeDir, sc)
+		if err != nil {
+			return err
+		}
+		tasks, err := s.store.ListTasksInScopeLocked(scopeDir, "")
+		if err != nil {
+			return err
+		}
+		digest = computeRegistryDigest(sc, projs, roots, tasks)
+		if !rebuild {
+			if idx, ok := readCacheIndexAt(scopeDir, sc, digest); ok {
+				cachedDocs = idx.Documents
+				cacheHit = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !scopeExists {
+		return nil, nil
+	}
+	if cacheHit {
+		return cachedDocs, nil
+	}
+
+	docs, projRevs, rootRevs, err := s.buildScopeDocumentsOutOfLock(ctx, sc)
+	if err != nil {
+		return nil, err
+	}
+	if readOnly {
+		return docs, nil
+	}
+
+	// Re-verify registrations under the scope write lock before persisting the disposable cache.
+	_ = s.store.WithScopeWriteLock(sc, func(scopeDir *os.File) error {
+		projs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
+		if err != nil {
+			return err
+		}
+		roots, err := s.store.ListConfigRootsInScopeLocked(scopeDir, sc)
+		if err != nil {
+			return err
+		}
+		tasks, err := s.store.ListTasksInScopeLocked(scopeDir, "")
+		if err != nil {
+			return err
+		}
+
+		currentProjRevs := make(map[string]int, len(projs))
+		for _, p := range projs {
+			currentProjRevs[p.ID] = p.RegistrationRevision
+		}
+		currentRootRevs := make(map[string]int, len(roots))
+		for _, r := range roots {
+			currentRootRevs[r.ID] = r.RegistrationRevision
+		}
+
+		filtered := filterVerifiedDocuments(docs, projRevs, rootRevs, currentProjRevs, currentRootRevs)
+		docs = filtered
+
+		cacheDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), cacheDirName)
+		if err != nil {
+			// Cache persistence is best-effort and fail-safe; do not fail search queries.
+			return nil
+		}
+		defer cacheDir.Close()
+
+		idx := ScopeIndex{
+			SchemaVersion:  SchemaVersion,
+			Scope:          sc,
+			BuiltAt:        s.now().UTC(),
+			RegistryDigest: computeRegistryDigest(sc, projs, roots, tasks),
+			Documents:      filtered,
+		}
+		_ = project.WriteJSONAtomicAt(cacheDir, searchIndexFile, idx)
+		return nil
+	})
+
+	return docs, nil
+}
+
+func (s *Service) buildScopeDocumentsOutOfLock(ctx context.Context, sc project.Scope) ([]Document, map[string]int, map[string]int, error) {
+	b, err := s.board.Build(ctx, board.QueryOptions{Drift: false}, sc)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	roots, err := s.store.ListConfigRoots(sc)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	projRevs := make(map[string]int, len(b.Projects))
+	rootRevs := make(map[string]int, len(roots))
+	var docs []Document
+
+	for _, p := range b.Projects {
+		projRevs[p.ProjectID] = p.RegistrationRevision
+		docs = append(docs, buildProjectDoc(p))
+		for _, t := range p.TrackedTasks {
+			docs = append(docs, buildTaskDoc(p, t))
+		}
+		for _, doc := range p.ChecklistDocs {
+			if doc.Status != board.DocStatusOK {
+				continue
+			}
+			for _, item := range doc.Items {
+				docs = append(docs, buildChecklistDoc(p, doc.RelPath, item))
+			}
+		}
+	}
+
+	for _, r := range roots {
+		if r.Scope != sc {
+			continue
+		}
+		rootRevs[r.ID] = r.RegistrationRevision
+		docs = append(docs, buildConfigDoc(r))
+	}
+
+	return docs, projRevs, rootRevs, nil
+}
+
+func filterVerifiedDocuments(
+	docs []Document,
+	builtProjRevs, builtRootRevs, curProjRevs, curRootRevs map[string]int,
+) []Document {
+	out := make([]Document, 0, len(docs))
+	for _, d := range docs {
+		switch d.Kind {
+		case KindConfig:
+			curRev, ok := curRootRevs[d.RootID]
+			if !ok || curRev != builtRootRevs[d.RootID] {
+				continue
+			}
+		default:
+			curRev, ok := curProjRevs[d.ProjectID]
+			if !ok || curRev != builtProjRevs[d.ProjectID] {
+				continue
+			}
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+func buildProjectDoc(p board.ProjectBoard) Document {
+	agents := append([]string(nil), p.AllowedAgents...)
+	exactKeys := compactStrings(p.ProjectID, p.Name)
+	searchText := strings.Join(compactStrings(
+		p.ProjectID,
+		p.Name,
+		string(p.Scope),
+		p.DefaultClassification,
+		strings.Join(agents, " "),
+	), " ")
+	return Document{
+		Kind:           KindProject,
+		Scope:          p.Scope,
+		ID:             p.ProjectID,
+		ProjectID:      p.ProjectID,
+		Title:          p.Name,
+		Subtitle:       fmt.Sprintf("%s · %s", p.Scope, p.DefaultClassification),
+		Classification: p.DefaultClassification,
+		AllowedAgents:  agents,
+		ExactKeys:      exactKeys,
+		SearchText:     searchText,
+	}
+}
+
+func buildTaskDoc(p board.ProjectBoard, t board.TrackedTask) Document {
+	var objective, branch string
+	if t.LatestCheckpoint != nil {
+		objective = t.LatestCheckpoint.Objective
+		branch = t.LatestCheckpoint.Branch
+	}
+	subtitle := p.Name
+	if branch != "" {
+		subtitle = fmt.Sprintf("%s · %s", p.Name, branch)
+	}
+	if objective != "" {
+		subtitle = fmt.Sprintf("%s — %s", subtitle, objective)
+	}
+	exactKeys := compactStrings(t.TaskID, t.ExternalRef, branch)
+	searchText := strings.Join(compactStrings(
+		t.TaskID,
+		t.ExternalRef,
+		t.Classification,
+		p.ProjectID,
+		p.Name,
+		branch,
+		objective,
+	), " ")
+	return Document{
+		Kind:           KindTask,
+		Scope:          p.Scope,
+		ID:             t.TaskID,
+		ProjectID:      p.ProjectID,
+		Title:          t.ExternalRef,
+		Subtitle:       subtitle,
+		Classification: t.Classification,
+		ExactKeys:      exactKeys,
+		SearchText:     searchText,
+	}
+}
+
+func buildChecklistDoc(p board.ProjectBoard, relPath string, item board.ChecklistItem) Document {
+	done := item.Done
+	id := fmt.Sprintf("%s:%s:%d", p.ProjectID, relPath, item.Line)
+	subtitle := fmt.Sprintf("%s · %s:%d", p.Name, relPath, item.Line)
+	if item.Section != "" {
+		subtitle = fmt.Sprintf("%s (%s)", subtitle, item.Section)
+	}
+	exactKeys := compactStrings(relPath, item.Section)
+	searchText := strings.Join(compactStrings(
+		item.Text,
+		item.Section,
+		relPath,
+		p.ProjectID,
+		p.Name,
+	), " ")
+	return Document{
+		Kind:       KindChecklist,
+		Scope:      p.Scope,
+		ID:         id,
+		ProjectID:  p.ProjectID,
+		Title:      item.Text,
+		Subtitle:   subtitle,
+		RelPath:    relPath,
+		Line:       item.Line,
+		Done:       &done,
+		Section:    item.Section,
+		ExactKeys:  exactKeys,
+		SearchText: searchText,
+	}
+}
+
+func buildConfigDoc(r project.ConfigRoot) Document {
+	exactKeys := compactStrings(r.ID, r.Tool, string(r.Surface), r.LogicalPath)
+	searchText := strings.Join(compactStrings(
+		r.ID,
+		r.Tool,
+		string(r.Surface),
+		r.LogicalPath,
+	), " ")
+	return Document{
+		Kind:       KindConfig,
+		Scope:      r.Scope,
+		ID:         r.ID,
+		RootID:     r.ID,
+		Title:      r.LogicalPath,
+		Subtitle:   fmt.Sprintf("%s · %s", r.Tool, r.Surface),
+		Tool:       r.Tool,
+		Surface:    r.Surface,
+		ExactKeys:  exactKeys,
+		SearchText: searchText,
+	}
+}
+
+func readCacheIndexAt(scopeDir *os.File, expectedScope project.Scope, expectedDigest string) (ScopeIndex, bool) {
+	cacheDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), cacheDirName)
+	if err != nil || !exists || cacheDir == nil {
+		return ScopeIndex{}, false
+	}
+	defer cacheDir.Close()
+
+	fd, err := syscall.Openat(int(cacheDir.Fd()), searchIndexFile, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return ScopeIndex{}, false
+	}
+	f := os.NewFile(uintptr(fd), searchIndexFile)
+	defer f.Close()
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		return ScopeIndex{}, false
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return ScopeIndex{}, false
+	}
+	if st.Mode&0o7777 != exactFileModePerm {
+		return ScopeIndex{}, false
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, MaxCacheBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > MaxCacheBytes {
+		return ScopeIndex{}, false
+	}
+
+	var idx ScopeIndex
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return ScopeIndex{}, false
+	}
+	if idx.SchemaVersion != SchemaVersion || idx.Scope != expectedScope || idx.RegistryDigest != expectedDigest {
+		return ScopeIndex{}, false
+	}
+	return idx, true
+}
+
+func computeRegistryDigest(sc project.Scope, projs []project.Project, roots []project.ConfigRoot, tasks []project.TaskMapping) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "scope=%s\n", sc)
+
+	sortedProjs := append([]project.Project(nil), projs...)
+	sort.Slice(sortedProjs, func(i, j int) bool { return sortedProjs[i].ID < sortedProjs[j].ID })
+	for _, p := range sortedProjs {
+		_, _ = fmt.Fprintf(h, "p:%s:%d:%s\n", p.ID, p.RegistrationRevision, p.DefaultClassification)
+	}
+
+	sortedRoots := append([]project.ConfigRoot(nil), roots...)
+	sort.Slice(sortedRoots, func(i, j int) bool { return sortedRoots[i].ID < sortedRoots[j].ID })
+	for _, r := range sortedRoots {
+		_, _ = fmt.Fprintf(h, "r:%s:%d\n", r.ID, r.RegistrationRevision)
+	}
+
+	sortedTasks := append([]project.TaskMapping(nil), tasks...)
+	sort.Slice(sortedTasks, func(i, j int) bool { return sortedTasks[i].TaskID < sortedTasks[j].TaskID })
+	for _, t := range sortedTasks {
+		_, _ = fmt.Fprintf(h, "t:%s:%s:%s\n", t.TaskID, t.ProjectID, t.Classification)
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func rankDocuments(docs []Document, query, kindFilter string) []Hit {
+	lowerQuery := strings.ToLower(query)
+	tokens := strings.Fields(lowerQuery)
+
+	var hits []Hit
+	for _, d := range docs {
+		if kindFilter != "" && d.Kind != kindFilter {
+			continue
+		}
+		score, matchType := scoreDocument(d, lowerQuery, tokens)
+		if score == 0 {
+			continue
+		}
+		hits = append(hits, Hit{
+			Kind:           d.Kind,
+			Scope:          d.Scope,
+			ID:             d.ID,
+			ProjectID:      d.ProjectID,
+			RootID:         d.RootID,
+			Title:          d.Title,
+			Subtitle:       d.Subtitle,
+			Classification: d.Classification,
+			RelPath:        d.RelPath,
+			Line:           d.Line,
+			Done:           d.Done,
+			Section:        d.Section,
+			Tool:           d.Tool,
+			Surface:        d.Surface,
+			AllowedAgents:  append([]string(nil), d.AllowedAgents...),
+			MatchType:      matchType,
+			Score:          score,
+		})
+	}
+
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		if hits[i].Scope != hits[j].Scope {
+			return hits[i].Scope == project.ScopePersonal
+		}
+		if hits[i].Kind != hits[j].Kind {
+			return hits[i].Kind < hits[j].Kind
+		}
+		if hits[i].ProjectID != hits[j].ProjectID {
+			return hits[i].ProjectID < hits[j].ProjectID
+		}
+		if hits[i].ID != hits[j].ID {
+			return hits[i].ID < hits[j].ID
+		}
+		return hits[i].Line < hits[j].Line
+	})
+	return hits
+}
+
+func scoreDocument(d Document, lowerQuery string, tokens []string) (int, string) {
+	lowerTitle := strings.ToLower(d.Title)
+	if lowerTitle == lowerQuery {
+		return scoreExact, "exact"
+	}
+	for _, key := range d.ExactKeys {
+		if strings.ToLower(key) == lowerQuery {
+			return scoreExact, "exact"
+		}
+	}
+
+	if strings.HasPrefix(lowerTitle, lowerQuery) {
+		return scorePrefix, "prefix"
+	}
+	for _, key := range d.ExactKeys {
+		if strings.HasPrefix(strings.ToLower(key), lowerQuery) {
+			return scorePrefix, "prefix"
+		}
+	}
+
+	lowerHaystack := strings.ToLower(d.SearchText)
+	if len(tokens) > 1 {
+		allPresent := true
+		for _, tok := range tokens {
+			if !strings.Contains(lowerHaystack, tok) {
+				allPresent = false
+				break
+			}
+		}
+		if allPresent {
+			return scoreMultiToken, "tokens"
+		}
+	}
+
+	if strings.Contains(lowerHaystack, lowerQuery) {
+		return scoreSubstring, "substring"
+	}
+	return 0, ""
+}
+
+func compactStrings(values ...string) []string {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// IsInvalidInput reports whether err wraps project.ErrInvalidInput.
+func IsInvalidInput(err error) bool {
+	return errors.Is(err, project.ErrInvalidInput)
+}
