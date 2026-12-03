@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/configstudio"
 	"github.com/agent-workbench/agent-workbench/internal/project"
+	"github.com/agent-workbench/agent-workbench/internal/snapshots"
 )
 
 func seedScopeLayout(t *testing.T) (*project.Store, string) {
@@ -415,5 +417,73 @@ func TestGC_ReturnsPartialReportWhenGitGCFailsAfterDeletion(t *testing.T) {
 	}
 	if rep.DeletedCount != 1 || len(rep.Candidates) != 1 {
 		t.Fatalf("expected partial report with DeletedCount=1, got %+v", rep)
+	}
+}
+
+func TestGC_PruneRealSnapshotServiceStoreTwice(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	cfgDir := filepath.Join(base, "agent-cfg")
+	if err := os.MkdirAll(filepath.Join(cfgDir, "skills"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "skills", "demo.md"), []byte("# demo skill\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopePersonal,
+		Tool:         "codex-cli",
+		Surface:      project.SurfaceWSLCLI,
+		Path:         cfgDir,
+		IncludeGlobs: []string{"skills/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	csSvc, err := configstudio.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSvc, err := snapshots.NewService(store, csSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapSvc.CreateSnapshot(snapshots.CreateSnapshotInput{
+		RootID: root.ID,
+		Reason: "gc-repack-test",
+	}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+
+	gcSvc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Dry-run succeeds on real --shared=0600 snapshot store (receive.denyNonFastForwards=true).
+	dryRep, err := gcSvc.Run(ctx, Options{Scope: project.ScopePersonal, PruneSnapshots: true})
+	if err != nil {
+		t.Fatalf("dry-run on real snapshot store failed: %v", err)
+	}
+	if len(dryRep.Candidates) != 1 || dryRep.Candidates[0].Action != "would_prune" {
+		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	}
+
+	// Run --apply --prune-snapshots twice: first pass repacks loose objects into pack files,
+	// second pass verifies post-repack pack files were normalized to 0600 and pass preflight.
+	for pass := 1; pass <= 2; pass++ {
+		rep, err := gcSvc.Run(ctx, Options{Scope: project.ScopePersonal, Apply: true, PruneSnapshots: true})
+		if err != nil {
+			t.Fatalf("apply prune pass %d failed: %v", pass, err)
+		}
+		if !rep.SnapshotsPruned {
+			t.Fatalf("pass %d expected SnapshotsPruned=true", pass)
+		}
 	}
 }
