@@ -200,14 +200,11 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 		s.beforePublishHook()
 	}
 
-	// Verify checklist stamps outside the write lock so external repo I/O never stalls scope writers.
-	if !verifyChecklistStamps(projsSnap, stamps) {
-		return docs, nil
-	}
+	// Verify checklist stamps outside the write lock so external repo I/O never stalls scope writers,
+	// and always run final registration filtering before returning documents.
+	stampsValid := verifyChecklistStamps(projsSnap, stamps)
 
-	// Re-verify registrations under the scope write lock before persisting the disposable cache.
-	// Never stamp out-of-lock documents with a post-mutation digest.
-	_ = s.store.WithScopeWriteLock(sc, func(scopeDir *os.File) error {
+	filterAndMaybePersist := func(scopeDir *os.File, canWrite bool) error {
 		projs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
 		if err != nil {
 			return err
@@ -232,6 +229,10 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 
 		filtered := filterVerifiedDocuments(docs, projRevs, rootRevs, currentProjRevs, currentRootRevs)
 		docs = filtered
+
+		if !canWrite || !stampsValid {
+			return nil
+		}
 
 		currentDigest, err := computeRegistryDigest(scopeDir, sc, projs, roots, tasks)
 		if err != nil {
@@ -258,7 +259,21 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 		}
 		_ = project.WriteJSONAtomicAt(cacheDir, searchIndexFile, idx)
 		return nil
-	})
+	}
+
+	if stampsValid {
+		_ = s.store.WithScopeWriteLock(sc, func(scopeDir *os.File) error {
+			return filterAndMaybePersist(scopeDir, true)
+		})
+	} else {
+		_ = s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
+			if !exists || scopeDir == nil {
+				docs = nil
+				return nil
+			}
+			return filterAndMaybePersist(scopeDir, false)
+		})
+	}
 
 	return docs, nil
 }

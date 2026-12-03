@@ -296,11 +296,13 @@ func (s *Service) Summarize(opts QueryOptions, allowedScopes ...project.Scope) (
 			continue
 		}
 
-		// Scan filesystem roots independently outside the scope read lock so slow logs never starve writers
-		// and a concurrently-disabled root cannot suppress an overlapping surviving root.
+		// Scan filesystem roots outside the scope read lock so slow logs never starve writers.
+		// Reuse complete per-file scan results across overlapping roots without double-charging
+		// per-root file/byte caps, while still attributing counts only after registration re-verification.
+		scanCache := make(map[fileKey]cachedFileScan)
 		scanned := make([]rootScanResult, 0, len(roots))
 		for _, r := range roots {
-			scanned = append(scanned, scanUsageRoot(r, cutoff))
+			scanned = append(scanned, scanUsageRoot(r, cutoff, scanCache))
 		}
 		if s.beforeReverifyHook != nil {
 			s.beforeReverifyHook()
@@ -354,11 +356,13 @@ func (s *Service) Summarize(opts QueryOptions, allowedScopes ...project.Scope) (
 					sessions: map[string]struct{}{},
 				}
 			} else if !cur.Disabled {
+				claimedCount := 0
 				for _, fsr := range sr.files {
 					if claimedFiles[fsr.key] {
 						continue
 					}
 					claimedFiles[fsr.key] = true
+					claimedCount++
 					sr.summary.MalformedLines += fsr.malformedLines
 					sr.summary.Requests += fsr.requests
 					sr.summary.InputTokens += fsr.inputTokens
@@ -370,6 +374,7 @@ func (s *Service) Summarize(opts QueryOptions, allowedScopes ...project.Scope) (
 					}
 					sr.events = append(sr.events, fsr.events...)
 				}
+				sr.summary.FilesScanned = claimedCount
 			}
 
 			rep.Roots = append(rep.Roots, sr.summary)

@@ -164,8 +164,7 @@ func writeResponse(w io.Writer, resp Response) error {
 }
 
 func (s *Server) handleFrame(ctx context.Context, raw []byte) *Response {
-	var anyVal any
-	if err := decodeStrict(raw, &anyVal); err != nil {
+	if !json.Valid(raw) {
 		return &Response{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),

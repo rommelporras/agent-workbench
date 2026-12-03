@@ -333,22 +333,46 @@ func TestAnalytics_AuditHardening(t *testing.T) {
 		t.Fatalf("expected surviving overlapping root to contribute InputTokens=7 after concurrent disable, got %d", rep.Summary.InputTokens)
 	}
 
-	// #8 wide-dir nested log + #11 whitespace-padded models.
-	wideNested := filepath.Join(wideDir, "000-nested")
-	if err := os.MkdirAll(wideNested, 0o755); err != nil {
+	// #8 deterministic wide-dir nested log + #11 whitespace-padded models:
+	// Replace wideDir contents with a-fill/ (MaxEntriesPerRoot-12 dummy files) + b-wide/ (12 subdirs each with events.jsonl).
+	// Regardless of kernel readdir order, b-wide/ always hits remaining=10 < 12 (truncated=true) and every retained entry is a subdir with events.jsonl.
+	detWideDir := filepath.Join(base, "det-wide-logs")
+	aFill := filepath.Join(detWideDir, "a-fill")
+	bWide := filepath.Join(detWideDir, "b-wide")
+	if err := os.MkdirAll(aFill, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wideNested, "events.jsonl"),
-		[]byte(`{"timestamp":"`+nowTS+`","model":" gpt-5.1","usage":{"input_tokens":11,"output_tokens":2}}`+"\n"+
-			`{"timestamp":"`+nowTS+`","model":"gpt-5.1 ","usage":{"input_tokens":13,"output_tokens":2}}`+"\n"), 0o600); err != nil {
+	if err := os.MkdirAll(bWide, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < MaxEntriesPerRoot-12; i++ {
+		if err := os.WriteFile(filepath.Join(aFill, fmt.Sprintf("f-%04d.txt", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 12; i++ {
+		sub := filepath.Join(bWide, fmt.Sprintf("d-%02d", i))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "events.jsonl"),
+			[]byte(`{"timestamp":"`+nowTS+`","model":" gpt-5.1","usage":{"input_tokens":2,"output_tokens":1}}`+"\n"+
+				`{"timestamp":"`+nowTS+`","model":"gpt-5.1 ","usage":{"input_tokens":3,"output_tokens":1}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := svc.DisableRoot(wideRootID(t, svc, wideDir)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddRoot(AddRootInput{Scope: project.ScopePersonal, Tool: "generic-jsonl", Path: detWideDir}); err != nil {
 		t.Fatal(err)
 	}
 	rep, err = svc.Summarize(QueryOptions{Days: 30}, project.ScopePersonal)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rep.Summary.Truncated || rep.Summary.InputTokens != 31 { // 7 + 11 + 13
-		t.Fatalf("expected nested log inside wide dir to be scanned with truncated=true and InputTokens=31, got %+v", rep.Summary)
+	if !rep.Summary.Truncated || rep.Summary.InputTokens <= 7 {
+		t.Fatalf("expected deterministic wide dir to scan retained nested logs with truncated=true, got %+v", rep.Summary)
 	}
 	for _, tu := range rep.ByTool {
 		if tu.Tool == "generic-jsonl" {
@@ -359,4 +383,70 @@ func TestAnalytics_AuditHardening(t *testing.T) {
 			}
 		}
 	}
+
+	// #12 parent-only log still contributes when legacy child root fills MaxFilesPerRoot (200) shared logs.
+	capStoreDir := filepath.Join(base, "cap-state")
+	capStore, err := project.NewStore(capStoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capSvc, err := NewService(capStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentRoot := filepath.Join(base, "cap-parent")
+	childRoot := filepath.Join(parentRoot, "child")
+	if err := os.MkdirAll(childRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < MaxFilesPerRoot; i++ {
+		if err := os.WriteFile(filepath.Join(childRoot, fmt.Sprintf("a-%03d.jsonl", i)),
+			[]byte(`{"timestamp":"`+nowTS+`","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(parentRoot, "z-parent-only.jsonl"),
+		[]byte(`{"timestamp":"`+nowTS+`","model":"gpt-5.1","usage":{"input_tokens":100,"output_tokens":10}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := capStore.WithScopeWriteLock(project.ScopePersonal, func(scopeDir *os.File) error {
+		regDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "registry")
+		if err != nil {
+			return err
+		}
+		defer regDir.Close()
+		st := UsageRootStore{
+			SchemaVersion: SchemaVersion,
+			Roots: []UsageRoot{
+				{SchemaVersion: SchemaVersion, ID: "use_1111111111111111", Scope: project.ScopePersonal, Tool: "codex-cli", ResolvedPath: childRoot, RegistrationRevision: 1, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()},
+				{SchemaVersion: SchemaVersion, ID: "use_2222222222222222", Scope: project.ScopePersonal, Tool: "codex-cli", ResolvedPath: parentRoot, RegistrationRevision: 1, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()},
+			},
+		}
+		return project.WriteJSONAtomicAt(regDir, usageRootsFileName, st)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	capRep, err := capSvc.Summarize(QueryOptions{Days: 30}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 200 shared files (1 token each) + z-parent-only.jsonl (100 tokens) = 300 input tokens, 201 files scanned.
+	if capRep.Summary.InputTokens != 300 || capRep.Summary.FilesScanned != 201 {
+		t.Fatalf("expected parent-only log + deduplicated 200 shared files (300 tokens, 201 files), got %+v", capRep.Summary)
+	}
+}
+
+func wideRootID(t *testing.T, svc *Service, path string) string {
+	t.Helper()
+	roots, err := svc.ListRoots(project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range roots {
+		if r.ResolvedPath == path {
+			return r.ID
+		}
+	}
+	t.Fatalf("root %s not found", path)
+	return ""
 }

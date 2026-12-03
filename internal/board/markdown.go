@@ -400,7 +400,7 @@ func normalizeInlineText(s string, maxBytes int) string {
 		b.WriteRune(r)
 		prevSpace = false
 	}
-	out := strings.TrimSpace(b.String())
+	out := redaction.RedactText(strings.TrimSpace(b.String()))
 	if len(out) <= maxBytes {
 		return out
 	}

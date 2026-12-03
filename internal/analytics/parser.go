@@ -53,7 +53,14 @@ type fileKey struct {
 	ino uint64
 }
 
-func scanUsageRoot(root UsageRoot, cutoff time.Time) rootScanResult {
+type cachedFileScan struct {
+	fsr       fileScanResult
+	size      int64
+	mtimeNano int64
+	ctimeNano int64
+}
+
+func scanUsageRoot(root UsageRoot, cutoff time.Time, scanCache map[fileKey]cachedFileScan) rootScanResult {
 	res := rootScanResult{
 		summary: RootSummary{
 			RootID:     root.ID,
@@ -87,7 +94,7 @@ func scanUsageRoot(root UsageRoot, cutoff time.Time) rootScanResult {
 	var totalBytes int64
 	var visitedEntries int
 	seenInRoot := make(map[fileKey]bool)
-	walkDirFD(int(rootDir.Fd()), 0, cutoff, &totalBytes, &visitedEntries, seenInRoot, &res)
+	walkDirFD(int(rootDir.Fd()), 0, cutoff, &totalBytes, &visitedEntries, seenInRoot, scanCache, &res)
 	return res
 }
 
@@ -104,7 +111,7 @@ func classifyOpenErr(err error) string {
 	}
 }
 
-func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEntries *int, seenFiles map[fileKey]bool, res *rootScanResult) {
+func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEntries *int, seenFiles map[fileKey]bool, scanCache map[fileKey]cachedFileScan, res *rootScanResult) {
 	if depth > MaxWalkDepth || *visitedEntries >= MaxEntriesPerRoot || res.summary.FilesScanned >= MaxFilesPerRoot || *totalBytes >= MaxRootBytes {
 		res.summary.Truncated = true
 		return
@@ -163,7 +170,7 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEnt
 				res.summary.Truncated = true
 				continue
 			}
-			walkDirFD(childFD, depth+1, cutoff, totalBytes, visitedEntries, seenFiles, res)
+			walkDirFD(childFD, depth+1, cutoff, totalBytes, visitedEntries, seenFiles, scanCache, res)
 			_ = syscall.Close(childFD)
 		case syscall.S_IFREG:
 			ext := strings.ToLower(filepath.Ext(name))
@@ -171,8 +178,8 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEnt
 				_ = syscall.Close(childFD)
 				continue
 			}
+			fk := fileKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}
 			if seenFiles != nil {
-				fk := fileKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}
 				if seenFiles[fk] {
 					_ = syscall.Close(childFD)
 					continue
@@ -184,11 +191,28 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEnt
 				res.summary.FilesSkipped++
 				continue
 			}
+			mtimeNano := st.Mtim.Sec*1e9 + st.Mtim.Nsec
+			ctimeNano := st.Ctim.Sec*1e9 + st.Ctim.Nsec
+			if scanCache != nil {
+				if cached, ok := scanCache[fk]; ok && cached.size == st.Size && cached.mtimeNano == mtimeNano && cached.ctimeNano == ctimeNano {
+					_ = syscall.Close(childFD)
+					res.files = append(res.files, cached.fsr)
+					continue
+				}
+			}
 			cf := os.NewFile(uintptr(childFD), name)
-			fsr := scanUsageFile(cf, ext, st, cutoff, totalBytes, res)
+			fsr, complete := scanUsageFile(cf, ext, st, cutoff, totalBytes, res)
 			_ = cf.Close()
 			if fsr != nil {
 				res.files = append(res.files, *fsr)
+				if complete && scanCache != nil {
+					scanCache[fk] = cachedFileScan{
+						fsr:       *fsr,
+						size:      st.Size,
+						mtimeNano: mtimeNano,
+						ctimeNano: ctimeNano,
+					}
+				}
 			}
 		default:
 			_ = syscall.Close(childFD)
@@ -197,15 +221,15 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEnt
 	}
 }
 
-func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, totalBytes *int64, res *rootScanResult) *fileScanResult {
+func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, totalBytes *int64, res *rootScanResult) (*fileScanResult, bool) {
 	if *totalBytes+st.Size > MaxRootBytes && *totalBytes > 0 {
 		res.summary.Truncated = true
-		return nil
+		return nil, false
 	}
 	remaining := MaxRootBytes - *totalBytes
 	if remaining <= 0 {
 		res.summary.Truncated = true
-		return nil
+		return nil, false
 	}
 	limit := min(int64(MaxFileBytes), remaining)
 
@@ -218,12 +242,12 @@ func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, 
 		raw, err := io.ReadAll(io.LimitReader(f, limit+1))
 		if err != nil || int64(len(raw)) > limit {
 			res.summary.FilesSkipped++
-			return nil
+			return nil, false
 		}
 		*totalBytes += int64(len(raw))
 		res.summary.FilesScanned++
 		parseJSONDocument(raw, st, cutoff, fsr)
-		return fsr
+		return fsr, true
 	}
 
 	res.summary.FilesScanned++
@@ -233,7 +257,7 @@ func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, 
 		*totalBytes += int64(consumed)
 		if *totalBytes > MaxRootBytes {
 			res.summary.Truncated = true
-			return fsr
+			return fsr, false
 		}
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
@@ -249,15 +273,15 @@ func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, 
 					*totalBytes += int64(discarded)
 					if *totalBytes > MaxRootBytes {
 						res.summary.Truncated = true
-						return fsr
+						return fsr, false
 					}
 					if discardErr != nil && !errors.Is(discardErr, io.EOF) {
-						return fsr
+						return fsr, false
 					}
 				}
 				continue
 			}
-			return fsr
+			return fsr, errors.Is(err, io.EOF)
 		}
 	}
 }

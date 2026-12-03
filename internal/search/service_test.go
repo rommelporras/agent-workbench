@@ -533,8 +533,8 @@ func TestSearch_RedactsAllMetadataAndTruncatedChecklists(t *testing.T) {
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Long checklist item exceeding 512 bytes with secret near the truncation boundary.
-	longLine := "- [ ] " + strings.Repeat("x", 500) + " " + secretKey + "\n"
+	// Long checklist item exceeding 512 bytes with control-char-split secret near the truncation boundary.
+	longLine := "- [ ] " + strings.Repeat("x", 495) + " AK\x00IA" + "IOSFODNN7EXAMPLE\n"
 	if err := os.WriteFile(filepath.Join(repoDir, "TODO.md"), []byte(longLine), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -590,8 +590,40 @@ func TestSearch_RedactsAllMetadataAndTruncatedChecklists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(rawCache), secretKey) {
-		t.Fatal("search-index.json must not contain secret in any metadata or truncated field")
+	if strings.Contains(string(rawCache), secretKey) || strings.Contains(string(rawCache), "AKIA") {
+		t.Fatal("search-index.json must not contain secret or fragment in any metadata or truncated field")
+	}
+}
+
+func TestSearch_ChecklistEditAndRebindBetweenBuildAndPublishFiltersStaleDocs(t *testing.T) {
+	store, _, svc, _, pProj, _ := setupSearchFixture(t)
+	ctx := context.Background()
+	todoPath := filepath.Join(pProj.RepoPath, "TODO.md")
+	if err := os.WriteFile(todoPath, []byte("# Phase 3\n- [ ] UniquePreRebindItem\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reboundRepo := filepath.Join(filepath.Dir(pProj.RepoPath), "rebound-repo")
+	initTestRepo(t, reboundRepo)
+
+	svc.beforePublishHook = func() {
+		svc.beforePublishHook = nil
+		_ = os.WriteFile(todoPath, []byte("# Phase 3\n- [ ] EditedAfterBuild\n"), 0o644)
+		if _, err := store.RebindProject(project.RebindProjectInput{
+			ID:               pProj.ID,
+			NewRepoPath:      reboundRepo,
+			ExpectedRevision: pProj.RegistrationRevision,
+		}); err != nil {
+			t.Errorf("RebindProject: %v", err)
+		}
+	}
+
+	resp, err := svc.Search(ctx, QueryOptions{Query: "UniquePreRebindItem", Rebuild: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Hits) != 0 {
+		t.Fatalf("expected 0 hits from old registration after checklist edit + rebind, got %+v", resp.Hits)
 	}
 }
 
