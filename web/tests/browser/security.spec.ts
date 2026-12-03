@@ -879,6 +879,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     // Verify any script-like checklist text is rendered as escaped text, never executed.
     await input.fill("boardxss");
     await searchCard.getByRole("button", { name: "Search", exact: true }).click();
+    await expect(results).toContainText("boardxss");
     const xssFired = await page.evaluate(() => Boolean((window as unknown as { __boardxss?: unknown }).__boardxss));
     expect(xssFired).toBe(false);
 

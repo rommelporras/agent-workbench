@@ -88,6 +88,8 @@ export function SearchCard({ enabledScopes }: { enabledScopes: string[] }) {
 
   function handleScopeChange(nextScope: string) {
     setScope(nextScope);
+    setResult(null);
+    setError(null);
     if (submittedQuery) {
       void runSearch(submittedQuery, kind, nextScope);
     }
