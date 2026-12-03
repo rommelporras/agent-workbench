@@ -36,6 +36,7 @@ Private scope HTTP reads remain **disabled by default** (`--enable-personal-read
 | `agw validator <add\|list\|disable\|run>` | Manage allowlisted CLI validators (`trusted_repo_cli`, SHA-256 pinned) and attach observed test results |
 | `agw handoff <preview\|recover\|export>` | Generate/recover private handoffs, run full-artifact redaction scans, and export via CLI |
 | `agw board [--scope personal\|work] [--project <id>] [--drift] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists) |
+| `agw stats [<add-root\|list-roots\|disable-root>] [flags]` | Aggregate offline token/session usage from explicitly registered local log roots |
 | `agw version` | Print binary version and Go runtime metadata |
 
 For example, a checklist item such as “Update `docs/setup.md`” appears in `agw board --drift` when Git reports that exact path changed. Both open and completed items qualify. Select **Compare Git changes** in the board to see the same matches. An incomplete scan can omit matches.
@@ -59,4 +60,5 @@ make test-browser # Real-browser Playwright security & accessibility suite (comp
 - [Phase 1 Specification](docs/phase-1-spec.md)
 - [Phase 1.2 Validator Spec (Approved & Implemented)](docs/phase-1.2-validator-spec.md)
 - [Phase 2A Read-Only Multi-Repo Task Board Spec](docs/phase-2a-task-board-spec.md)
+- [Phase 2C Offline Usage & Quota Analytics Spec](docs/phase-2c-analytics-spec.md)
 - [Setup & Opt-In Boot Guide](docs/setup.md)

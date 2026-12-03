@@ -17,6 +17,7 @@ import { CheckpointNotesCard } from "./components/CheckpointNotesCard";
 import { ConfigStudioCard } from "./components/ConfigStudioCard";
 import { SafeMarkdownPreview } from "./components/SafeMarkdownPreview";
 import { TaskBoardCard } from "./components/TaskBoardCard";
+import { UsageStatsCard } from "./components/UsageStatsCard";
 import {
   fetchHandoffs,
   fetchHealth,
@@ -293,6 +294,7 @@ export default function App() {
           </div>
 
           {hasEnabledReads && <TaskBoardCard />}
+          {hasEnabledReads && <UsageStatsCard />}
           {hasEnabledReads && <CheckpointNotesCard />}
           {hasEnabledReads && <ConfigStudioCard />}
 

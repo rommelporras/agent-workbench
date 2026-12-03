@@ -435,3 +435,80 @@ export async function fetchBoard(scope?: string, drift = false, signal?: AbortSi
   });
   return readJSON<BoardResponse>(res, "Task board fetch");
 }
+
+export interface StatsSummary {
+  root_count: number;
+  active_root_count: number;
+  files_scanned: number;
+  files_skipped: number;
+  malformed_lines: number;
+  truncated: boolean;
+  sessions: number;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface ToolUsage {
+  tool: string;
+  models: string[];
+  sessions: number;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface DayUsage {
+  date: string;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface StatsRootSummary {
+  root_id: string;
+  scope: string;
+  tool: string;
+  label?: string;
+  disabled: boolean;
+  accessible: boolean;
+  warning?: string;
+  files_scanned: number;
+  files_skipped: number;
+  malformed_lines: number;
+  truncated: boolean;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface StatsResponse {
+  generated_at: string;
+  scopes: string[];
+  days: number;
+  summary: StatsSummary;
+  by_tool: ToolUsage[];
+  by_day: DayUsage[];
+  roots: StatsRootSummary[];
+}
+
+export async function fetchStats(scope?: string, days = 30, signal?: AbortSignal): Promise<StatsResponse> {
+  const params = new URLSearchParams();
+  if (scope) params.set("scope", scope);
+  params.set("days", String(days));
+  const res = await fetch(`/api/v1/stats?${params}`, {
+    method: "GET",
+    headers: { "X-AGW-Request": "1" },
+    cache: "no-store",
+    signal,
+  });
+  return readJSON<StatsResponse>(res, "Usage stats fetch");
+}

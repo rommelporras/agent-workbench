@@ -226,6 +226,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
       const headers = { "X-AGW-Request": "1" };
       const getProjects = await fetch("/api/v1/projects", { headers });
       const getBoard = await fetch("/api/v1/board", { headers });
+      const getStats = await fetch("/api/v1/stats", { headers });
       const getHandoffs = await fetch("/api/v1/handoffs", { headers });
       const getConfigs = await fetch("/api/v1/config-roots", { headers });
       const postExport = await fetch("/api/v1/handoffs/export", {
@@ -241,6 +242,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
       return {
         getProjects: getProjects.status,
         getBoard: getBoard.status,
+        getStats: getStats.status,
         getHandoffs: getHandoffs.status,
         getConfigs: getConfigs.status,
         postExport: postExport.status,
@@ -249,6 +251,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
     });
     expect(ceilingStatuses.getProjects).toBe(403);
     expect(ceilingStatuses.getBoard).toBe(403);
+    expect(ceilingStatuses.getStats).toBe(403);
     expect(ceilingStatuses.getHandoffs).toBe(403);
     expect(ceilingStatuses.getConfigs).toBe(403);
     expect([403, 404]).toContain(ceilingStatuses.postExport);
@@ -344,6 +347,33 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     execFileSync(
       binPath,
       ["config", "add", "--scope", "personal", "--tool", "kiro-cli", "--path", cfgDir, "--include-glob", "**", "--json"],
+      { env: cliEnv, encoding: "utf8" },
+    );
+
+    const todayISO = new Date().toISOString().slice(0, 10);
+    const pLogsDir = path.join(tmpRoot, "personal-usage-logs");
+    fs.mkdirSync(pLogsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pLogsDir, "usage.jsonl"),
+      `{"timestamp":"${todayISO}T08:00:00Z","session_id":"p-sess-1","model":"claude-sonnet-4","prompt":"SECRET_PROMPT_LEAK","usage":{"input_tokens":321,"output_tokens":123}}\n`,
+      "utf8",
+    );
+    execFileSync(
+      binPath,
+      ["stats", "add-root", "--scope", "personal", "--tool", "claude-code", "--path", pLogsDir, "--label", "p-usage", "--json"],
+      { env: cliEnv, encoding: "utf8" },
+    );
+
+    const wLogsDir = path.join(tmpRoot, "work-usage-logs");
+    fs.mkdirSync(wLogsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(wLogsDir, "work.jsonl"),
+      `{"timestamp":"${todayISO}T08:00:00Z","session_id":"w-sess-1","model":"hidden-work-model","usage":{"input_tokens":9999,"output_tokens":8888}}\n`,
+      "utf8",
+    );
+    execFileSync(
+      binPath,
+      ["stats", "add-root", "--scope", "work", "--tool", "codex-cli", "--path", wLogsDir, "--label", "hidden-work-usage", "--json"],
       { env: cliEnv, encoding: "utf8" },
     );
 
@@ -644,12 +674,13 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       const headers = { "X-AGW-Request": "1" };
       const proj = await fetch("/api/v1/projects?scope=work", { headers });
       const board = await fetch("/api/v1/board?scope=work", { headers });
+      const stats = await fetch("/api/v1/stats?scope=work", { headers });
       const cfgs = await fetch("/api/v1/config-roots?scope=work", { headers });
       const hofs = await fetch("/api/v1/handoffs?scope=work", { headers });
-      return { proj: proj.status, board: board.status, cfgs: cfgs.status, hofs: hofs.status };
+      return { proj: proj.status, board: board.status, stats: stats.status, cfgs: cfgs.status, hofs: hofs.status };
     });
-    expect(scopeStatuses).toEqual({ proj: 403, board: 403, cfgs: 403, hofs: 403 });
-    expect(expected403Count).toBeLessThanOrEqual(4);
+    expect(scopeStatuses).toEqual({ proj: 403, board: 403, stats: 403, cfgs: 403, hofs: 403 });
+    expect(expected403Count).toBeLessThanOrEqual(5);
 
     // Landmark, current-page navigation, and sequential heading hierarchy checks.
     await expect(page.locator("header")).toHaveCount(1);
@@ -765,6 +796,40 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     // Reset to All and verify zero overflow at desktop and split-screen viewports.
     await boardCard.getByRole("button", { name: "All", exact: true }).click();
+    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+      await page.setViewportSize(vp);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+      expect(overflow, `horizontal overflow at ${vp.width}`).toBe(false);
+    }
+
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
+  test("Phase 2C offline UsageStatsCard aggregates personal logs, toggles window, and isolates work scope", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+
+    const statsCard = page.getByTestId("usage-stats-card");
+    await expect(statsCard).toBeVisible();
+    await expect(statsCard).toContainText("1/1 roots active");
+    await expect(statsCard).toContainText("321 in / 123 out");
+    await expect(statsCard).toContainText("claude-code");
+    await expect(statsCard).not.toContainText("hidden-work-model");
+    await expect(statsCard).not.toContainText("hidden-work-usage");
+    await expect(statsCard).not.toContainText("SECRET_PROMPT_LEAK");
+
+    await statsCard.getByRole("button", { name: "7d", exact: true }).click();
+    await expect(statsCard.getByRole("button", { name: "7d", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(statsCard).toContainText("321 in / 123 out");
+
     for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
       await page.setViewportSize(vp);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
