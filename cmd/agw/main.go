@@ -75,7 +75,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — v0.2 (Phase 1 + Phase 1.2)")
+	fmt.Fprintln(w, "Agent Workbench (agw) — v0.2 (Phase 1 + Phase 1.2 + Phase 2A/2B)")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")

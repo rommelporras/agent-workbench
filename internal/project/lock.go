@@ -722,13 +722,22 @@ func OpenAbsDirChainNoFollow(absDir string) (*os.File, error) {
 		if seg == "" || seg == "." {
 			continue
 		}
-		nextFD, err := syscall.Openat(int(cur.Fd()), seg, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		nextFD, err := syscall.Openat(int(cur.Fd()), seg, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		_ = cur.Close()
 		if err != nil {
 			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
-				return nil, fmt.Errorf("%w: symlinked or non-directory component %q", ErrInsecurePermissions, seg)
+				return nil, fmt.Errorf("%w: symlinked or non-directory component %q: %w", ErrInsecurePermissions, seg, err)
 			}
 			return nil, err
+		}
+		var st syscall.Stat_t
+		if err := syscall.Fstat(nextFD, &st); err != nil {
+			_ = syscall.Close(nextFD)
+			return nil, err
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+			_ = syscall.Close(nextFD)
+			return nil, fmt.Errorf("%w: non-directory component %q: %w", ErrInsecurePermissions, seg, syscall.ENOTDIR)
 		}
 		cur = os.NewFile(uintptr(nextFD), seg)
 	}

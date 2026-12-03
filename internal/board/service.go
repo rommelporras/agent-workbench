@@ -47,6 +47,9 @@ type scopeData struct {
 // Build aggregates registered projects, tracked tasks, checkpoints, handoffs, and
 // allowlisted repository Markdown checklists across allowedScopes.
 func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ...project.Scope) (Board, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if opts.Drift {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, gitops.DefaultLimits().MaxElapsed)
@@ -67,6 +70,7 @@ func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ..
 		Projects:    []ProjectBoard{},
 	}
 	for _, sc := range selected {
+		var sd scopeData
 		err := s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
 			if !exists || scopeDir == nil {
 				return nil
@@ -75,7 +79,7 @@ func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ..
 			if err != nil {
 				return err
 			}
-			sd := scopeData{scope: sc}
+			sd = scopeData{scope: sc}
 			if projectFilter != "" {
 				var matched []project.Project
 				for _, p := range projs {
@@ -107,10 +111,52 @@ func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ..
 			sd.tasks = tasks
 			sd.checkpoints = chks
 			sd.handoffs = hofs
-			return out.appendScopeLocked(ctx, sd, opts.Drift)
+			return validateScopeClassifications(sd)
 		})
 		if err != nil {
 			return Board{}, mapBoardErr(err)
+		}
+		if len(sd.projects) == 0 {
+			continue
+		}
+
+		// Perform repo filesystem and optional offline Git reads outside the scope lock
+		// so slow repos or drift scans cannot starve concurrent scope writers.
+		built := buildScopeProjects(ctx, sd, opts.Drift)
+
+		// Re-verify project registrations under a brief read lock to fail closed on concurrent rebind/removal.
+		currentByID := make(map[string]project.Project, len(sd.projects))
+		err = s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
+			if !exists || scopeDir == nil {
+				return nil
+			}
+			projs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
+			if err != nil {
+				return err
+			}
+			for _, p := range projs {
+				currentByID[p.ID] = p
+			}
+			return nil
+		})
+		if err != nil {
+			return Board{}, mapBoardErr(err)
+		}
+		for i, p := range sd.projects {
+			pb := built[i]
+			cur, ok := currentByID[p.ID]
+			if !ok {
+				continue
+			}
+			if cur.RegistrationRevision != p.RegistrationRevision || cur.RepoPath != p.RepoPath || cur.GitCommonDir != p.GitCommonDir {
+				pb.RepoAccessible = false
+				pb.RepoWarning = "project_rebound"
+				pb.ChecklistDocs = []ChecklistDoc{}
+				if opts.Drift {
+					pb.DriftStatus = "incomplete"
+				}
+			}
+			out.appendProjectBoard(pb)
 		}
 	}
 
@@ -133,13 +179,28 @@ func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ..
 	return out, nil
 }
 
-// Keep the registration stable until all reads from its repository finish.
-func (out *Board) appendScopeLocked(ctx context.Context, sd scopeData, drift bool) error {
-	tasksByProject := make(map[string][]project.TaskMapping)
+func validateScopeClassifications(sd scopeData) error {
 	for _, t := range sd.tasks {
 		if t.Classification != "" && !validBoardClassification(sd.scope, t.Classification) {
 			return fmt.Errorf("%w: invalid task classification", project.ErrUnsupportedSchema)
 		}
+	}
+	for _, h := range sd.handoffs {
+		if !validBoardClassification(sd.scope, h.Classification) {
+			return fmt.Errorf("%w: invalid historical handoff classification", project.ErrUnsupportedSchema)
+		}
+	}
+	for _, p := range sd.projects {
+		if !validBoardClassification(p.Scope, p.DefaultClassification) {
+			return fmt.Errorf("%w: invalid default classification", project.ErrUnsupportedSchema)
+		}
+	}
+	return nil
+}
+
+func buildScopeProjects(ctx context.Context, sd scopeData, drift bool) []ProjectBoard {
+	tasksByProject := make(map[string][]project.TaskMapping)
+	for _, t := range sd.tasks {
 		tasksByProject[t.ProjectID] = append(tasksByProject[t.ProjectID], t)
 	}
 	chksByKey := make(map[string][]handoff.Checkpoint)
@@ -149,32 +210,29 @@ func (out *Board) appendScopeLocked(ctx context.Context, sd scopeData, drift boo
 	}
 	hofsByKey := make(map[string][]handoff.Handoff)
 	for _, h := range sd.handoffs {
-		if !validBoardClassification(sd.scope, h.Classification) {
-			return fmt.Errorf("%w: invalid historical handoff classification", project.ErrUnsupportedSchema)
-		}
 		key := h.ProjectID + "/" + h.TaskID
 		hofsByKey[key] = append(hofsByKey[key], h)
 	}
-
+	built := make([]ProjectBoard, 0, len(sd.projects))
 	for _, p := range sd.projects {
-		if !validBoardClassification(p.Scope, p.DefaultClassification) {
-			return fmt.Errorf("%w: invalid default classification", project.ErrUnsupportedSchema)
-		}
-		pb := buildProjectBoard(ctx, drift, p, tasksByProject[p.ID], chksByKey, hofsByKey)
-		out.Projects = append(out.Projects, pb)
-		out.Summary.ProjectCount++
-		out.Summary.TrackedTaskCount += len(pb.TrackedTasks)
-		for _, tt := range pb.TrackedTasks {
-			out.Summary.CheckpointCount += tt.CheckpointCount
-			out.Summary.HandoffCount += tt.HandoffCount
-		}
-		for _, doc := range pb.ChecklistDocs {
-			out.Summary.ChecklistOpen += doc.OpenCount
-			out.Summary.ChecklistDone += doc.DoneCount
-			out.Summary.ChecklistTotal += doc.TotalCount
-		}
+		built = append(built, buildProjectBoard(ctx, drift, p, tasksByProject[p.ID], chksByKey, hofsByKey))
 	}
-	return nil
+	return built
+}
+
+func (out *Board) appendProjectBoard(pb ProjectBoard) {
+	out.Projects = append(out.Projects, pb)
+	out.Summary.ProjectCount++
+	out.Summary.TrackedTaskCount += len(pb.TrackedTasks)
+	for _, tt := range pb.TrackedTasks {
+		out.Summary.CheckpointCount += tt.CheckpointCount
+		out.Summary.HandoffCount += tt.HandoffCount
+	}
+	for _, doc := range pb.ChecklistDocs {
+		out.Summary.ChecklistOpen += doc.OpenCount
+		out.Summary.ChecklistDone += doc.DoneCount
+		out.Summary.ChecklistTotal += doc.TotalCount
+	}
 }
 
 func buildProjectBoard(
@@ -326,7 +384,7 @@ func summarizeObservedTestStatus(chk handoff.Checkpoint) string {
 	}
 	evaluated := handoff.EvaluateObservedTestFreshness(
 		chk.ObservedTests,
-		chk.CaptureComplete,
+		chk.CaptureComplete && chk.RepoPath != "",
 		chk.ChangedDuringCapture,
 		chk.WorktreeFingerprint,
 		chk.GitState.UntrackedCount,

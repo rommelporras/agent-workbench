@@ -181,7 +181,7 @@ export default function App() {
           <header className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 pb-5">
             <div className="min-w-0">
               <h1 className="text-xl font-semibold tracking-tight">
-                Local Control Plane — {hasEnabledReads ? "Phase 1 (v0.2)" : "Milestone 0"}
+                Local Control Plane — {hasEnabledReads ? "Phase 2 (v0.2)" : "Milestone 0"}
               </h1>
               <p className="text-sm text-zinc-400 mt-0.5">
                 Foreground WSL2 baseline with browser-isolation &amp; single-port authority checks.
@@ -351,27 +351,27 @@ export default function App() {
           {/* Roadmap Strip */}
           <Card>
             <CardHeader>
-              <CardTitle>Phase 1 Delivery Roadmap</CardTitle>
+              <CardTitle>Delivery Roadmap</CardTitle>
               <CardDescription>Incremental milestones isolated until each security gate is verified.</CardDescription>
             </CardHeader>
             <CardContent>
               <div className="grid grid-cols-1 gap-3 md:grid-cols-3 text-sm">
                 <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
-                  <div className="font-medium text-emerald-300">M0 · Foundation (Verified)</div>
+                  <div className="font-medium text-emerald-300">M0–M4 · v0.1 Foundation &amp; Handoffs (Verified)</div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Go + embedded SPA, Host/Origin/Fetch-Metadata/CSP, CI &amp; browser tests.
+                    Go + embedded SPA, isolation gates, bounded Git fingerprint, redaction &amp; CLI export.
                   </p>
                 </div>
                 <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                  <div className="font-medium text-zinc-200">M1–M4 · v0.1 Handoffs (Verified)</div>
+                  <div className="font-medium text-zinc-200">M5–M8 &amp; Phase 1.2 · Config &amp; Validators (Verified)</div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    CLI registry, bounded Git fingerprint, checkpoints, redaction &amp; CLI export.
+                    Per-file ownership, allowlisted snapshots, CLI restore &amp; allowlisted validators.
                   </p>
                 </div>
                 <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                  <div className="font-medium text-zinc-200">M5–M8 · v0.2 Config Studio (Verified)</div>
+                  <div className="font-medium text-zinc-200">Phase 2A/2B · Task Board &amp; Drift (Verified)</div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Per-file ownership, allowlisted blob snapshots, CLI single-file restore &amp; hardening.
+                    Read-only multi-repo task board, FD-confined checklists &amp; opt-in Git drift detection.
                   </p>
                 </div>
               </div>

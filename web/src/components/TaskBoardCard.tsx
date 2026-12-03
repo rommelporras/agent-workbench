@@ -18,17 +18,22 @@ export function TaskBoardCard() {
   const [classification, setClassification] = useState("");
   const [checklistFilter, setChecklistFilter] = useState<ChecklistFilter>("all");
   const reqSeqRef = useRef<number>(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const loadBoard = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchBoard(undefined, drift);
+      const data = await fetchBoard(undefined, drift, controller.signal);
       if (seq !== reqSeqRef.current) return;
       setBoard(data);
     } catch (err) {
       if (seq !== reqSeqRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setBoard(null);
       setError(err instanceof Error ? err.message : "Failed to load task board");
     } finally {
@@ -42,6 +47,7 @@ export function TaskBoardCard() {
     void loadBoard();
     return () => {
       reqSeqRef.current += 1;
+      abortRef.current?.abort();
     };
   }, [loadBoard]);
 
@@ -69,18 +75,21 @@ export function TaskBoardCard() {
           );
         });
 
-        const checklistDocs = (defaultMatches ? proj.checklist_docs : []).map((doc) => {
-          const items = doc.items.filter((item) => {
-            if (checklistFilter === "open" && item.done) return false;
-            if (checklistFilter === "done" && !item.done) return false;
-            if (projMatches) return true;
-            return (
-              item.text.toLowerCase().includes(normalizedQuery) ||
-              (item.section ?? "").toLowerCase().includes(normalizedQuery)
-            );
-          });
-          return { ...doc, items };
-        });
+        const hasActiveFilter = checklistFilter !== "all" || normalizedQuery !== "";
+        const checklistDocs = (defaultMatches ? proj.checklist_docs : [])
+          .map((doc) => {
+            const items = doc.items.filter((item) => {
+              if (checklistFilter === "open" && item.done) return false;
+              if (checklistFilter === "done" && !item.done) return false;
+              if (projMatches) return true;
+              return (
+                item.text.toLowerCase().includes(normalizedQuery) ||
+                (item.section ?? "").toLowerCase().includes(normalizedQuery)
+              );
+            });
+            return { ...doc, items };
+          })
+          .filter((doc) => !hasActiveFilter || doc.items.length > 0 || doc.status !== "ok");
 
         const hasMatchingDoc = checklistDocs.some((d) => d.items.length > 0 || (projMatches && d.status !== "ok"));
         if (!(projMatches && defaultMatches) && trackedTasks.length === 0 && !hasMatchingDoc) {
@@ -118,7 +127,12 @@ export function TaskBoardCard() {
               </>
             )}
             <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={drift} onChange={(event) => setDrift(event.target.checked)} />
+              <input
+                type="checkbox"
+                checked={drift}
+                onChange={(event) => setDrift(event.target.checked)}
+                className="rounded border border-zinc-700 bg-zinc-950 text-emerald-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950"
+              />
               Compare Git changes
             </label>
             <Button variant="secondary" className="px-2.5 py-1 text-xs" onClick={() => void loadBoard()} disabled={loading}>
@@ -149,6 +163,7 @@ export function TaskBoardCard() {
                 type="button"
                 className="px-2.5 py-1 text-xs"
                 variant={checklistFilter === mode ? "default" : "secondary"}
+                aria-pressed={checklistFilter === mode}
                 onClick={() => setChecklistFilter(mode)}
               >
                 {mode === "all" ? "All" : mode === "open" ? "Open" : "Done"}
@@ -159,17 +174,17 @@ export function TaskBoardCard() {
 
         {board && (
           <div className="flex flex-wrap gap-2 text-sm">
-            <select aria-label="Board scope" value={scope} onChange={(e) => { setScope(e.target.value); setProjectID(""); }} className="rounded bg-zinc-900 p-1">
+            <select aria-label="Board scope" value={scope} onChange={(e) => { setScope(e.target.value); setProjectID(""); }} className="rounded border border-zinc-700 bg-zinc-900 p-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950">
               <option value="">All scopes</option>
               {board.scopes.map((sc) => <option key={sc} value={sc}>{sc}</option>)}
             </select>
-            <select aria-label="Board project" value={projectID} onChange={(e) => setProjectID(e.target.value)} className="max-w-full rounded bg-zinc-900 p-1">
+            <select aria-label="Board project" value={projectID} onChange={(e) => setProjectID(e.target.value)} className="max-w-full rounded border border-zinc-700 bg-zinc-900 p-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950">
               <option value="">All projects</option>
               {board.projects.filter((p) => !scope || p.scope === scope).map((p) => (
                 <option key={p.project_id} value={p.project_id}>{p.name}</option>
               ))}
             </select>
-            <select aria-label="Board classification" value={classification} onChange={(e) => setClassification(e.target.value)} className="rounded bg-zinc-900 p-1">
+            <select aria-label="Board classification" value={classification} onChange={(e) => setClassification(e.target.value)} className="rounded border border-zinc-700 bg-zinc-900 p-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950">
               <option value="">All classifications</option>
               {["personal", "general_development", "internal", "sensitive"].map((c) => <option key={c} value={c}>{c}</option>)}
             </select>

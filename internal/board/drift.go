@@ -2,6 +2,7 @@ package board
 
 import (
 	"io/fs"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -30,7 +31,7 @@ func changedReferences(line string, changed map[string]bool) []string {
 				continue
 			}
 			name := strings.TrimPrefix(line[:i], "./")
-			if width == 1 && fs.ValidPath(name) && strings.IndexFunc(name, unicode.IsControl) < 0 && changed[name] {
+			if width == 1 && fs.ValidPath(name) && strings.IndexFunc(name, unicode.IsControl) < 0 && changed[name] && !slices.Contains(matches, name) {
 				matches = append(matches, name)
 			}
 			line = line[end:]

@@ -403,3 +403,64 @@ func TestDriftUsesExactChecklistReferencesAndBoundedStatus(t *testing.T) {
 		t.Fatal("identity mismatch reported evidence")
 	}
 }
+
+func TestDriftDeduplicatesChangedPathsAndNilCtx(t *testing.T) {
+	root := t.TempDir()
+	initTestRepo(t, root)
+	if err := os.WriteFile(filepath.Join(root, "TODO.md"), []byte("- [ ] Sync `README.md` with `./README.md` and `README.md`\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("# updated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := project.NewStore(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hSvc, err := handoff.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bSvc, err := NewService(store, hSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "dedup-demo",
+		RepoPath:      root,
+		AllowedAgents: []string{"claude-code"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// nil context with Drift: true must not panic and must deduplicate changed_paths.
+	var nilCtx context.Context
+	b, err := bSvc.Build(nilCtx, QueryOptions{Drift: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Projects) != 1 || len(b.Projects[0].ChecklistDocs) != 1 || len(b.Projects[0].ChecklistDocs[0].Items) != 1 {
+		t.Fatalf("unexpected board result: %+v", b)
+	}
+	gotPaths := b.Projects[0].ChecklistDocs[0].Items[0].ChangedPaths
+	if !slices.Equal(gotPaths, []string{"README.md"}) {
+		t.Fatalf("expected deduplicated [README.md], got %v", gotPaths)
+	}
+
+	// Ancestor symlink reports repo_symlink_blocked.
+	parent := t.TempDir()
+	realBase := filepath.Join(parent, "real")
+	symBase := filepath.Join(parent, "sym")
+	if err := os.MkdirAll(filepath.Join(realBase, "repo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realBase, symBase); err != nil {
+		t.Fatal(err)
+	}
+	acc, warn, _, _ := inspectProjectMarkdownDocs(context.Background(), project.Project{RepoPath: filepath.Join(symBase, "repo")}, false)
+	if acc || warn != "repo_symlink_blocked" {
+		t.Fatalf("expected repo_symlink_blocked for ancestor symlink, got acc=%v warn=%q", acc, warn)
+	}
+}

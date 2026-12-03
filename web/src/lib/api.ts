@@ -422,7 +422,7 @@ export interface BoardResponse {
   projects: ProjectBoard[];
 }
 
-export async function fetchBoard(scope?: string, drift = false): Promise<BoardResponse> {
+export async function fetchBoard(scope?: string, drift = false, signal?: AbortSignal): Promise<BoardResponse> {
   const params = new URLSearchParams();
   if (scope) params.set("scope", scope);
   if (drift) params.set("drift", "1");
@@ -431,6 +431,7 @@ export async function fetchBoard(scope?: string, drift = false): Promise<BoardRe
     method: "GET",
     headers: { "X-AGW-Request": "1" },
     cache: "no-store",
+    signal,
   });
   return readJSON<BoardResponse>(res, "Task board fetch");
 }
