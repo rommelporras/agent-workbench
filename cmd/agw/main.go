@@ -1682,6 +1682,9 @@ func reorderSearchFlagArgs(args []string) []string {
 		}
 		positional = append(positional, arg)
 	}
+	if len(positional) > 0 && strings.HasPrefix(positional[0], "-") {
+		flags = append(flags, "--")
+	}
 	return append(flags, positional...)
 }
 

@@ -159,13 +159,29 @@ func TestGC_RejectsSymlinkAndFIFOFailClosed(t *testing.T) {
 	}
 	_ = os.Remove(symPath)
 
-	// FIFO in cache/ must fail closed without blocking or unlinking.
+	// FIFO in cache/ must fail closed without blocking or unlinking earlier valid candidates.
+	previewsDir := filepath.Join(stateDir, "personal", "restores", "previews")
+	if err := os.MkdirAll(previewsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(stateDir, "personal", "restores"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	expiredJSON, _ := json.Marshal(map[string]any{"expires_at": time.Now().UTC().Add(-1 * time.Hour)})
+	expiredPath := filepath.Join(previewsDir, "rst_0011223344556677.json")
+	if err := os.WriteFile(expiredPath, expiredJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	fifoPath := filepath.Join(cacheDir, "search-index.json")
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.Run(ctx, Options{Scope: project.ScopePersonal, Apply: true}); !errors.Is(err, project.ErrInsecurePermissions) {
 		t.Fatalf("expected ErrInsecurePermissions on FIFO, got %v", err)
+	}
+	if _, err := os.Stat(expiredPath); err != nil {
+		t.Fatalf("preflight failure must not partially unlink earlier candidates: %v", err)
 	}
 }
 

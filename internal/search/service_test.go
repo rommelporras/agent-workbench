@@ -355,3 +355,44 @@ func TestSearch_NeverIndexesHandoffBodyOrSecrets(t *testing.T) {
 		t.Fatalf("expected 0600 cache file, got %04o", st.Mode&0o7777)
 	}
 }
+
+func TestSearch_CacheInvalidatesOnCheckpointNotesAndChecklistEdits(t *testing.T) {
+	_, hSvc, svc, _, pProj, _ := setupSearchFixture(t)
+	ctx := context.Background()
+
+	// 1. Prime cache with initial data.
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha"}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Update checkpoint notes objective; ReadOnly search must see the new objective immediately.
+	chks, err := hSvc.ListCheckpoints(pProj.ID, project.ScopePersonal)
+	if err != nil || len(chks) == 0 {
+		t.Fatalf("ListCheckpoints: err=%v len=%d", err, len(chks))
+	}
+	updatedNotes := handoff.UnknownAdvisoryNotes()
+	updatedNotes.Objective = "Updated objective marker"
+	if _, err := hSvc.UpdateCheckpointNotes(handoff.UpdateNotesInput{
+		CheckpointID:          chks[0].ID,
+		ExpectedNotesRevision: chks[0].Notes.NotesRevision,
+		AdvisoryNotes:         updatedNotes,
+	}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := svc.Search(ctx, QueryOptions{Query: "Updated objective marker", ReadOnly: true}, project.ScopePersonal)
+	if err != nil || len(resp.Hits) != 1 {
+		t.Fatalf("expected cache invalidation after notes update, err=%v hits=%+v", err, resp.Hits)
+	}
+
+	// 3. Rebuild cache, then edit TODO.md; ReadOnly search must see the new checklist item immediately.
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha", Rebuild: true}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pProj.RepoPath, "TODO.md"), []byte("# Phase 3\n- [ ] Fresh checklist marker\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = svc.Search(ctx, QueryOptions{Query: "Fresh checklist marker", ReadOnly: true}, project.ScopePersonal)
+	if err != nil || len(resp.Hits) != 1 {
+		t.Fatalf("expected cache invalidation after TODO.md edit, err=%v hits=%+v", err, resp.Hits)
+	}
+}

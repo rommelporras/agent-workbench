@@ -28,6 +28,9 @@ export function SearchCard({ enabledScopes }: { enabledScopes: string[] }) {
   const runSearch = useCallback(async (q: string, selectedKind: SearchKind, selectedScope: string) => {
     const trimmed = q.trim();
     if (!trimmed) {
+      reqSeqRef.current += 1;
+      abortRef.current?.abort();
+      setLoading(false);
       setResult(null);
       setError(null);
       return;
@@ -100,7 +103,9 @@ export function SearchCard({ enabledScopes }: { enabledScopes: string[] }) {
           </CardTitle>
           {result && (
             <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-              {result.total_matches} matches
+              {result.truncated
+                ? `${result.hits.length} of ${result.total_matches} matches`
+                : `${result.total_matches} matches`}
             </Badge>
           )}
         </div>

@@ -59,13 +59,23 @@ type Document struct {
 	SearchText     string          `json:"search_text"`
 }
 
+// FileStamp records the observed size and mtime of an allowlisted checklist file for cache invalidation.
+type FileStamp struct {
+	ProjectID string `json:"project_id"`
+	RelPath   string `json:"rel_path"`
+	Exists    bool   `json:"exists"`
+	Size      int64  `json:"size,omitempty"`
+	MtimeNano int64  `json:"mtime_nano,omitempty"`
+}
+
 // ScopeIndex is the disposable per-scope cache envelope stored at <scope>/cache/search-index.json.
 type ScopeIndex struct {
-	SchemaVersion  int           `json:"schema_version"`
-	Scope          project.Scope `json:"scope"`
-	BuiltAt        time.Time     `json:"built_at"`
-	RegistryDigest string        `json:"registry_digest"`
-	Documents      []Document    `json:"documents"`
+	SchemaVersion   int           `json:"schema_version"`
+	Scope           project.Scope `json:"scope"`
+	BuiltAt         time.Time     `json:"built_at"`
+	RegistryDigest  string        `json:"registry_digest"`
+	ChecklistStamps []FileStamp   `json:"checklist_stamps,omitempty"`
+	Documents       []Document    `json:"documents"`
 }
 
 // Hit is one ranked search result returned by Search.

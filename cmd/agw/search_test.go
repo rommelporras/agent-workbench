@@ -57,6 +57,11 @@ func TestCLISearchCommand(t *testing.T) {
 		t.Fatalf("unexpected search text output:\n%s", out)
 	}
 
+	// End-of-flags "--" preserves leading dash in query.
+	if code, _, errOut := runCLI("search", "--scope", "personal", "--", "-dash-query"); code != 0 {
+		t.Fatalf("expected exit 0 for -- -dash-query, got %d (%s)", code, errOut)
+	}
+
 	// Missing query exits 2.
 	if code, _, _ := runCLI("search", "--scope", "personal"); code != 2 {
 		t.Fatalf("expected exit 2 for missing query, got %d", code)

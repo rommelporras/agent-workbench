@@ -129,7 +129,8 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 	var (
 		scopeExists bool
 		digest      string
-		cachedDocs  []Document
+		projsSnap   []project.Project
+		cachedIdx   ScopeIndex
 		cacheHit    bool
 	)
 
@@ -150,10 +151,11 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 		if err != nil {
 			return err
 		}
-		digest = computeRegistryDigest(sc, projs, roots, tasks)
+		projsSnap = projs
+		digest = computeRegistryDigest(scopeDir, sc, projs, roots, tasks)
 		if !rebuild {
 			if idx, ok := readCacheIndexAt(scopeDir, sc, digest); ok {
-				cachedDocs = idx.Documents
+				cachedIdx = idx
 				cacheHit = true
 			}
 		}
@@ -165,11 +167,11 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 	if !scopeExists {
 		return nil, nil
 	}
-	if cacheHit {
-		return cachedDocs, nil
+	if cacheHit && verifyChecklistStamps(projsSnap, cachedIdx.ChecklistStamps) {
+		return cachedIdx.Documents, nil
 	}
 
-	docs, projRevs, rootRevs, err := s.buildScopeDocumentsOutOfLock(ctx, sc)
+	docs, projRevs, rootRevs, stamps, err := s.buildScopeDocumentsOutOfLock(ctx, sc)
 	if err != nil {
 		return nil, err
 	}
@@ -178,6 +180,7 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 	}
 
 	// Re-verify registrations under the scope write lock before persisting the disposable cache.
+	// Never stamp out-of-lock documents with a post-mutation digest if the registry changed concurrently.
 	_ = s.store.WithScopeWriteLock(sc, func(scopeDir *os.File) error {
 		projs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
 		if err != nil {
@@ -204,6 +207,11 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 		filtered := filterVerifiedDocuments(docs, projRevs, rootRevs, currentProjRevs, currentRootRevs)
 		docs = filtered
 
+		currentDigest := computeRegistryDigest(scopeDir, sc, projs, roots, tasks)
+		if currentDigest != digest || len(currentProjRevs) != len(projRevs) || len(currentRootRevs) != len(rootRevs) {
+			return nil
+		}
+
 		cacheDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), cacheDirName)
 		if err != nil {
 			// Cache persistence is best-effort and fail-safe; do not fail search queries.
@@ -212,11 +220,12 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 		defer cacheDir.Close()
 
 		idx := ScopeIndex{
-			SchemaVersion:  SchemaVersion,
-			Scope:          sc,
-			BuiltAt:        s.now().UTC(),
-			RegistryDigest: computeRegistryDigest(sc, projs, roots, tasks),
-			Documents:      filtered,
+			SchemaVersion:   SchemaVersion,
+			Scope:           sc,
+			BuiltAt:         s.now().UTC(),
+			RegistryDigest:  currentDigest,
+			ChecklistStamps: stamps,
+			Documents:       filtered,
 		}
 		_ = project.WriteJSONAtomicAt(cacheDir, searchIndexFile, idx)
 		return nil
@@ -225,14 +234,18 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 	return docs, nil
 }
 
-func (s *Service) buildScopeDocumentsOutOfLock(ctx context.Context, sc project.Scope) ([]Document, map[string]int, map[string]int, error) {
+func (s *Service) buildScopeDocumentsOutOfLock(ctx context.Context, sc project.Scope) ([]Document, map[string]int, map[string]int, []FileStamp, error) {
 	b, err := s.board.Build(ctx, board.QueryOptions{Drift: false}, sc)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
+	}
+	projs, err := s.store.ListProjects(sc)
+	if err != nil {
+		return nil, nil, nil, nil, err
 	}
 	roots, err := s.store.ListConfigRoots(sc)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	projRevs := make(map[string]int, len(b.Projects))
@@ -263,7 +276,8 @@ func (s *Service) buildScopeDocumentsOutOfLock(ctx context.Context, sc project.S
 		docs = append(docs, buildConfigDoc(r))
 	}
 
-	return docs, projRevs, rootRevs, nil
+	stamps := collectChecklistStamps(projs)
+	return docs, projRevs, rootRevs, stamps, nil
 }
 
 func filterVerifiedDocuments(
@@ -442,7 +456,7 @@ func readCacheIndexAt(scopeDir *os.File, expectedScope project.Scope, expectedDi
 	return idx, true
 }
 
-func computeRegistryDigest(sc project.Scope, projs []project.Project, roots []project.ConfigRoot, tasks []project.TaskMapping) string {
+func computeRegistryDigest(scopeDir *os.File, sc project.Scope, projs []project.Project, roots []project.ConfigRoot, tasks []project.TaskMapping) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "scope=%s\n", sc)
 
@@ -462,9 +476,105 @@ func computeRegistryDigest(sc project.Scope, projs []project.Project, roots []pr
 	sort.Slice(sortedTasks, func(i, j int) bool { return sortedTasks[i].TaskID < sortedTasks[j].TaskID })
 	for _, t := range sortedTasks {
 		_, _ = fmt.Fprintf(h, "t:%s:%s:%s\n", t.TaskID, t.ProjectID, t.Classification)
+		if scopeDir == nil {
+			continue
+		}
+		taskDir, exists, err := project.OpenTaskDirAtReadOnly(scopeDir, "checkpoints", t.ProjectID, t.TaskID)
+		if err != nil || !exists || taskDir == nil {
+			continue
+		}
+		entries, rErr := taskDir.ReadDir(-1)
+		if rErr == nil {
+			names := make([]string, 0, len(entries))
+			for _, ent := range entries {
+				if strings.HasPrefix(ent.Name(), "chk_") && strings.HasSuffix(ent.Name(), ".json") {
+					names = append(names, ent.Name())
+				}
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				var st syscall.Stat_t
+				fd, oErr := syscall.Openat(int(taskDir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+				if oErr == nil {
+					if syscall.Fstat(fd, &st) == nil {
+						_, _ = fmt.Fprintf(h, "c:%s:%s:%d:%d:%d\n", t.TaskID, name, st.Size, st.Mtim.Sec, st.Mtim.Nsec)
+					}
+					_ = syscall.Close(fd)
+				}
+			}
+		}
+		_ = taskDir.Close()
 	}
 
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func collectChecklistStamps(projs []project.Project) []FileStamp {
+	sortedProjs := append([]project.Project(nil), projs...)
+	sort.Slice(sortedProjs, func(i, j int) bool { return sortedProjs[i].ID < sortedProjs[j].ID })
+	stamps := make([]FileStamp, 0, len(sortedProjs)*len(board.AllowlistedMarkdownDocs))
+	for _, p := range sortedProjs {
+		repoDir, err := project.OpenAbsDirChainNoFollow(p.RepoPath)
+		if err != nil {
+			for _, rel := range board.AllowlistedMarkdownDocs {
+				stamps = append(stamps, FileStamp{ProjectID: p.ID, RelPath: rel, Exists: false})
+			}
+			continue
+		}
+		for _, rel := range board.AllowlistedMarkdownDocs {
+			stamps = append(stamps, statRepoRelNoFollow(repoDir, p.ID, rel))
+		}
+		_ = repoDir.Close()
+	}
+	return stamps
+}
+
+func verifyChecklistStamps(projs []project.Project, cached []FileStamp) bool {
+	current := collectChecklistStamps(projs)
+	if len(current) != len(cached) {
+		return false
+	}
+	for i := range current {
+		if current[i] != cached[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func statRepoRelNoFollow(repoDir *os.File, projectID, relPath string) FileStamp {
+	stamp := FileStamp{ProjectID: projectID, RelPath: relPath, Exists: false}
+	parts := strings.Split(relPath, "/")
+	curFD := int(repoDir.Fd())
+	var openedDirs []*os.File
+	defer func() {
+		for i := len(openedDirs) - 1; i >= 0; i-- {
+			_ = openedDirs[i].Close()
+		}
+	}()
+	for _, dirSeg := range parts[:len(parts)-1] {
+		fd, err := syscall.Openat(curFD, dirSeg, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return stamp
+		}
+		f := os.NewFile(uintptr(fd), dirSeg)
+		openedDirs = append(openedDirs, f)
+		curFD = int(f.Fd())
+	}
+	fileName := parts[len(parts)-1]
+	fd, err := syscall.Openat(curFD, fileName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return stamp
+	}
+	defer syscall.Close(fd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return stamp
+	}
+	stamp.Exists = true
+	stamp.Size = st.Size
+	stamp.MtimeNano = st.Mtim.Sec*1e9 + st.Mtim.Nsec
+	return stamp
 }
 
 func rankDocuments(docs []Document, query, kindFilter string) []Hit {

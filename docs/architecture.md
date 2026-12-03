@@ -97,6 +97,8 @@ Personal and Work data are **physically partitioned** on disk so Work state can 
     ├── handoffs/<project-id>/<task-id>/
     ├── redactions/
     ├── exports/<project-id>/<task-id>/
+    ├── cache/
+    │   └── search-index.json
     ├── restores/
     │   ├── .exec.lock
     │   └── previews/
@@ -272,6 +274,8 @@ agent-workbench/
 │   ├── board/          # Phase 2A/2B: read-only multi-repo task board & opt-in Git drift
 │   ├── analytics/      # Phase 2C: offline usage/quota rollup over allowlisted log roots
 │   ├── mcp/            # Phase 2D: single-scope-pinned read-only stdio JSON-RPC 2.0 MCP server
+│   ├── search/         # Phase 3A: stdlib disposable per-scope search cache (<scope>/cache/search-index.json)
+│   ├── gc/             # Phase 3B: CLI-only dry-run-default retention cleanup & configs.git pruning
 │   ├── security/       # Milestone 0+: Host/Origin/Fetch-Metadata/CSP & RouteSpec matching
 │   └── server/         # Milestone 0+: net/http limits, single route table, embedded SPA
 ├── deploy/
@@ -287,6 +291,7 @@ agent-workbench/
 │   ├── phase-2a-task-board-spec.md
 │   ├── phase-2c-analytics-spec.md
 │   ├── phase-2d-mcp-spec.md
+│   ├── phase-3-spec.md
 │   └── setup.md        # Milestone 0: foreground baseline + opt-in boot qualification guide
 ├── tests/
 │   └── security/
