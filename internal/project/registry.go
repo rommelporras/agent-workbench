@@ -97,6 +97,31 @@ func (s *Store) WithScopeReadLock(scope Scope, fn func(scopeDir *os.File, exists
 	return fn(lk.scopeDir, true)
 }
 
+// WithBothScopesWriteLock acquires exclusive write locks in canonical order (personal -> work)
+// and invokes fn with both validated scope directory fds.
+func (s *Store) WithBothScopesWriteLock(fn func(scopeDirs map[Scope]*os.File) error) error {
+	locks, unlock, err := lockBothScopes(s.stateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	dirs := map[Scope]*os.File{
+		ScopePersonal: locks[ScopePersonal].scopeDir,
+		ScopeWork:     locks[ScopeWork].scopeDir,
+	}
+	return fn(dirs)
+}
+
+// CheckStateNotInsidePaths verifies none of paths overlaps the Workbench state directory.
+func (s *Store) CheckStateNotInsidePaths(paths ...string) error {
+	return s.checkStateNotInsidePaths(paths...)
+}
+
+// PathsOverlap reports whether a and b are equal or one is nested inside the other.
+func PathsOverlap(a, b string) bool {
+	return pathsOverlap(a, b)
+}
+
 // ResolveGitRepo resolves a candidate repository root using constrained, offline Git flags.
 func ResolveGitRepo(path string) (GitResolution, error) {
 	if strings.TrimSpace(path) == "" {

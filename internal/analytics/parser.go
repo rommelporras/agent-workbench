@@ -1,0 +1,425 @@
+package analytics
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/agent-workbench/agent-workbench/internal/project"
+)
+
+type parsedUsageEvent struct {
+	day        string
+	model      string
+	sessionKey string
+	input      int64
+	output     int64
+	cacheRead  int64
+	cacheWrite int64
+}
+
+type rootScanResult struct {
+	summary  RootSummary
+	events   []parsedUsageEvent
+	sessions map[string]struct{}
+}
+
+func scanUsageRoot(root UsageRoot, cutoff time.Time) rootScanResult {
+	res := rootScanResult{
+		summary: RootSummary{
+			RootID:     root.ID,
+			Scope:      root.Scope,
+			Tool:       root.Tool,
+			Label:      root.Label,
+			Disabled:   root.Disabled,
+			Accessible: !root.Disabled,
+		},
+		sessions: make(map[string]struct{}),
+	}
+	if root.Disabled {
+		return res
+	}
+
+	rootDir, err := project.OpenAbsDirChainNoFollow(root.ResolvedPath)
+	if err != nil {
+		res.summary.Accessible = false
+		res.summary.Warning = classifyOpenErr(err)
+		return res
+	}
+	defer rootDir.Close()
+
+	var rootSt syscall.Stat_t
+	if err := syscall.Fstat(int(rootDir.Fd()), &rootSt); err != nil || rootSt.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		res.summary.Accessible = false
+		res.summary.Warning = "root_inaccessible"
+		return res
+	}
+
+	var totalBytes int64
+	walkDirFD(int(rootDir.Fd()), 0, cutoff, &totalBytes, &res)
+	return res
+}
+
+func classifyOpenErr(err error) string {
+	switch {
+	case errors.Is(err, syscall.ELOOP):
+		return "root_symlink_blocked"
+	case errors.Is(err, syscall.ENOENT):
+		return "root_missing"
+	case errors.Is(err, project.ErrInsecurePermissions), errors.Is(err, syscall.ENOTDIR):
+		return "root_not_directory"
+	default:
+		return "root_inaccessible"
+	}
+}
+
+func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, res *rootScanResult) {
+	if depth > MaxWalkDepth || res.summary.Truncated {
+		res.summary.Truncated = true
+		return
+	}
+
+	dupFD, err := syscall.Dup(dirFD)
+	if err != nil {
+		res.summary.FilesSkipped++
+		return
+	}
+	syscall.CloseOnExec(dupFD)
+	f := os.NewFile(uintptr(dupFD), "dir")
+	defer f.Close()
+
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		res.summary.FilesSkipped++
+		return
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		if name == "." || name == ".." {
+			continue
+		}
+		if res.summary.FilesScanned >= MaxFilesPerRoot || *totalBytes >= MaxRootBytes {
+			res.summary.Truncated = true
+			return
+		}
+
+		childFD, err := syscall.Openat(dirFD, name, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			res.summary.FilesSkipped++
+			continue
+		}
+		var st syscall.Stat_t
+		if err := syscall.Fstat(childFD, &st); err != nil {
+			_ = syscall.Close(childFD)
+			res.summary.FilesSkipped++
+			continue
+		}
+
+		switch st.Mode & syscall.S_IFMT {
+		case syscall.S_IFDIR:
+			if depth+1 > MaxWalkDepth {
+				_ = syscall.Close(childFD)
+				res.summary.Truncated = true
+				continue
+			}
+			walkDirFD(childFD, depth+1, cutoff, totalBytes, res)
+			_ = syscall.Close(childFD)
+		case syscall.S_IFREG:
+			ext := strings.ToLower(filepath.Ext(name))
+			if ext != ".jsonl" && ext != ".json" {
+				_ = syscall.Close(childFD)
+				continue
+			}
+			if st.Size > MaxFileBytes {
+				_ = syscall.Close(childFD)
+				res.summary.FilesSkipped++
+				continue
+			}
+			cf := os.NewFile(uintptr(childFD), name)
+			scanUsageFile(cf, ext, st, cutoff, totalBytes, res)
+			_ = cf.Close()
+		default:
+			_ = syscall.Close(childFD)
+			res.summary.FilesSkipped++
+		}
+	}
+}
+
+func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, totalBytes *int64, res *rootScanResult) {
+	if *totalBytes+st.Size > MaxRootBytes && *totalBytes > 0 {
+		res.summary.Truncated = true
+		return
+	}
+	remaining := MaxRootBytes - *totalBytes
+	if remaining <= 0 {
+		res.summary.Truncated = true
+		return
+	}
+	limit := min(int64(MaxFileBytes), remaining)
+
+	if ext == ".json" {
+		raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil || int64(len(raw)) > limit {
+			res.summary.FilesSkipped++
+			return
+		}
+		*totalBytes += int64(len(raw))
+		res.summary.FilesScanned++
+		parseJSONDocument(raw, st, cutoff, res)
+		return
+	}
+
+	res.summary.FilesScanned++
+	reader := bufio.NewReaderSize(io.LimitReader(f, limit+1), 64*1024)
+	for {
+		line, err := readBoundedLine(reader, MaxLineBytes)
+		if len(line) > 0 {
+			*totalBytes += int64(len(line))
+			if *totalBytes > MaxRootBytes {
+				res.summary.Truncated = true
+				return
+			}
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				parseUsageRecord(trimmed, st, cutoff, res)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, errLineTooLong) {
+				res.summary.MalformedLines++
+				if discardErr := discardUntilNewline(reader); discardErr != nil && !errors.Is(discardErr, io.EOF) {
+					return
+				}
+				continue
+			}
+			return
+		}
+	}
+}
+
+var errLineTooLong = errors.New("line exceeds max bytes")
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		buf = append(buf, frag...)
+		if len(buf) > maxBytes {
+			return nil, errLineTooLong
+		}
+		if err == nil || !errors.Is(err, bufio.ErrBufferFull) {
+			return buf, err
+		}
+	}
+}
+
+func discardUntilNewline(r *bufio.Reader) error {
+	for {
+		_, err := r.ReadSlice('\n')
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return err
+		}
+	}
+}
+
+func parseJSONDocument(raw []byte, st syscall.Stat_t, cutoff time.Time, res *rootScanResult) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			res.summary.MalformedLines++
+			return
+		}
+		for _, item := range items {
+			parseUsageRecord(item, st, cutoff, res)
+		}
+		return
+	}
+	parseUsageRecord(trimmed, st, cutoff, res)
+}
+
+func parseUsageRecord(raw []byte, st syscall.Stat_t, cutoff time.Time, res *rootScanResult) {
+	var obj map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil {
+		res.summary.MalformedLines++
+		return
+	}
+
+	usageMap := extractUsageMap(obj)
+	if usageMap == nil {
+		return
+	}
+
+	inTok := readTokenField(usageMap, "input_tokens", "prompt_tokens", "input")
+	outTok := readTokenField(usageMap, "output_tokens", "completion_tokens", "output")
+	cacheRead := readTokenField(usageMap, "cache_read_input_tokens", "cached_tokens", "cache_read_tokens", "cache_read")
+	cacheWrite := readTokenField(usageMap, "cache_creation_input_tokens", "cache_write_tokens", "cache_write")
+	if inTok == 0 && outTok == 0 && cacheRead == 0 && cacheWrite == 0 {
+		return
+	}
+
+	ts := extractTimestamp(obj, st)
+	if ts.Before(cutoff) {
+		return
+	}
+
+	day := ts.UTC().Format("2006-01-02")
+	model := sanitizeModel(extractString(obj, "model"))
+	if model == "unknown" {
+		if msg, ok := obj["message"].(map[string]any); ok {
+			model = sanitizeModel(extractString(msg, "model"))
+		}
+	}
+
+	sessRaw := extractString(obj, "session_id", "sessionId", "conversation_id", "thread_id")
+	var sessKey string
+	if sessRaw != "" {
+		sum := sha256.Sum256([]byte(sessRaw))
+		sessKey = hex.EncodeToString(sum[:8])
+		res.sessions[sessKey] = struct{}{}
+	}
+
+	res.summary.Requests++
+	res.summary.InputTokens += inTok
+	res.summary.OutputTokens += outTok
+	res.summary.CacheReadTokens += cacheRead
+	res.summary.CacheWriteTokens += cacheWrite
+	res.events = append(res.events, parsedUsageEvent{
+		day:        day,
+		model:      model,
+		sessionKey: sessKey,
+		input:      inTok,
+		output:     outTok,
+		cacheRead:  cacheRead,
+		cacheWrite: cacheWrite,
+	})
+}
+
+func extractUsageMap(obj map[string]any) map[string]any {
+	for _, key := range []string{"usage", "token_usage", "metrics"} {
+		if sub, ok := obj[key].(map[string]any); ok {
+			return sub
+		}
+	}
+	if msg, ok := obj["message"].(map[string]any); ok {
+		if sub, ok := msg["usage"].(map[string]any); ok {
+			return sub
+		}
+	}
+	for _, k := range []string{"input_tokens", "prompt_tokens", "output_tokens", "completion_tokens"} {
+		if _, ok := obj[k]; ok {
+			return obj
+		}
+	}
+	return nil
+}
+
+func readTokenField(m map[string]any, keys ...string) int64 {
+	for _, k := range keys {
+		val, ok := m[k]
+		if !ok || val == nil {
+			continue
+		}
+		switch v := val.(type) {
+		case json.Number:
+			if n, err := v.Int64(); err == nil && n > 0 {
+				return n
+			}
+			if f, err := v.Float64(); err == nil && f > 0 {
+				return int64(f)
+			}
+		case float64:
+			if v > 0 {
+				return int64(v)
+			}
+		case int64:
+			if v > 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func extractTimestamp(obj map[string]any, st syscall.Stat_t) time.Time {
+	for _, key := range []string{"timestamp", "created_at", "ts", "time"} {
+		val, ok := obj[key]
+		if !ok || val == nil {
+			continue
+		}
+		switch v := val.(type) {
+		case string:
+			for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02"} {
+				if t, err := time.Parse(layout, strings.TrimSpace(v)); err == nil {
+					return t.UTC()
+				}
+			}
+		case json.Number:
+			if sec, err := v.Int64(); err == nil && sec > 0 {
+				if sec > 1_000_000_000_000 {
+					return time.UnixMilli(sec).UTC()
+				}
+				return time.Unix(sec, 0).UTC()
+			}
+		}
+	}
+	return time.Unix(st.Mtim.Sec, st.Mtim.Nsec).UTC()
+}
+
+func extractString(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := obj[k].(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func sanitizeModel(raw string) string {
+	if raw == "" {
+		return "unknown"
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw) && b.Len() < 64; i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == ':' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
