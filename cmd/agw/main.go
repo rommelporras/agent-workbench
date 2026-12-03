@@ -24,6 +24,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/executil"
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
+	"github.com/agent-workbench/agent-workbench/internal/mcp"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/redaction"
 	"github.com/agent-workbench/agent-workbench/internal/security"
@@ -62,6 +63,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runBoard(args[1:], stdout, stderr)
 	case "stats":
 		return runStats(args[1:], stdout, stderr)
+	case "mcp":
+		return runMCP(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "agw %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -78,7 +81,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Agent Workbench (agw) — v0.2 (Phase 1 + Phase 1.2 + Phase 2A/2B)")
+	fmt.Fprintln(w, "Agent Workbench (agw) — v0.2 (Phase 1 + Phase 1.2 + Phase 2A–2D)")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
 	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
@@ -88,6 +91,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
 	fmt.Fprintln(w, "  agw board [--scope personal|work] [--project <id>] [--drift] [--json]")
 	fmt.Fprintln(w, "  agw stats [<add-root|list-roots|disable-root>] [flags]")
+	fmt.Fprintln(w, "  agw mcp serve --scope <personal|work>")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
 	fmt.Fprintln(w, "  agw version")
 }
@@ -1778,5 +1782,56 @@ func runStatsDisableRoot(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	fmt.Fprintf(stdout, "disabled %s (rev=%d)\n", root.ID, root.RegistrationRevision)
+	return 0
+}
+
+func runMCP(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: agw mcp serve --scope <personal|work>")
+		return 2
+	}
+	switch args[0] {
+	case "serve":
+		return runMCPServe(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown mcp subcommand %q\n", args[0])
+		return 2
+	}
+}
+
+func runMCPServe(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("mcp serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "required pinned scope (personal|work)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	sc := project.Scope(strings.TrimSpace(*scopeStr))
+	if !project.ValidScope(sc) {
+		fmt.Fprintf(stderr, "error: --scope is required and must be personal or work\n")
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	srv, err := mcp.NewServer(sc, version, store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := srv.Serve(sigCtx, os.Stdin, stdout); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
 	return 0
 }

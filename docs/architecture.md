@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Architecture
 
-> **Status:** Architecture — **Implemented (`Phase 1` `v0.2` + `Phase 1.2` + `Phase 2A/2B` Task Board & Drift + `Phase 2C` Offline Usage Analytics)**.
+> **Status:** Architecture — **Implemented (`Phase 1` `v0.2` + `Phase 1.2` + `Phase 2A/2B` Task Board & Drift + `Phase 2C` Offline Usage Analytics + `Phase 2D` Read-Only Local MCP)**.
 
 ## 1. Product Thesis & Non-Goals
 
@@ -267,6 +267,7 @@ agent-workbench/
 │   ├── validators/     # Phase 1.2: CLI-only allowlisted validator runner & freshness binding
 │   ├── board/          # Phase 2A/2B: read-only multi-repo task board & opt-in Git drift
 │   ├── analytics/      # Phase 2C: offline usage/quota rollup over allowlisted log roots
+│   ├── mcp/            # Phase 2D: single-scope-pinned read-only stdio JSON-RPC 2.0 MCP server
 │   ├── security/       # Milestone 0+: Host/Origin/Fetch-Metadata/CSP & RouteSpec matching
 │   └── server/         # Milestone 0+: net/http limits, single route table, embedded SPA
 ├── deploy/
@@ -281,6 +282,7 @@ agent-workbench/
 │   ├── phase-1.2-validator-spec.md
 │   ├── phase-2a-task-board-spec.md
 │   ├── phase-2c-analytics-spec.md
+│   ├── phase-2d-mcp-spec.md
 │   └── setup.md        # Milestone 0: foreground baseline + opt-in boot qualification guide
 ├── tests/
 │   └── security/

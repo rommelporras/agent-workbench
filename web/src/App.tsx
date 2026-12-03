@@ -371,9 +371,9 @@ export default function App() {
                   </p>
                 </div>
                 <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                  <div className="font-medium text-zinc-200">Phase 2A/2B · Task Board &amp; Drift (Verified)</div>
+                  <div className="font-medium text-zinc-200">Phase 2A–2D · Board, Analytics &amp; MCP (Verified)</div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Read-only multi-repo task board, FD-confined checklists &amp; opt-in Git drift detection.
+                    Task board, opt-in Git drift, offline usage rollups &amp; read-only stdio MCP.
                   </p>
                 </div>
               </div>

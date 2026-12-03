@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Repository Guide
 
-> **Scope:** Local-first Go + embedded React/TypeScript control plane (`Phase 1` + `Phase 1.2` + `Phase 2A` Read-Only Task Board + `Phase 2B` opt-in Git drift + `Phase 2C` Offline Usage Analytics).
+> **Scope:** Local-first Go + embedded React/TypeScript control plane (`Phase 1` + `Phase 1.2` + `Phase 2A` Read-Only Task Board + `Phase 2B` opt-in Git drift + `Phase 2C` Offline Usage Analytics + `Phase 2D` Read-Only Local MCP).
 
 ## 1. Architecture & Package Boundaries
 
@@ -16,6 +16,7 @@
   - `internal/validators`: Phase 1.2 CLI-only allowlisted validator registration (`registry/validators.json`), SHA-256 + FD binary pinning, out-of-lock execution (`trusted_repo_cli`), `120s` timeout cap, and `ObservedTest` attachment.
   - `internal/board`: Phase 2A/2B read-only multi-repo task board aggregating projects, tracked tasks, checkpoints, handoffs, FD-confined allowlisted Markdown checklists (`TODO.md`, `TASKS.md`, `docs/TODO.md`, `docs/TASKS.md`, `256 KiB` cap), and opt-in Git drift.
   - `internal/analytics`: Phase 2C offline usage & quota analytics over CLI-registered `usage-roots.json` directories (FD-confined bounded streaming, numeric/categorical rollups only, zero raw prompts/paths).
+  - `internal/mcp`: Phase 2D optional, single-scope-pinned, strictly read-only stdio JSON-RPC 2.0 MCP server (`agw mcp serve --scope <personal|work>`).
   - `internal/security`: Loopback `Authority` (`Host`, `Origin`, `Sec-Fetch-Site: same-origin`, `X-AGW-Request: 1`, `OPTIONS -> 403`), `RouteSpec` matching (`MatchAPIRoute`), `SafeRouteLabel`, and strict CSP. **Must stay independent of domain packages** (`project`, `handoff`, etc.).
   - `internal/server`: HTTP timeouts/body limits, single `apiRouteTable` driving `http.ServeMux`, `security.Wrap`, and `withSafeLogging`, and `embed.FS` serving `internal/server/static/`.
   - `web/`: React 19 + TypeScript (`strict: true`) + Vite + Tailwind CSS SPA and Playwright compiled-bundle suite.
