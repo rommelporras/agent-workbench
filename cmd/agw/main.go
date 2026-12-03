@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agent-workbench/agent-workbench/internal/analytics"
 	"github.com/agent-workbench/agent-workbench/internal/board"
 	"github.com/agent-workbench/agent-workbench/internal/configstudio"
 	"github.com/agent-workbench/agent-workbench/internal/executil"
@@ -59,6 +60,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runHandoff(args[1:], stdout, stderr)
 	case "board":
 		return runBoard(args[1:], stdout, stderr)
+	case "stats":
+		return runStats(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "agw %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -84,6 +87,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  agw validator <add|list|disable|run> [flags]")
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
 	fmt.Fprintln(w, "  agw board [--scope personal|work] [--project <id>] [--drift] [--json]")
+	fmt.Fprintln(w, "  agw stats [<add-root|list-roots|disable-root>] [flags]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
 	fmt.Fprintln(w, "  agw version")
 }
@@ -1566,5 +1570,213 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
+	return 0
+}
+
+func runStats(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "add-root":
+			return runStatsAddRoot(args[1:], stdout, stderr)
+		case "list-roots":
+			return runStatsListRoots(args[1:], stdout, stderr)
+		case "disable-root":
+			return runStatsDisableRoot(args[1:], stdout, stderr)
+		default:
+			fmt.Fprintf(stderr, "unknown stats subcommand %q\n", args[0])
+			return 2
+		}
+	}
+
+	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "optional scope filter (personal|work)")
+	days := fs.Int("days", analytics.DefaultDays, "lookback window in days (1..365)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	if *days < 1 || *days > analytics.MaxDays {
+		fmt.Fprintf(stderr, "error: --days must be between 1 and %d\n", analytics.MaxDays)
+		return 2
+	}
+
+	var scopes []project.Scope
+	if s := strings.TrimSpace(*scopeStr); s != "" {
+		sc := project.Scope(s)
+		if !project.ValidScope(sc) {
+			fmt.Fprintf(stderr, "error: invalid scope %q (must be personal or work)\n", s)
+			return 2
+		}
+		scopes = []project.Scope{sc}
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	svc, err := analytics.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	rep, err := svc.Summarize(analytics.QueryOptions{Days: *days}, scopes...)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(rep)
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "stats (last %dd): roots=%d active=%d sessions=%d requests=%d input=%d output=%d cache_read=%d cache_write=%d\n",
+		rep.Days, rep.Summary.RootCount, rep.Summary.ActiveRootCount, rep.Summary.Sessions, rep.Summary.Requests,
+		rep.Summary.InputTokens, rep.Summary.OutputTokens, rep.Summary.CacheReadTokens, rep.Summary.CacheWriteTokens)
+	for _, t := range rep.ByTool {
+		fmt.Fprintf(stdout, "  tool=%s sessions=%d requests=%d input=%d output=%d models=%s\n",
+			t.Tool, t.Sessions, t.Requests, t.InputTokens, t.OutputTokens, strings.Join(t.Models, ","))
+	}
+	for _, r := range rep.Roots {
+		warn := ""
+		if r.Warning != "" {
+			warn = " warning=" + r.Warning
+		}
+		fmt.Fprintf(stdout, "  root=%s scope=%s tool=%s scanned=%d skipped=%d malformed=%d%s\n",
+			r.RootID, r.Scope, r.Tool, r.FilesScanned, r.FilesSkipped, r.MalformedLines, warn)
+	}
+	return 0
+}
+
+func runStatsAddRoot(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("stats add-root", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "scope (personal|work)")
+	tool := fs.String("tool", "", "tool (claude-code|codex-cli|kiro-cli|agy-cli|generic-jsonl)")
+	path := fs.String("path", "", "directory path containing usage logs")
+	label := fs.String("label", "", "optional short label")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	svc, err := analytics.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	root, err := svc.AddRoot(analytics.AddRootInput{
+		Scope: project.Scope(strings.TrimSpace(*scopeStr)),
+		Tool:  strings.TrimSpace(*tool),
+		Path:  *path,
+		Label: *label,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(root)
+		return 0
+	}
+	fmt.Fprintf(stdout, "added %s (%s, %s)\n", root.ID, root.Scope, root.Tool)
+	return 0
+}
+
+func runStatsListRoots(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("stats list-roots", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "optional scope filter (personal|work)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	var scopes []project.Scope
+	if s := strings.TrimSpace(*scopeStr); s != "" {
+		sc := project.Scope(s)
+		if !project.ValidScope(sc) {
+			fmt.Fprintf(stderr, "error: invalid scope %q\n", s)
+			return 2
+		}
+		scopes = []project.Scope{sc}
+	}
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	svc, err := analytics.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	roots, err := svc.ListRoots(scopes...)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(map[string]any{"roots": roots})
+		return 0
+	}
+	for _, r := range roots {
+		state := "active"
+		if r.Disabled {
+			state = "disabled"
+		}
+		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\n", r.ID, r.Scope, r.Tool, state, r.ResolvedPath)
+	}
+	return 0
+}
+
+func runStatsDisableRoot(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("stats disable-root", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	id := fs.String("id", "", "usage root id (use_...)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	svc, err := analytics.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	root, err := svc.DisableRoot(strings.TrimSpace(*id))
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(root)
+		return 0
+	}
+	fmt.Fprintf(stdout, "disabled %s (rev=%d)\n", root.ID, root.RegistrationRevision)
 	return 0
 }

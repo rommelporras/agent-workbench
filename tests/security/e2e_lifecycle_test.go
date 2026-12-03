@@ -73,7 +73,7 @@ func TestEndToEndPhase1HandoffRedactionAndScopeIsolation(t *testing.T) {
 		t.Fatalf("GET /api/v1/health failed: status=%d body=%s", status, body)
 	}
 
-	for _, ep := range []string{"/api/v1/board", "/api/v1/projects", "/api/v1/handoffs", "/api/v1/config-roots"} {
+	for _, ep := range []string{"/api/v1/board", "/api/v1/stats", "/api/v1/projects", "/api/v1/handoffs", "/api/v1/config-roots"} {
 		st, _, _ := doHTTPReq(t, http.MethodGet, defaultURL+ep, defaultHost, sameOriginHeaders(defaultHost, false), "")
 		if st != http.StatusForbidden {
 			t.Fatalf("default zero-login GET %s expected 403, got %d", ep, st)
