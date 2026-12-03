@@ -53,6 +53,11 @@ type fileKey struct {
 	ino uint64
 }
 
+type scanCacheKey struct {
+	key fileKey
+	ext string
+}
+
 type cachedFileScan struct {
 	fsr       fileScanResult
 	size      int64
@@ -60,7 +65,7 @@ type cachedFileScan struct {
 	ctimeNano int64
 }
 
-func scanUsageRoot(root UsageRoot, cutoff time.Time, scanCache map[fileKey]cachedFileScan) rootScanResult {
+func scanUsageRoot(root UsageRoot, cutoff time.Time, scanCache map[scanCacheKey]cachedFileScan) rootScanResult {
 	res := rootScanResult{
 		summary: RootSummary{
 			RootID:     root.ID,
@@ -111,7 +116,7 @@ func classifyOpenErr(err error) string {
 	}
 }
 
-func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEntries *int, seenFiles map[fileKey]bool, scanCache map[fileKey]cachedFileScan, res *rootScanResult) {
+func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEntries *int, seenFiles map[fileKey]bool, scanCache map[scanCacheKey]cachedFileScan, res *rootScanResult) {
 	if depth > MaxWalkDepth || *visitedEntries >= MaxEntriesPerRoot || res.summary.FilesScanned >= MaxFilesPerRoot || *totalBytes >= MaxRootBytes {
 		res.summary.Truncated = true
 		return
@@ -193,8 +198,9 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEnt
 			}
 			mtimeNano := st.Mtim.Sec*1e9 + st.Mtim.Nsec
 			ctimeNano := st.Ctim.Sec*1e9 + st.Ctim.Nsec
+			cacheKey := scanCacheKey{key: fk, ext: ext}
 			if scanCache != nil {
-				if cached, ok := scanCache[fk]; ok && cached.size == st.Size && cached.mtimeNano == mtimeNano && cached.ctimeNano == ctimeNano {
+				if cached, ok := scanCache[cacheKey]; ok && cached.size == st.Size && cached.mtimeNano == mtimeNano && cached.ctimeNano == ctimeNano {
 					_ = syscall.Close(childFD)
 					res.files = append(res.files, cached.fsr)
 					continue
@@ -206,7 +212,7 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEnt
 			if fsr != nil {
 				res.files = append(res.files, *fsr)
 				if complete && scanCache != nil {
-					scanCache[fk] = cachedFileScan{
+					scanCache[cacheKey] = cachedFileScan{
 						fsr:       *fsr,
 						size:      st.Size,
 						mtimeNano: mtimeNano,

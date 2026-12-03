@@ -236,7 +236,7 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 
 		currentDigest, err := computeRegistryDigest(scopeDir, sc, projs, roots, tasks)
 		if err != nil {
-			return nil
+			return err
 		}
 		if currentDigest != digest || len(currentProjRevs) != len(projRevs) || len(currentRootRevs) != len(rootRevs) {
 			return nil
@@ -262,17 +262,20 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 	}
 
 	if stampsValid {
-		_ = s.store.WithScopeWriteLock(sc, func(scopeDir *os.File) error {
+		err = s.store.WithScopeWriteLock(sc, func(scopeDir *os.File) error {
 			return filterAndMaybePersist(scopeDir, true)
 		})
 	} else {
-		_ = s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
+		err = s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
 			if !exists || scopeDir == nil {
 				docs = nil
 				return nil
 			}
 			return filterAndMaybePersist(scopeDir, false)
 		})
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	return docs, nil

@@ -627,6 +627,24 @@ func TestSearch_ChecklistEditAndRebindBetweenBuildAndPublishFiltersStaleDocs(t *
 	}
 }
 
+func TestSearch_RegistryReadFailureDuringFinalVerifyFailsClosed(t *testing.T) {
+	_, _, svc, stateDir, pProj, _ := setupSearchFixture(t)
+	ctx := context.Background()
+	todoPath := filepath.Join(pProj.RepoPath, "TODO.md")
+	projectsPath := filepath.Join(stateDir, "personal", "registry", "projects.json")
+
+	// Also edit TODO.md so stampsValid is false, exercising the read-lock final verification path.
+	svc.beforePublishHook = func() {
+		svc.beforePublishHook = nil
+		_ = os.WriteFile(todoPath, []byte("# Phase 3\n- [ ] Edited\n"), 0o644)
+		_ = os.Chmod(projectsPath, 0o644)
+	}
+
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha", Rebuild: true}, project.ScopePersonal); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("expected ErrInsecurePermissions when registry becomes insecure before final verify, got %v", err)
+	}
+}
+
 func TestSearch_SameSizePreservedMtimeReplacementAndLockFreePublishAndCrossTaskValidationAndBackupIgnore(t *testing.T) {
 	store, hSvc, svc, stateDir, pProj, _ := setupSearchFixture(t)
 	ctx := context.Background()

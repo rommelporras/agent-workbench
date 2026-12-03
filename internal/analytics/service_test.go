@@ -434,6 +434,54 @@ func TestAnalytics_AuditHardening(t *testing.T) {
 	if capRep.Summary.InputTokens != 300 || capRep.Summary.FilesScanned != 201 {
 		t.Fatalf("expected parent-only log + deduplicated 200 shared files (300 tokens, 201 files), got %+v", capRep.Summary)
 	}
+
+	// Hard-linked .jsonl and .json aliases across two roots: disabling root 1 during scan
+	// must allow root 2 to parse alias.json as JSON array instead of reusing root 1's .jsonl parse.
+	linkStoreDir := filepath.Join(base, "link-state")
+	linkStore, err := project.NewStore(linkStoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkSvc, err := NewService(linkStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1Dir := filepath.Join(base, "link-r1")
+	r2Dir := filepath.Join(base, "link-r2")
+	for _, d := range []string{r1Dir, r2Dir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	jsonArrayPayload := "[\n  {\"timestamp\":\"" + nowTS + "\",\"model\":\"gpt-5.1\",\"usage\":{\"input_tokens\":42,\"output_tokens\":8}}\n]\n"
+	alias1 := filepath.Join(r1Dir, "alias.jsonl")
+	alias2 := filepath.Join(r2Dir, "alias.json")
+	if err := os.WriteFile(alias1, []byte(jsonArrayPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(alias1, alias2); err != nil {
+		t.Fatal(err)
+	}
+	r1, err := linkSvc.AddRoot(AddRootInput{Scope: project.ScopePersonal, Tool: "codex-cli", Path: r1Dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := linkSvc.AddRoot(AddRootInput{Scope: project.ScopePersonal, Tool: "claude-code", Path: r2Dir}); err != nil {
+		t.Fatal(err)
+	}
+	linkSvc.beforeReverifyHook = func() {
+		linkSvc.beforeReverifyHook = nil
+		if _, err := linkSvc.DisableRoot(r1.ID); err != nil {
+			t.Errorf("DisableRoot: %v", err)
+		}
+	}
+	linkRep, err := linkSvc.Summarize(QueryOptions{Days: 30}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linkRep.Summary.InputTokens != 42 || linkRep.Summary.OutputTokens != 8 {
+		t.Fatalf("expected alias.json to parse as JSON array (42 in / 8 out), got %+v", linkRep.Summary)
+	}
 }
 
 func wideRootID(t *testing.T, svc *Service, path string) string {
