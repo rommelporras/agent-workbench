@@ -183,7 +183,7 @@ export default function App() {
           <header className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 pb-5">
             <div className="min-w-0">
               <h1 className="text-xl font-semibold tracking-tight">
-                Local Control Plane — {hasEnabledReads ? "Phase 2 (v0.2)" : "Milestone 0"}
+                Local Control Plane — {hasEnabledReads ? "Phase 3 (v0.2)" : "Milestone 0"}
               </h1>
               <p className="text-sm text-zinc-400 mt-0.5">
                 Foreground WSL2 baseline with browser-isolation &amp; single-port authority checks.
@@ -373,9 +373,9 @@ export default function App() {
                   </p>
                 </div>
                 <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                  <div className="font-medium text-zinc-200">Phase 2A–2D · Board, Analytics &amp; MCP (Verified)</div>
+                  <div className="font-medium text-zinc-200">Phase 2–3 · Board, Analytics, MCP &amp; Search (Verified)</div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Task board, opt-in Git drift, offline usage rollups &amp; read-only stdio MCP.
+                    Task board, Git drift, offline usage rollups, stdio MCP, cross-repo search &amp; CLI GC.
                   </p>
                 </div>
               </div>

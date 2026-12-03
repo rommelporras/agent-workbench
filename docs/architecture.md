@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Architecture
 
-> **Status:** Architecture — **Implemented (`Phase 1` `v0.2` + `Phase 1.2` + `Phase 2A/2B` Task Board & Drift + `Phase 2C` Offline Usage Analytics + `Phase 2D` Read-Only Local MCP)**.
+> **Status:** Architecture — **Implemented (`Phase 1` `v0.2` + `Phase 1.2` + `Phase 2A/2B` Task Board & Drift + `Phase 2C` Offline Usage Analytics + `Phase 2D` Read-Only Local MCP + `Phase 3A/3B` Disposable Search Index & CLI Retention/GC)**.
 
 ## 1. Product Thesis & Non-Goals
 
@@ -13,7 +13,7 @@
 - **No forced config migration.** Native tool configurations stay in their native locations (`~/.kiro/`, `~/.gemini/`, `~/.claude/`, `~/.codex/`, and project-local `.kiro/` / `.agents/`).
 - **No bidirectional Markdown task editing in Phase 1.** Existing repository task documents remain authoritative and read-only from Workbench.
 - **No live hook telemetry daemon in Phase 1.** Cross-tool hooks are asymmetric across CLI and Desktop surfaces; handoffs rely on Git ground truth and explicit checkpoints instead.
-- **No SQLite or MCP server in Phase 1 / Phase 1.2.** SQLite (as a disposable cache) and MCP remain deferred; pre-registered CLI-only validators are implemented in Phase 1.2.
+- **No external CGo/SQLite dependency.** All persistence and disposable search caching (`<scope>/cache/search-index.json`) use 100% stdlib Go; pre-registered CLI-only validators are implemented in Phase 1.2, and read-only stdio MCP in Phase 2D.
 
 ---
 
@@ -55,7 +55,7 @@ flowchart LR
 | Sanitized handoff exports | Derived export artifacts | Bound to immutable payload hash & export-time policy recheck |
 | Native configuration files | Native tool locations on disk | Never duplicated as a second primary config store |
 | Config revision history | Existing repo Git history (if tracked) or private `configs.git` | Read-only project Git inspection (`internal/gitops`) is strictly separate from writes to the private snapshot store (`internal/snapshots`, `configs.git`) |
-| Cross-repo task search index | Future disposable SQLite cache (Phase 2+) | Rebuildable; never stores irreplaceable state |
+| Cross-repo task search index | Disposable per-scope JSON cache (`<scope>/cache/search-index.json`) | Stdlib-only, rebuildable, `16 MiB` cap; never stores raw handoff bodies, secrets, or irreplaceable state |
 
 ### Physical Local State Layout (`0700` dirs, `0600` files)
 
@@ -76,6 +76,8 @@ Personal and Work data are **physically partitioned** on disk so Work state can 
 │   ├── handoffs/<project-id>/<task-id>/
 │   ├── redactions/
 │   ├── exports/<project-id>/<task-id>/
+│   ├── cache/
+│   │   └── search-index.json
 │   ├── restores/
 │   │   ├── .exec.lock
 │   │   └── previews/
@@ -103,7 +105,7 @@ Personal and Work data are **physically partitioned** on disk so Work state can 
         └── manifests/<root-id>/
 ```
 
-*Snapshot Retention Note:* Deleting a Git snapshot reference in `configs.git` does **not** immediately purge the underlying Git objects until `git gc` / `git prune` runs.
+*Snapshot Retention Note:* Deleting a Git snapshot reference in `configs.git` does **not** immediately purge the underlying Git objects until `agw gc --scope <personal|work> --apply --prune-snapshots` runs. `agw gc` is strictly CLI-only and dry-run by default; it never modifies `registry/`, `checkpoints/`, `handoffs/`, or `exports/`.
 
 ---
 

@@ -2,7 +2,7 @@
 
 A local-first development control plane for switching across multiple AI coding tools (Kiro, Claude Code, Codex, Antigravity) while managing their native configurations safely.
 
-> **Current status.** Phase 1 and 1.2 provide the local registry, checkpoints, handoffs, config snapshots and CLI validators. Phase 2A–2D add the read-only multi-repo task board, optional Git drift detection, offline usage/quota analytics, and optional read-only stdio MCP server.
+> **Current status.** Phase 1 and 1.2 provide the local registry, checkpoints, handoffs, config snapshots and CLI validators. Phase 2A–2D add the read-only multi-repo task board, optional Git drift detection, offline usage/quota analytics, and optional read-only stdio MCP server. Phase 3A–3B add the stdlib disposable cross-repo search index (`agw search`, `GET /api/v1/search`, MCP `search_workbench`, `SearchCard`) and dry-run-default CLI retention/GC (`agw gc`) plus `agw doctor` usage-root checks.
 
 ## Quickstart (`v0.2`)
 
@@ -36,8 +36,10 @@ Private scope HTTP reads remain **disabled by default** (`--enable-personal-read
 | `agw validator <add\|list\|disable\|run>` | Manage allowlisted CLI validators (`trusted_repo_cli`, SHA-256 pinned) and attach observed test results |
 | `agw handoff <preview\|recover\|export>` | Generate/recover private handoffs, run full-artifact redaction scans, and export via CLI |
 | `agw board [--scope personal\|work] [--project <id>] [--drift] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists) |
+| `agw search [--scope personal\|work] [--kind ...] [--limit 25] [--rebuild] [--json] <query>` | Search safe project, task, checklist, and config-root metadata using disposable per-scope JSON caches |
 | `agw stats [<add-root\|list-roots\|disable-root>] [flags]` | Aggregate offline token/session usage from explicitly registered local log roots |
 | `agw mcp serve --scope <personal\|work>` | Run opt-in, single-scope-pinned, strictly read-only stdio MCP server |
+| `agw gc --scope <personal\|work> [--apply] [--max-age-days 30] [--prune-snapshots] [--json]` | Dry-run-default CLI-only cleanup for expired restore previews, disposable caches, and optional `configs.git` pruning |
 | `agw version` | Print binary version and Go runtime metadata |
 
 For example, a checklist item such as “Update `docs/setup.md`” appears in `agw board --drift` when Git reports that exact path changed. Both open and completed items qualify. Select **Compare Git changes** in the board to see the same matches. An incomplete scan can omit matches.
@@ -63,4 +65,5 @@ make test-browser # Real-browser Playwright security & accessibility suite (comp
 - [Phase 2A Read-Only Multi-Repo Task Board Spec](docs/phase-2a-task-board-spec.md)
 - [Phase 2C Offline Usage & Quota Analytics Spec](docs/phase-2c-analytics-spec.md)
 - [Phase 2D Read-Only Local MCP Spec](docs/phase-2d-mcp-spec.md)
+- [Phase 3 Search & GC Spec](docs/phase-3-spec.md)
 - [Setup & Opt-In Boot Guide](docs/setup.md)

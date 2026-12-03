@@ -443,7 +443,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
 
-    await expect(page.locator("h1")).toHaveText("Local Control Plane — Phase 2 (v0.2)");
+    await expect(page.locator("h1")).toHaveText("Local Control Plane — Phase 3 (v0.2)");
     await expect(page.getByText("Opt-In HTTP Scope (personal)")).toBeVisible();
     await expect(page.locator("aside")).toContainText("v0.2");
 
