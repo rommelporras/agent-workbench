@@ -29,8 +29,21 @@ type parsedUsageEvent struct {
 	cacheWrite int64
 }
 
+type fileScanResult struct {
+	key              fileKey
+	malformedLines   int
+	requests         int
+	inputTokens      int64
+	outputTokens     int64
+	cacheReadTokens  int64
+	cacheWriteTokens int64
+	events           []parsedUsageEvent
+	sessions         map[string]struct{}
+}
+
 type rootScanResult struct {
 	summary  RootSummary
+	files    []fileScanResult
 	events   []parsedUsageEvent
 	sessions map[string]struct{}
 }
@@ -40,7 +53,7 @@ type fileKey struct {
 	ino uint64
 }
 
-func scanUsageRoot(root UsageRoot, cutoff time.Time, seenFiles map[fileKey]bool) rootScanResult {
+func scanUsageRoot(root UsageRoot, cutoff time.Time) rootScanResult {
 	res := rootScanResult{
 		summary: RootSummary{
 			RootID:     root.ID,
@@ -73,7 +86,8 @@ func scanUsageRoot(root UsageRoot, cutoff time.Time, seenFiles map[fileKey]bool)
 
 	var totalBytes int64
 	var visitedEntries int
-	walkDirFD(int(rootDir.Fd()), 0, cutoff, &totalBytes, &visitedEntries, seenFiles, &res)
+	seenInRoot := make(map[fileKey]bool)
+	walkDirFD(int(rootDir.Fd()), 0, cutoff, &totalBytes, &visitedEntries, seenInRoot, &res)
 	return res
 }
 
@@ -91,7 +105,7 @@ func classifyOpenErr(err error) string {
 }
 
 func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEntries *int, seenFiles map[fileKey]bool, res *rootScanResult) {
-	if depth > MaxWalkDepth || res.summary.Truncated {
+	if depth > MaxWalkDepth || *visitedEntries >= MaxEntriesPerRoot || res.summary.FilesScanned >= MaxFilesPerRoot || *totalBytes >= MaxRootBytes {
 		res.summary.Truncated = true
 		return
 	}
@@ -171,8 +185,11 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEnt
 				continue
 			}
 			cf := os.NewFile(uintptr(childFD), name)
-			scanUsageFile(cf, ext, st, cutoff, totalBytes, res)
+			fsr := scanUsageFile(cf, ext, st, cutoff, totalBytes, res)
 			_ = cf.Close()
+			if fsr != nil {
+				res.files = append(res.files, *fsr)
+			}
 		default:
 			_ = syscall.Close(childFD)
 			res.summary.FilesSkipped++
@@ -180,28 +197,33 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEnt
 	}
 }
 
-func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, totalBytes *int64, res *rootScanResult) {
+func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, totalBytes *int64, res *rootScanResult) *fileScanResult {
 	if *totalBytes+st.Size > MaxRootBytes && *totalBytes > 0 {
 		res.summary.Truncated = true
-		return
+		return nil
 	}
 	remaining := MaxRootBytes - *totalBytes
 	if remaining <= 0 {
 		res.summary.Truncated = true
-		return
+		return nil
 	}
 	limit := min(int64(MaxFileBytes), remaining)
+
+	fsr := &fileScanResult{
+		key:      fileKey{dev: uint64(st.Dev), ino: uint64(st.Ino)},
+		sessions: make(map[string]struct{}),
+	}
 
 	if ext == ".json" {
 		raw, err := io.ReadAll(io.LimitReader(f, limit+1))
 		if err != nil || int64(len(raw)) > limit {
 			res.summary.FilesSkipped++
-			return
+			return nil
 		}
 		*totalBytes += int64(len(raw))
 		res.summary.FilesScanned++
-		parseJSONDocument(raw, st, cutoff, res)
-		return
+		parseJSONDocument(raw, st, cutoff, fsr)
+		return fsr
 	}
 
 	res.summary.FilesScanned++
@@ -211,31 +233,31 @@ func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, 
 		*totalBytes += int64(consumed)
 		if *totalBytes > MaxRootBytes {
 			res.summary.Truncated = true
-			return
+			return fsr
 		}
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
-				parseUsageRecord(trimmed, st, cutoff, res)
+				parseUsageRecord(trimmed, st, cutoff, fsr)
 			}
 		}
 		if err != nil {
 			if errors.Is(err, errLineTooLong) {
-				res.summary.MalformedLines++
+				fsr.malformedLines++
 				if needDrain {
 					discarded, discardErr := discardUntilNewline(reader)
 					*totalBytes += int64(discarded)
 					if *totalBytes > MaxRootBytes {
 						res.summary.Truncated = true
-						return
+						return fsr
 					}
 					if discardErr != nil && !errors.Is(discardErr, io.EOF) {
-						return
+						return fsr
 					}
 				}
 				continue
 			}
-			return
+			return fsr
 		}
 	}
 }
@@ -269,7 +291,7 @@ func discardUntilNewline(r *bufio.Reader) (int, error) {
 	}
 }
 
-func parseJSONDocument(raw []byte, st syscall.Stat_t, cutoff time.Time, res *rootScanResult) {
+func parseJSONDocument(raw []byte, st syscall.Stat_t, cutoff time.Time, fsr *fileScanResult) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return
@@ -277,28 +299,28 @@ func parseJSONDocument(raw []byte, st syscall.Stat_t, cutoff time.Time, res *roo
 	if trimmed[0] == '[' {
 		var items []json.RawMessage
 		if err := json.Unmarshal(trimmed, &items); err != nil {
-			res.summary.MalformedLines++
+			fsr.malformedLines++
 			return
 		}
 		for _, item := range items {
-			parseUsageRecord(item, st, cutoff, res)
+			parseUsageRecord(item, st, cutoff, fsr)
 		}
 		return
 	}
-	parseUsageRecord(trimmed, st, cutoff, res)
+	parseUsageRecord(trimmed, st, cutoff, fsr)
 }
 
-func parseUsageRecord(raw []byte, st syscall.Stat_t, cutoff time.Time, res *rootScanResult) {
+func parseUsageRecord(raw []byte, st syscall.Stat_t, cutoff time.Time, fsr *fileScanResult) {
 	var obj map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&obj); err != nil {
-		res.summary.MalformedLines++
+		fsr.malformedLines++
 		return
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		res.summary.MalformedLines++
+		fsr.malformedLines++
 		return
 	}
 
@@ -321,10 +343,10 @@ func parseUsageRecord(raw []byte, st syscall.Stat_t, cutoff time.Time, res *root
 	}
 
 	day := ts.UTC().Format("2006-01-02")
-	model := sanitizeModel(extractString(obj, "model"))
+	model := sanitizeModel(extractRawString(obj, "model"))
 	if model == "unknown" {
 		if msg, ok := obj["message"].(map[string]any); ok {
-			model = sanitizeModel(extractString(msg, "model"))
+			model = sanitizeModel(extractRawString(msg, "model"))
 		}
 	}
 
@@ -333,15 +355,15 @@ func parseUsageRecord(raw []byte, st syscall.Stat_t, cutoff time.Time, res *root
 	if sessRaw != "" {
 		sum := sha256.Sum256([]byte(sessRaw))
 		sessKey = hex.EncodeToString(sum[:8])
-		res.sessions[sessKey] = struct{}{}
+		fsr.sessions[sessKey] = struct{}{}
 	}
 
-	res.summary.Requests++
-	res.summary.InputTokens += inTok
-	res.summary.OutputTokens += outTok
-	res.summary.CacheReadTokens += cacheRead
-	res.summary.CacheWriteTokens += cacheWrite
-	res.events = append(res.events, parsedUsageEvent{
+	fsr.requests++
+	fsr.inputTokens += inTok
+	fsr.outputTokens += outTok
+	fsr.cacheReadTokens += cacheRead
+	fsr.cacheWriteTokens += cacheWrite
+	fsr.events = append(fsr.events, parsedUsageEvent{
 		day:        day,
 		model:      model,
 		sessionKey: sessKey,
@@ -429,6 +451,15 @@ func extractString(obj map[string]any, keys ...string) string {
 			if trimmed := strings.TrimSpace(s); trimmed != "" {
 				return trimmed
 			}
+		}
+	}
+	return ""
+}
+
+func extractRawString(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := obj[k].(string); ok && s != "" {
+			return s
 		}
 	}
 	return ""

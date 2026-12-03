@@ -16,8 +16,9 @@ const usageRootsFileName = "usage-roots.json"
 
 // Service manages allowlisted usage-log roots and computes offline numeric/categorical rollups.
 type Service struct {
-	store *project.Store
-	now   func() time.Time
+	store              *project.Store
+	now                func() time.Time
+	beforeReverifyHook func()
 }
 
 // NewService constructs a read-only analytics service backed by store.
@@ -295,11 +296,14 @@ func (s *Service) Summarize(opts QueryOptions, allowedScopes ...project.Scope) (
 			continue
 		}
 
-		// Scan filesystem roots outside the scope read lock so slow logs never starve writers.
-		seenFiles := make(map[fileKey]bool)
+		// Scan filesystem roots independently outside the scope read lock so slow logs never starve writers
+		// and a concurrently-disabled root cannot suppress an overlapping surviving root.
 		scanned := make([]rootScanResult, 0, len(roots))
 		for _, r := range roots {
-			scanned = append(scanned, scanUsageRoot(r, cutoff, seenFiles))
+			scanned = append(scanned, scanUsageRoot(r, cutoff))
+		}
+		if s.beforeReverifyHook != nil {
+			s.beforeReverifyHook()
 		}
 
 		// Re-verify root revisions under a brief follow-up read lock.
@@ -329,13 +333,14 @@ func (s *Service) Summarize(opts QueryOptions, allowedScopes ...project.Scope) (
 			return Report{}, err
 		}
 
+		claimedFiles := make(map[fileKey]bool)
 		for i, r := range roots {
 			cur, ok := currentByID[r.ID]
 			if !ok {
 				continue
 			}
 			sr := scanned[i]
-			if cur.RegistrationRevision != r.RegistrationRevision || cur.ResolvedPath != r.ResolvedPath {
+			if cur.RegistrationRevision != r.RegistrationRevision || cur.ResolvedPath != r.ResolvedPath || cur.Disabled != r.Disabled {
 				sr = rootScanResult{
 					summary: RootSummary{
 						RootID:     cur.ID,
@@ -343,10 +348,27 @@ func (s *Service) Summarize(opts QueryOptions, allowedScopes ...project.Scope) (
 						Tool:       cur.Tool,
 						Label:      cur.Label,
 						Disabled:   cur.Disabled,
-						Accessible: false,
+						Accessible: !cur.Disabled,
 						Warning:    "root_changed",
 					},
 					sessions: map[string]struct{}{},
+				}
+			} else if !cur.Disabled {
+				for _, fsr := range sr.files {
+					if claimedFiles[fsr.key] {
+						continue
+					}
+					claimedFiles[fsr.key] = true
+					sr.summary.MalformedLines += fsr.malformedLines
+					sr.summary.Requests += fsr.requests
+					sr.summary.InputTokens += fsr.inputTokens
+					sr.summary.OutputTokens += fsr.outputTokens
+					sr.summary.CacheReadTokens += fsr.cacheReadTokens
+					sr.summary.CacheWriteTokens += fsr.cacheWriteTokens
+					for sk := range fsr.sessions {
+						sr.sessions[sk] = struct{}{}
+					}
+					sr.events = append(sr.events, fsr.events...)
 				}
 			}
 

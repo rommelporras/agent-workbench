@@ -305,4 +305,58 @@ func TestAnalytics_AuditHardening(t *testing.T) {
 	if rep.Summary.InputTokens != 57 {
 		t.Fatalf("expected deduplicated InputTokens=57 across preexisting nested roots, got %d", rep.Summary.InputTokens)
 	}
+
+	// #12 concurrent disable: disabling the first overlapping root during scan preserves counts from the surviving root.
+	var firstRootID string
+	roots, err := svc.ListRoots(project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range roots {
+		if r.ResolvedPath == edgeDir {
+			firstRootID = r.ID
+			break
+		}
+	}
+	svc.beforeReverifyHook = func() {
+		svc.beforeReverifyHook = nil
+		if _, err := svc.DisableRoot(firstRootID); err != nil {
+			t.Errorf("DisableRoot: %v", err)
+		}
+	}
+	rep, err = svc.Summarize(QueryOptions{Days: 30}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Surviving nestedDir root still contributes sub.jsonl (7 input tokens).
+	if rep.Summary.InputTokens != 7 {
+		t.Fatalf("expected surviving overlapping root to contribute InputTokens=7 after concurrent disable, got %d", rep.Summary.InputTokens)
+	}
+
+	// #8 wide-dir nested log + #11 whitespace-padded models.
+	wideNested := filepath.Join(wideDir, "000-nested")
+	if err := os.MkdirAll(wideNested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wideNested, "events.jsonl"),
+		[]byte(`{"timestamp":"`+nowTS+`","model":" gpt-5.1","usage":{"input_tokens":11,"output_tokens":2}}`+"\n"+
+			`{"timestamp":"`+nowTS+`","model":"gpt-5.1 ","usage":{"input_tokens":13,"output_tokens":2}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = svc.Summarize(QueryOptions{Days: 30}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Summary.Truncated || rep.Summary.InputTokens != 31 { // 7 + 11 + 13
+		t.Fatalf("expected nested log inside wide dir to be scanned with truncated=true and InputTokens=31, got %+v", rep.Summary)
+	}
+	for _, tu := range rep.ByTool {
+		if tu.Tool == "generic-jsonl" {
+			for _, m := range tu.Models {
+				if m != "unknown" {
+					t.Fatalf("padded model should yield unknown, got %q", m)
+				}
+			}
+		}
+	}
 }

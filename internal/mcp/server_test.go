@@ -399,15 +399,16 @@ func TestMCPServer_FramingOversizedTerminatedAndFallbackAndEnvelope(t *testing.T
 	emptyObj := `{}` + "\n"
 	badMethodType := `{"jsonrpc":"2.0","id":3,"method":123}` + "\n"
 	validNotif := `{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"
+	scalarReq := `42` + "\n"
 	malformed := `{bad` + "\n"
 
 	var out bytes.Buffer
-	if err := srv.Serve(context.Background(), strings.NewReader(oversizedTerminated+validPing+emptyObj+badMethodType+validNotif+malformed), &out); err != nil {
+	if err := srv.Serve(context.Background(), strings.NewReader(oversizedTerminated+validPing+emptyObj+badMethodType+validNotif+scalarReq+malformed), &out); err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 5 {
-		t.Fatalf("expected 5 responses (valid notification suppressed), got %d:\n%s", len(lines), out.String())
+	if len(lines) != 6 {
+		t.Fatalf("expected 6 responses (valid notification suppressed), got %d:\n%s", len(lines), out.String())
 	}
 	if !strings.Contains(lines[0], `-32600`) {
 		t.Fatalf("expected -32600 for oversized frame, got %s", lines[0])
@@ -421,8 +422,11 @@ func TestMCPServer_FramingOversizedTerminatedAndFallbackAndEnvelope(t *testing.T
 	if !strings.Contains(lines[3], `-32600`) || !strings.Contains(lines[3], `"id":3`) {
 		t.Fatalf("expected -32600 with id:3 for wrong-type method, got %s", lines[3])
 	}
-	if !strings.Contains(lines[4], `-32700`) {
-		t.Fatalf("expected -32700 for malformed JSON, got %s", lines[4])
+	if !strings.Contains(lines[4], `-32600`) {
+		t.Fatalf("expected -32600 for JSON scalar 42, got %s", lines[4])
+	}
+	if !strings.Contains(lines[5], `-32700`) {
+		t.Fatalf("expected -32700 for malformed JSON, got %s", lines[5])
 	}
 
 	// #10: writeResponse bounds fallback even when string ID escapes/expands past MaxResponseBytes.

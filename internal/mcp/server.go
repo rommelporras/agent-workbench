@@ -164,12 +164,20 @@ func writeResponse(w io.Writer, resp Response) error {
 }
 
 func (s *Server) handleFrame(ctx context.Context, raw []byte) *Response {
-	var envelope map[string]json.RawMessage
-	if err := decodeStrict(raw, &envelope); err != nil {
+	var anyVal any
+	if err := decodeStrict(raw, &anyVal); err != nil {
 		return &Response{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
 			Error:   &RPCError{Code: -32700, Message: "parse error"},
+		}
+	}
+	var envelope map[string]json.RawMessage
+	if err := decodeStrict(raw, &envelope); err != nil || envelope == nil {
+		return &Response{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &RPCError{Code: -32600, Message: "invalid json-rpc request"},
 		}
 	}
 	var req Request
