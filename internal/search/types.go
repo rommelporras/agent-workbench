@@ -8,7 +8,7 @@ import (
 
 const (
 	// SchemaVersion is the on-disk schema version for <scope>/cache/search-index.json.
-	SchemaVersion = 1
+	SchemaVersion = 2
 
 	// MaxCacheBytes caps the disposable per-scope search index file size (16 MiB).
 	MaxCacheBytes = 16 << 20

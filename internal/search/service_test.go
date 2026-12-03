@@ -396,3 +396,126 @@ func TestSearch_CacheInvalidatesOnCheckpointNotesAndChecklistEdits(t *testing.T)
 		t.Fatalf("expected cache invalidation after TODO.md edit, err=%v hits=%+v", err, resp.Hits)
 	}
 }
+
+func TestSearch_RedactsSecretsInChecklistsAndObjectives(t *testing.T) {
+	_, hSvc, svc, stateDir, pProj, _ := setupSearchFixture(t)
+	ctx := context.Background()
+
+	secretKey := "AK" + "IA" + "IOSFODNN7EXAMPLE"
+	if err := os.WriteFile(filepath.Join(pProj.RepoPath, "TODO.md"), []byte("# Sec "+secretKey+"\n- [ ] Rotate "+secretKey+" token\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	notes := handoff.UnknownAdvisoryNotes()
+	notes.Objective = "Use " + secretKey + " here"
+	if _, err := hSvc.CreateCheckpoint(ctx, handoff.CreateCheckpointInput{
+		ProjectID:     pProj.ID,
+		TaskRef:       "TASK-REDACT",
+		AdvisoryNotes: &notes,
+	}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := svc.Search(ctx, QueryOptions{Query: secretKey, Rebuild: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Hits) != 0 {
+		t.Fatalf("expected 0 hits for redacted secret, got %+v", resp.Hits)
+	}
+	rawCache, err := os.ReadFile(filepath.Join(stateDir, "personal", "cache", "search-index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawCache), secretKey) {
+		t.Fatal("search-index.json must not persist recognized secrets from checklists or objectives")
+	}
+}
+
+func TestSearch_SynchronizedChecklistSavePreventsStaleCachePublish(t *testing.T) {
+	_, _, svc, _, pProj, _ := setupSearchFixture(t)
+	ctx := context.Background()
+	todoPath := filepath.Join(pProj.RepoPath, "TODO.md")
+
+	// Synchronize an edit between board read and cache publish.
+	svc.beforePublishHook = func() {
+		svc.beforePublishHook = nil
+		_ = os.WriteFile(todoPath, []byte("# Phase 3\n- [ ] Synchronized newest item\n"), 0o644)
+	}
+
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha"}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only search must not return stale cached text and must see the newest item.
+	resp, err := svc.Search(ctx, QueryOptions{Query: "Synchronized newest item", ReadOnly: true}, project.ScopePersonal)
+	if err != nil || len(resp.Hits) != 1 {
+		t.Fatalf("expected newest item after synchronized save, err=%v hits=%+v", err, resp.Hits)
+	}
+}
+
+func TestSearch_WarmAndColdCacheRejectInsecureCheckpointMode(t *testing.T) {
+	_, hSvc, svc, stateDir, pProj, _ := setupSearchFixture(t)
+	ctx := context.Background()
+
+	// Warm the cache.
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha"}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	chks, err := hSvc.ListCheckpoints(pProj.ID, project.ScopePersonal)
+	if err != nil || len(chks) == 0 {
+		t.Fatal(err)
+	}
+	chkPath := filepath.Join(stateDir, "personal", "checkpoints", pProj.ID, chks[0].TaskID, chks[0].ID+".json")
+	if err := os.Chmod(chkPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm cache must fail closed with ErrInsecurePermissions.
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha", ReadOnly: true}, project.ScopePersonal); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("warm cache expected ErrInsecurePermissions on 0644 checkpoint, got %v", err)
+	}
+	// Cold/rebuild cache must fail identically.
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha", Rebuild: true}, project.ScopePersonal); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("cold cache expected ErrInsecurePermissions on 0644 checkpoint, got %v", err)
+	}
+}
+
+func TestSearch_DiscardsMixedScopeCorruptCache(t *testing.T) {
+	_, _, svc, stateDir, _, wProj := setupSearchFixture(t)
+	ctx := context.Background()
+
+	// Prime valid personal cache.
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha"}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	cacheFile := filepath.Join(stateDir, "personal", "cache", "search-index.json")
+	raw, err := os.ReadFile(cacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idx ScopeIndex
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		t.Fatal(err)
+	}
+	// Inject a foreign work-scope document while preserving valid envelope scope and digest.
+	idx.Documents = append(idx.Documents, Document{
+		Kind:       KindProject,
+		Scope:      project.ScopeWork,
+		ID:         wProj.ID,
+		ProjectID:  wProj.ID,
+		Title:      "InjectedWorkLeak",
+		SearchText: "InjectedWorkLeak",
+	})
+	corruptRaw, _ := json.Marshal(idx)
+	if err := os.WriteFile(cacheFile, corruptRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := svc.Search(ctx, QueryOptions{Query: "InjectedWorkLeak", ReadOnly: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Hits) != 0 {
+		t.Fatalf("mixed-scope cache must be discarded and rebuilt in memory, got %+v", resp.Hits)
+	}
+}

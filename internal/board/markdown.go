@@ -209,7 +209,11 @@ func readAllowlistedMarkdownAt(rootFD int, relPath string, changed map[string]bo
 		}, true
 	}
 
-	return parseChecklistMarkdown(relPath, raw, changed), true
+	doc := parseChecklistMarkdown(relPath, raw, changed)
+	doc.FileExists = true
+	doc.FileSize = st.Size
+	doc.FileMtimeNano = st.Mtim.Sec*1e9 + st.Mtim.Nsec
+	return doc, true
 }
 
 func parseChecklistMarkdown(relPath string, raw []byte, changed map[string]bool) ChecklistDoc {

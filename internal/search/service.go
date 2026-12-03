@@ -17,6 +17,7 @@ import (
 
 	"github.com/agent-workbench/agent-workbench/internal/board"
 	"github.com/agent-workbench/agent-workbench/internal/project"
+	"github.com/agent-workbench/agent-workbench/internal/redaction"
 )
 
 const (
@@ -31,9 +32,10 @@ const (
 
 // Service provides offline, disposable per-scope search across safe Workbench metadata.
 type Service struct {
-	store *project.Store
-	board *board.Service
-	now   func() time.Time
+	store             *project.Store
+	board             *board.Service
+	now               func() time.Time
+	beforePublishHook func()
 }
 
 // NewService constructs a search Service over the project registry and read-only task board.
@@ -152,9 +154,24 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 			return err
 		}
 		projsSnap = projs
-		digest = computeRegistryDigest(scopeDir, sc, projs, roots, tasks)
+		digest, err = computeRegistryDigest(scopeDir, sc, projs, roots, tasks)
+		if err != nil {
+			return err
+		}
 		if !rebuild {
-			if idx, ok := readCacheIndexAt(scopeDir, sc, digest); ok {
+			projIDs := make(map[string]bool, len(projs))
+			for _, p := range projs {
+				projIDs[p.ID] = true
+			}
+			rootIDs := make(map[string]bool, len(roots))
+			for _, r := range roots {
+				rootIDs[r.ID] = true
+			}
+			taskIDs := make(map[string]bool, len(tasks))
+			for _, t := range tasks {
+				taskIDs[t.TaskID] = true
+			}
+			if idx, ok := readCacheIndexAt(scopeDir, sc, digest, projIDs, rootIDs, taskIDs); ok {
 				cachedIdx = idx
 				cacheHit = true
 			}
@@ -178,9 +195,12 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 	if readOnly {
 		return docs, nil
 	}
+	if s.beforePublishHook != nil {
+		s.beforePublishHook()
+	}
 
-	// Re-verify registrations under the scope write lock before persisting the disposable cache.
-	// Never stamp out-of-lock documents with a post-mutation digest if the registry changed concurrently.
+	// Re-verify registrations and checklist stamps before persisting the disposable cache.
+	// Never stamp out-of-lock documents with a post-mutation digest or mismatched file stamp.
 	_ = s.store.WithScopeWriteLock(sc, func(scopeDir *os.File) error {
 		projs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
 		if err != nil {
@@ -207,8 +227,14 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 		filtered := filterVerifiedDocuments(docs, projRevs, rootRevs, currentProjRevs, currentRootRevs)
 		docs = filtered
 
-		currentDigest := computeRegistryDigest(scopeDir, sc, projs, roots, tasks)
+		currentDigest, err := computeRegistryDigest(scopeDir, sc, projs, roots, tasks)
+		if err != nil {
+			return nil
+		}
 		if currentDigest != digest || len(currentProjRevs) != len(projRevs) || len(currentRootRevs) != len(rootRevs) {
+			return nil
+		}
+		if !verifyChecklistStamps(projs, stamps) {
 			return nil
 		}
 
@@ -239,10 +265,6 @@ func (s *Service) buildScopeDocumentsOutOfLock(ctx context.Context, sc project.S
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	projs, err := s.store.ListProjects(sc)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
 	roots, err := s.store.ListConfigRoots(sc)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -252,18 +274,41 @@ func (s *Service) buildScopeDocumentsOutOfLock(ctx context.Context, sc project.S
 	rootRevs := make(map[string]int, len(roots))
 	var docs []Document
 
-	for _, p := range b.Projects {
+	sortedBoardProjs := append([]board.ProjectBoard(nil), b.Projects...)
+	sort.Slice(sortedBoardProjs, func(i, j int) bool { return sortedBoardProjs[i].ProjectID < sortedBoardProjs[j].ProjectID })
+	stamps := make([]FileStamp, 0, len(sortedBoardProjs)*len(board.AllowlistedMarkdownDocs))
+
+	for _, p := range sortedBoardProjs {
 		projRevs[p.ProjectID] = p.RegistrationRevision
 		docs = append(docs, buildProjectDoc(p))
 		for _, t := range p.TrackedTasks {
 			docs = append(docs, buildTaskDoc(p, t))
 		}
+		docByRel := make(map[string]board.ChecklistDoc, len(p.ChecklistDocs))
 		for _, doc := range p.ChecklistDocs {
+			docByRel[doc.RelPath] = doc
 			if doc.Status != board.DocStatusOK {
 				continue
 			}
 			for _, item := range doc.Items {
 				docs = append(docs, buildChecklistDoc(p, doc.RelPath, item))
+			}
+		}
+		for _, rel := range board.AllowlistedMarkdownDocs {
+			if d, ok := docByRel[rel]; ok && d.FileExists {
+				stamps = append(stamps, FileStamp{
+					ProjectID: p.ProjectID,
+					RelPath:   rel,
+					Exists:    true,
+					Size:      d.FileSize,
+					MtimeNano: d.FileMtimeNano,
+				})
+			} else {
+				stamps = append(stamps, FileStamp{
+					ProjectID: p.ProjectID,
+					RelPath:   rel,
+					Exists:    false,
+				})
 			}
 		}
 	}
@@ -276,7 +321,6 @@ func (s *Service) buildScopeDocumentsOutOfLock(ctx context.Context, sc project.S
 		docs = append(docs, buildConfigDoc(r))
 	}
 
-	stamps := collectChecklistStamps(projs)
 	return docs, projRevs, rootRevs, stamps, nil
 }
 
@@ -330,7 +374,7 @@ func buildProjectDoc(p board.ProjectBoard) Document {
 func buildTaskDoc(p board.ProjectBoard, t board.TrackedTask) Document {
 	var objective, branch string
 	if t.LatestCheckpoint != nil {
-		objective = t.LatestCheckpoint.Objective
+		objective = redaction.RedactText(t.LatestCheckpoint.Objective)
 		branch = t.LatestCheckpoint.Branch
 	}
 	subtitle := p.Name
@@ -365,15 +409,17 @@ func buildTaskDoc(p board.ProjectBoard, t board.TrackedTask) Document {
 
 func buildChecklistDoc(p board.ProjectBoard, relPath string, item board.ChecklistItem) Document {
 	done := item.Done
+	text := redaction.RedactText(item.Text)
+	section := redaction.RedactText(item.Section)
 	id := fmt.Sprintf("%s:%s:%d", p.ProjectID, relPath, item.Line)
 	subtitle := fmt.Sprintf("%s · %s:%d", p.Name, relPath, item.Line)
-	if item.Section != "" {
-		subtitle = fmt.Sprintf("%s (%s)", subtitle, item.Section)
+	if section != "" {
+		subtitle = fmt.Sprintf("%s (%s)", subtitle, section)
 	}
-	exactKeys := compactStrings(relPath, item.Section)
+	exactKeys := compactStrings(relPath, section)
 	searchText := strings.Join(compactStrings(
-		item.Text,
-		item.Section,
+		text,
+		section,
 		relPath,
 		p.ProjectID,
 		p.Name,
@@ -383,12 +429,12 @@ func buildChecklistDoc(p board.ProjectBoard, relPath string, item board.Checklis
 		Scope:      p.Scope,
 		ID:         id,
 		ProjectID:  p.ProjectID,
-		Title:      item.Text,
+		Title:      text,
 		Subtitle:   subtitle,
 		RelPath:    relPath,
 		Line:       item.Line,
 		Done:       &done,
-		Section:    item.Section,
+		Section:    section,
 		ExactKeys:  exactKeys,
 		SearchText: searchText,
 	}
@@ -416,7 +462,12 @@ func buildConfigDoc(r project.ConfigRoot) Document {
 	}
 }
 
-func readCacheIndexAt(scopeDir *os.File, expectedScope project.Scope, expectedDigest string) (ScopeIndex, bool) {
+func readCacheIndexAt(
+	scopeDir *os.File,
+	expectedScope project.Scope,
+	expectedDigest string,
+	validProjIDs, validRootIDs, validTaskIDs map[string]bool,
+) (ScopeIndex, bool) {
 	cacheDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), cacheDirName)
 	if err != nil || !exists || cacheDir == nil {
 		return ScopeIndex{}, false
@@ -453,10 +504,33 @@ func readCacheIndexAt(scopeDir *os.File, expectedScope project.Scope, expectedDi
 	if idx.SchemaVersion != SchemaVersion || idx.Scope != expectedScope || idx.RegistryDigest != expectedDigest {
 		return ScopeIndex{}, false
 	}
+	for _, d := range idx.Documents {
+		if d.Scope != expectedScope || !ValidKind(d.Kind) || d.Kind == "" {
+			return ScopeIndex{}, false
+		}
+		switch d.Kind {
+		case KindProject:
+			if d.ProjectID != d.ID || !validProjIDs[d.ProjectID] {
+				return ScopeIndex{}, false
+			}
+		case KindTask:
+			if !validProjIDs[d.ProjectID] || !validTaskIDs[d.ID] {
+				return ScopeIndex{}, false
+			}
+		case KindChecklist:
+			if !validProjIDs[d.ProjectID] {
+				return ScopeIndex{}, false
+			}
+		case KindConfig:
+			if d.RootID != d.ID || !validRootIDs[d.RootID] {
+				return ScopeIndex{}, false
+			}
+		}
+	}
 	return idx, true
 }
 
-func computeRegistryDigest(scopeDir *os.File, sc project.Scope, projs []project.Project, roots []project.ConfigRoot, tasks []project.TaskMapping) string {
+func computeRegistryDigest(scopeDir *os.File, sc project.Scope, projs []project.Project, roots []project.ConfigRoot, tasks []project.TaskMapping) (string, error) {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "scope=%s\n", sc)
 
@@ -480,33 +554,54 @@ func computeRegistryDigest(scopeDir *os.File, sc project.Scope, projs []project.
 			continue
 		}
 		taskDir, exists, err := project.OpenTaskDirAtReadOnly(scopeDir, "checkpoints", t.ProjectID, t.TaskID)
-		if err != nil || !exists || taskDir == nil {
+		if err != nil {
+			return "", err
+		}
+		if !exists || taskDir == nil {
 			continue
 		}
 		entries, rErr := taskDir.ReadDir(-1)
-		if rErr == nil {
-			names := make([]string, 0, len(entries))
-			for _, ent := range entries {
-				if strings.HasPrefix(ent.Name(), "chk_") && strings.HasSuffix(ent.Name(), ".json") {
-					names = append(names, ent.Name())
-				}
+		if rErr != nil {
+			_ = taskDir.Close()
+			return "", rErr
+		}
+		names := make([]string, 0, len(entries))
+		for _, ent := range entries {
+			if strings.HasPrefix(ent.Name(), "chk_") && strings.HasSuffix(ent.Name(), ".json") {
+				names = append(names, ent.Name())
 			}
-			sort.Strings(names)
-			for _, name := range names {
-				var st syscall.Stat_t
-				fd, oErr := syscall.Openat(int(taskDir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-				if oErr == nil {
-					if syscall.Fstat(fd, &st) == nil {
-						_, _ = fmt.Fprintf(h, "c:%s:%s:%d:%d:%d\n", t.TaskID, name, st.Size, st.Mtim.Sec, st.Mtim.Nsec)
-					}
-					_ = syscall.Close(fd)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fd, oErr := syscall.Openat(int(taskDir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+			if oErr != nil {
+				_ = taskDir.Close()
+				if errors.Is(oErr, syscall.ELOOP) || errors.Is(oErr, syscall.ENXIO) {
+					return "", fmt.Errorf("%w: checkpoint %s must not be a symlink or special file", project.ErrInsecurePermissions, name)
 				}
+				return "", fmt.Errorf("open checkpoint %s: %w", name, oErr)
 			}
+			var st syscall.Stat_t
+			sErr := syscall.Fstat(fd, &st)
+			_ = syscall.Close(fd)
+			if sErr != nil {
+				_ = taskDir.Close()
+				return "", fmt.Errorf("fstat checkpoint %s: %w", name, sErr)
+			}
+			if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+				_ = taskDir.Close()
+				return "", fmt.Errorf("%w: checkpoint %s must be a regular file", project.ErrInsecurePermissions, name)
+			}
+			if mode := st.Mode & 0o7777; mode != exactFileModePerm {
+				_ = taskDir.Close()
+				return "", fmt.Errorf("%w: checkpoint %s has mode %04o, want %04o", project.ErrInsecurePermissions, name, mode, exactFileModePerm)
+			}
+			_, _ = fmt.Fprintf(h, "c:%s:%s:%d:%d:%d\n", t.TaskID, name, st.Size, st.Mtim.Sec, st.Mtim.Nsec)
 		}
 		_ = taskDir.Close()
 	}
 
-	return hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func collectChecklistStamps(projs []project.Project) []FileStamp {

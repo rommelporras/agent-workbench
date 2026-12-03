@@ -107,14 +107,17 @@ type HandoffSummary struct {
 
 // ChecklistDoc represents one allowlisted repository Markdown checklist file.
 type ChecklistDoc struct {
-	RelPath    string          `json:"rel_path"`
-	Status     string          `json:"status"`
-	Reason     string          `json:"reason,omitempty"`
-	OpenCount  int             `json:"open_count"`
-	DoneCount  int             `json:"done_count"`
-	TotalCount int             `json:"total_count"`
-	Truncated  bool            `json:"truncated"`
-	Items      []ChecklistItem `json:"items"`
+	RelPath       string          `json:"rel_path"`
+	Status        string          `json:"status"`
+	Reason        string          `json:"reason,omitempty"`
+	OpenCount     int             `json:"open_count"`
+	DoneCount     int             `json:"done_count"`
+	TotalCount    int             `json:"total_count"`
+	Truncated     bool            `json:"truncated"`
+	Items         []ChecklistItem `json:"items"`
+	FileExists    bool            `json:"-"`
+	FileSize      int64           `json:"-"`
+	FileMtimeNano int64           `json:"-"`
 }
 
 // ChecklistItem is one parsed Markdown task list entry (`- [ ]` or `- [x]`).
