@@ -299,5 +299,6 @@ type ScopeInspection struct {
 	Projects       int
 	ConfigRoots    int
 	Tasks          int
+	UsageRoots     int
 	UnhealthyRoots []string
 }

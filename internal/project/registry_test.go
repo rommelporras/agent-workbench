@@ -1108,3 +1108,55 @@ func TestResolveGitRepoIgnoresHostileInheritedGitConfig(t *testing.T) {
 		t.Fatalf("RepoPath = %s, want %s (must ignore inherited GIT_WORK_TREE/GIT_DIR)", res.RepoPath, repo)
 	}
 }
+
+func TestInspectScopeReadOnly_UsageRootsValidation(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validUsageDir := filepath.Join(base, "usage-valid")
+	missingUsageDir := filepath.Join(base, "usage-missing")
+	if err := os.MkdirAll(validUsageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	writeUsageRoots := func(payload string) {
+		if err := store.WithScopeWriteLock(ScopePersonal, func(scopeDir *os.File) error {
+			regDir, _, err := OpenDirAtReadOnly(int(scopeDir.Fd()), "registry")
+			if err != nil {
+				return err
+			}
+			defer regDir.Close()
+			return WriteBytesAtomicAt(regDir, "usage-roots.json", []byte(payload))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Valid usage root passes cleanly; missing root surfaces in UnhealthyRoots.
+	writeUsageRoots(`{"schema_version":1,"roots":[` +
+		`{"schema_version":1,"id":"use_0011223344556677","scope":"personal","tool":"claude-code","resolved_path":` + `"` + validUsageDir + `"},` +
+		`{"schema_version":1,"id":"use_8899aabbccddeeff","scope":"personal","tool":"codex-cli","resolved_path":` + `"` + missingUsageDir + `"}` +
+		`]}`)
+	insp, err := store.InspectScopeReadOnly(ScopePersonal)
+	if err != nil {
+		t.Fatalf("InspectScopeReadOnly: %v", err)
+	}
+	if insp.UsageRoots != 2 || len(insp.UnhealthyRoots) != 1 || !strings.Contains(insp.UnhealthyRoots[0], "use_8899aabbccddeeff") {
+		t.Fatalf("unexpected usage-roots inspection: %+v", insp)
+	}
+
+	// 2. Wrong scope or invalid ID fails closed with ErrUnsupportedSchema.
+	writeUsageRoots(`{"schema_version":1,"roots":[{"schema_version":1,"id":"use_0011223344556677","scope":"work","tool":"claude-code","resolved_path":` + `"` + validUsageDir + `"}]}`)
+	if _, err := store.InspectScopeReadOnly(ScopePersonal); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("expected ErrUnsupportedSchema for scope mismatch, got %v", err)
+	}
+
+	// 3. Corrupt JSON fails closed with ErrUnsupportedSchema.
+	writeUsageRoots(`{bad`)
+	if _, err := store.InspectScopeReadOnly(ScopePersonal); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("expected ErrUnsupportedSchema for corrupt usage-roots.json, got %v", err)
+	}
+}

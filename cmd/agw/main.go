@@ -22,6 +22,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/board"
 	"github.com/agent-workbench/agent-workbench/internal/configstudio"
 	"github.com/agent-workbench/agent-workbench/internal/executil"
+	"github.com/agent-workbench/agent-workbench/internal/gc"
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/mcp"
@@ -68,6 +69,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runStats(args[1:], stdout, stderr)
 	case "mcp":
 		return runMCP(args[1:], stdout, stderr)
+	case "gc":
+		return runGC(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "agw %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -96,6 +99,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  agw search [--scope personal|work] [--kind project|task|checklist|config] [--limit 25] [--rebuild] [--json] <query>")
 	fmt.Fprintln(w, "  agw stats [<add-root|list-roots|disable-root>] [flags]")
 	fmt.Fprintln(w, "  agw mcp serve --scope <personal|work>")
+	fmt.Fprintln(w, "  agw gc --scope <personal|work> [--apply] [--max-age-days 30] [--prune-snapshots] [--json]")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
 	fmt.Fprintln(w, "  agw version")
 }
@@ -850,9 +854,9 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 				registryStatus = fmt.Sprintf("unhealthy (%d broken roots: %s)", len(unhealthy), strings.Join(unhealthy, "; "))
 				exitCode = 1
 			} else {
-				registryStatus = fmt.Sprintf("ok (personal=%d projects/%d configs/%d tasks, work=%d projects/%d configs/%d tasks)",
-					pInsp.Projects, pInsp.ConfigRoots, pInsp.Tasks,
-					wInsp.Projects, wInsp.ConfigRoots, wInsp.Tasks)
+				registryStatus = fmt.Sprintf("ok (personal=%d projects/%d configs/%d tasks/%d usage_roots, work=%d projects/%d configs/%d tasks/%d usage_roots)",
+					pInsp.Projects, pInsp.ConfigRoots, pInsp.Tasks, pInsp.UsageRoots,
+					wInsp.Projects, wInsp.ConfigRoots, wInsp.Tasks, wInsp.UsageRoots)
 			}
 		}
 	}
@@ -1679,6 +1683,67 @@ func reorderSearchFlagArgs(args []string) []string {
 		positional = append(positional, arg)
 	}
 	return append(flags, positional...)
+}
+
+func runGC(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "target scope (personal|work)")
+	apply := fs.Bool("apply", false, "apply deletions/pruning (default is dry-run)")
+	maxAgeDays := fs.Int("max-age-days", gc.DefaultMaxAgeDays, "max age in days for restore previews")
+	pruneSnapshots := fs.Bool("prune-snapshots", false, "run bounded git gc --prune=now on snapshots/configs.git")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	sc := project.Scope(strings.TrimSpace(*scopeStr))
+	if !project.ValidScope(sc) {
+		fmt.Fprintf(stderr, "error: --scope is required (personal or work)\n")
+		return 2
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	gcSvc, err := gc.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	rep, err := gcSvc.Run(context.Background(), gc.Options{
+		Scope:          sc,
+		Apply:          *apply,
+		MaxAgeDays:     *maxAgeDays,
+		PruneSnapshots: *pruneSnapshots,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		if errors.Is(err, project.ErrInvalidInput) {
+			return 2
+		}
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(rep)
+		return 0
+	}
+
+	mode := "dry-run"
+	if !rep.DryRun {
+		mode = "applied"
+	}
+	fmt.Fprintf(stdout, "gc (%s): scope=%s candidates=%d deleted=%d reclaimed_bytes=%d snapshots_pruned=%t\n",
+		mode, rep.Scope, len(rep.Candidates), rep.DeletedCount, rep.ReclaimedBytes, rep.SnapshotsPruned)
+	for _, c := range rep.Candidates {
+		fmt.Fprintf(stdout, "  [%s] %s %s (%s, %d bytes)\n", c.Action, c.Target, c.RelPath, c.Reason, c.SizeBytes)
+	}
+	return 0
 }
 
 func runStats(args []string, stdout, stderr io.Writer) int {

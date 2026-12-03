@@ -878,6 +878,10 @@ func (s *Store) InspectScopeReadOnly(scope Scope) (ScopeInspection, error) {
 	if err != nil {
 		return ScopeInspection{}, err
 	}
+	usageRoots, err := s.readUsageRootsAt(lk.regDir, scope)
+	if err != nil {
+		return ScopeInspection{}, err
+	}
 
 	var unhealthy []string
 	for _, p := range projs.Projects {
@@ -909,6 +913,17 @@ func (s *Store) InspectScopeReadOnly(scope Scope) (ScopeInspection, error) {
 			unhealthy = append(unhealthy, fmt.Sprintf("config_root %s (%s): resolved target drifted (expected %s, got %s)", c.ID, c.LogicalPath, c.ExpectedResolvedPath, resolved))
 		}
 	}
+	for _, u := range usageRoots.Roots {
+		if u.Disabled {
+			continue
+		}
+		dirF, err := OpenAbsDirChainNoFollow(u.ResolvedPath)
+		if err != nil {
+			unhealthy = append(unhealthy, fmt.Sprintf("usage_root %s (%s): %v", u.ID, u.ResolvedPath, err))
+			continue
+		}
+		_ = dirF.Close()
+	}
 
 	return ScopeInspection{
 		Scope:          scope,
@@ -916,8 +931,63 @@ func (s *Store) InspectScopeReadOnly(scope Scope) (ScopeInspection, error) {
 		Projects:       len(projs.Projects),
 		ConfigRoots:    len(cfgs.ConfigRoots),
 		Tasks:          len(tasks.Tasks),
+		UsageRoots:     len(usageRoots.Roots),
 		UnhealthyRoots: unhealthy,
 	}, nil
+}
+
+type usageRootRecord struct {
+	SchemaVersion int    `json:"schema_version"`
+	ID            string `json:"id"`
+	Scope         Scope  `json:"scope"`
+	Tool          string `json:"tool"`
+	ResolvedPath  string `json:"resolved_path"`
+	Disabled      bool   `json:"disabled,omitempty"`
+}
+
+type usageRootStoreRecord struct {
+	SchemaVersion int               `json:"schema_version"`
+	Roots         []usageRootRecord `json:"roots"`
+}
+
+func isValidUsageTool(tool string) bool {
+	switch tool {
+	case "claude-code", "codex-cli", "kiro-cli", "agy-cli", "generic-jsonl":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Store) readUsageRootsAt(regDir *os.File, scope Scope) (usageRootStoreRecord, error) {
+	return readJSONFileAt(regDir, "usage-roots.json", usageRootStoreRecord{
+		SchemaVersion: SchemaVersion,
+		Roots:         []usageRootRecord{},
+	}, func(st usageRootStoreRecord) error {
+		seen := make(map[string]bool, len(st.Roots))
+		for i, r := range st.Roots {
+			if r.SchemaVersion != SchemaVersion {
+				return fmt.Errorf("%w: usage_root[%d] schema_version=%d", ErrUnsupportedSchema, i, r.SchemaVersion)
+			}
+			if !IsValidOpaqueID(r.ID, "use_") {
+				return fmt.Errorf("%w: usage_root[%d] invalid id %q", ErrUnsupportedSchema, i, r.ID)
+			}
+			if seen[r.ID] {
+				return fmt.Errorf("%w: duplicate usage_root id %q", ErrUnsupportedSchema, r.ID)
+			}
+			seen[r.ID] = true
+			if r.Scope != scope {
+				return fmt.Errorf("%w: usage_root %s scope=%q in %s store", ErrUnsupportedSchema, r.ID, r.Scope, scope)
+			}
+			if !isValidUsageTool(r.Tool) {
+				return fmt.Errorf("%w: usage_root %s invalid tool %q", ErrUnsupportedSchema, r.ID, r.Tool)
+			}
+			if !filepath.IsAbs(r.ResolvedPath) {
+				return fmt.Errorf("%w: usage_root %s resolved_path %q must be absolute", ErrUnsupportedSchema, r.ID, r.ResolvedPath)
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) readProjectsAt(regDir *os.File, scope Scope) (ProjectStore, error) {
