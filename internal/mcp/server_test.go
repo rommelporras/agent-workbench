@@ -314,3 +314,69 @@ func TestMCPServer_ScopePinningSanitizedHandoffAndZeroDiskWrites(t *testing.T) {
 		t.Fatalf("expected ReadSanitizedHandoff to raise floor to sensitive, got class=%q err=%v", sanitized.EffectiveClassification, err)
 	}
 }
+
+func TestMCPServer_SearchWorkbenchTool(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	pRepo := filepath.Join(base, "p-repo")
+	wRepo := filepath.Join(base, "w-repo")
+	initTestRepo(t, pRepo)
+	initTestRepo(t, wRepo)
+	if err := os.WriteFile(filepath.Join(pRepo, "TODO.md"), []byte("# Personal\n- [ ] Personal search target\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wRepo, "TODO.md"), []byte("# Work\n- [ ] Work secret target\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddProject(project.AddProjectInput{
+		Scope: project.ScopePersonal, Name: "p-proj", RepoPath: pRepo, AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddProject(project.AddProjectInput{
+		Scope: project.ScopeWork, Name: "w-proj", RepoPath: wRepo, AllowedAgents: []string{"kiro-cli"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(project.ScopePersonal, "test", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_workbench","arguments":{"q":"target","kind":"checklist","limit":10}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_workbench","arguments":{"q":"Work secret target"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_workbench","arguments":{"q":"target","extra":1}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d:\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], `"search_workbench"`) {
+		t.Fatalf("tools/list missing search_workbench: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `Personal search target`) || strings.Contains(lines[1], `Work secret target`) {
+		t.Fatalf("search_workbench violated scope pinning: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], `\"total_matches\":0`) || !strings.Contains(lines[2], `\"hits\":[]`) {
+		t.Fatalf("work item leaked into personal search_workbench: %s", lines[2])
+	}
+	if !strings.Contains(lines[3], `"isError":true`) {
+		t.Fatalf("expected tool error for unknown argument, got %s", lines[3])
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "personal", "cache")); !os.IsNotExist(err) {
+		t.Fatalf("MCP search_workbench must not create cache/, got %v", err)
+	}
+}

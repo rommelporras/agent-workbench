@@ -15,6 +15,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/redaction"
+	"github.com/agent-workbench/agent-workbench/internal/search"
 )
 
 // Server implements a scope-pinned, strictly read-only stdio MCP server.
@@ -23,6 +24,7 @@ type Server struct {
 	version    string
 	store      *project.Store
 	board      *board.Service
+	search     *search.Service
 	analytics  *analytics.Service
 	redactions *redaction.Service
 }
@@ -43,6 +45,10 @@ func NewServer(scope project.Scope, version string, store *project.Store) (*Serv
 	if err != nil {
 		return nil, err
 	}
+	sSvc, err := search.NewService(store, bSvc)
+	if err != nil {
+		return nil, err
+	}
 	aSvc, err := analytics.NewService(store)
 	if err != nil {
 		return nil, err
@@ -56,6 +62,7 @@ func NewServer(scope project.Scope, version string, store *project.Store) (*Serv
 		version:    version,
 		store:      store,
 		board:      bSvc,
+		search:     sSvc,
 		analytics:  aSvc,
 		redactions: rSvc,
 	}, nil
@@ -255,6 +262,20 @@ func toolDefinitions() []ToolDefinition {
 			},
 		},
 		{
+			Name:        "search_workbench",
+			Description: "Search safe Workbench project, task, checklist, and config-root metadata in the pinned scope.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"q":     map[string]any{"type": "string", "minLength": 1, "maxLength": search.MaxQueryBytes},
+					"kind":  map[string]any{"type": "string", "enum": []string{search.KindProject, search.KindTask, search.KindChecklist, search.KindConfig}},
+					"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": search.MaxLimit},
+				},
+				"required":             []string{"q"},
+				"additionalProperties": false,
+			},
+		},
+		{
 			Name:        "get_sanitized_handoff",
 			Description: "Read a scan-verified, policy-checked sanitized handoff export in the pinned scope.",
 			InputSchema: map[string]any{
@@ -326,6 +347,28 @@ func (s *Server) handleToolsCall(ctx context.Context, req Request) *Response {
 			days = *args.Days
 		}
 		payload, callErr = s.analytics.Summarize(analytics.QueryOptions{Days: days}, s.scope)
+	case "search_workbench":
+		var args struct {
+			Q     string `json:"q"`
+			Kind  string `json:"kind"`
+			Limit *int   `json:"limit"`
+		}
+		if err := decodeStrict(params.Arguments, &args); err != nil {
+			return toolErrorResp(req.ID, "invalid search_workbench arguments")
+		}
+		limit := 0
+		if args.Limit != nil {
+			if *args.Limit < 1 || *args.Limit > search.MaxLimit {
+				return toolErrorResp(req.ID, fmt.Sprintf("invalid limit %d (must be 1..%d)", *args.Limit, search.MaxLimit))
+			}
+			limit = *args.Limit
+		}
+		payload, callErr = s.search.Search(ctx, search.QueryOptions{
+			Query:    args.Q,
+			Kind:     args.Kind,
+			Limit:    limit,
+			ReadOnly: true,
+		}, s.scope)
 	case "get_sanitized_handoff":
 		var args struct {
 			HandoffID   string `json:"handoff_id"`

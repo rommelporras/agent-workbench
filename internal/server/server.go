@@ -23,6 +23,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/redaction"
+	"github.com/agent-workbench/agent-workbench/internal/search"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/snapshots"
 )
@@ -51,6 +52,7 @@ type Server struct {
 	opts         Options
 	handoffs     *handoff.Service
 	board        *board.Service
+	search       *search.Service
 	analytics    *analytics.Service
 	redactions   *redaction.Service
 	configStudio *configstudio.Service
@@ -82,6 +84,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 
 	var hSvc *handoff.Service
 	var bSvc *board.Service
+	var searchSvc *search.Service
 	var aSvc *analytics.Service
 	var rSvc *redaction.Service
 	var csSvc *configstudio.Service
@@ -94,6 +97,10 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 			return nil, err
 		}
 		bSvc, err = board.NewService(opts.Store, hSvc)
+		if err != nil {
+			return nil, err
+		}
+		searchSvc, err = search.NewService(opts.Store, bSvc)
 		if err != nil {
 			return nil, err
 		}
@@ -128,6 +135,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		opts:         opts,
 		handoffs:     hSvc,
 		board:        bSvc,
+		search:       searchSvc,
 		analytics:    aSvc,
 		redactions:   rSvc,
 		configStudio: csSvc,
@@ -146,6 +154,7 @@ func NewWithOptions(auth security.Authority, version string, staticFS fs.FS, log
 		{muxPattern: "/api/v1/projects", handler: s.handleProjects, spec: security.RouteSpec{Template: "/api/v1/projects", Methods: []string{http.MethodGet, http.MethodHead}}},
 		{muxPattern: "/api/v1/projects/", handler: s.handleProjectByID, spec: security.RouteSpec{Template: "/api/v1/projects/{id}", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidProjectID}},
 		{muxPattern: "/api/v1/board", handler: s.handleBoard, spec: security.RouteSpec{Template: "/api/v1/board", Methods: []string{http.MethodGet, http.MethodHead}}},
+		{muxPattern: "/api/v1/search", handler: s.handleSearch, spec: security.RouteSpec{Template: "/api/v1/search", Methods: []string{http.MethodGet, http.MethodHead}}},
 		{muxPattern: "/api/v1/stats", handler: s.handleStats, spec: security.RouteSpec{Template: "/api/v1/stats", Methods: []string{http.MethodGet, http.MethodHead}}},
 		{muxPattern: "/api/v1/config-roots", handler: s.handleConfigRoots, spec: security.RouteSpec{Template: "/api/v1/config-roots", Methods: []string{http.MethodGet, http.MethodHead}}},
 		{muxPattern: "/api/v1/config-roots/", handler: s.handleConfigRootSubroute, spec: security.RouteSpec{Template: "/api/v1/config-roots/{id}/files", Methods: []string{http.MethodGet, http.MethodHead}, ParamValidator: project.IsValidConfigRootID}},
@@ -399,6 +408,58 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, r, http.StatusOK, b)
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	scopes, ok := s.resolveRequestedScopes(w, r)
+	if !ok {
+		return
+	}
+	query, qerr := url.ParseQuery(r.URL.RawQuery)
+	if qerr != nil {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "malformed query string"})
+		return
+	}
+	var q string
+	if vals, hasQ := query["q"]; hasQ {
+		if len(vals) != 1 {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid q"})
+			return
+		}
+		q = vals[0]
+	}
+	var kind string
+	if vals, hasKind := query["kind"]; hasKind {
+		if len(vals) != 1 {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid kind"})
+			return
+		}
+		kind = vals[0]
+	}
+	limit := 0
+	if vals, hasLimit := query["limit"]; hasLimit {
+		if len(vals) != 1 || strings.TrimSpace(vals[0]) == "" {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid limit"})
+			return
+		}
+		parsed, err := strconv.Atoi(strings.TrimSpace(vals[0]))
+		if err != nil || parsed < 1 || parsed > search.MaxLimit {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid limit"})
+			return
+		}
+		limit = parsed
+	}
+	resp, err := s.search.Search(r.Context(), search.QueryOptions{
+		Query:    q,
+		Kind:     kind,
+		Limit:    limit,
+		ReadOnly: true,
+	}, scopes...)
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, resp)
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {

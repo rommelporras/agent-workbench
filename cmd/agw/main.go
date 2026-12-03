@@ -27,6 +27,7 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/mcp"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/redaction"
+	"github.com/agent-workbench/agent-workbench/internal/search"
 	"github.com/agent-workbench/agent-workbench/internal/security"
 	"github.com/agent-workbench/agent-workbench/internal/server"
 	"github.com/agent-workbench/agent-workbench/internal/snapshots"
@@ -61,6 +62,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runHandoff(args[1:], stdout, stderr)
 	case "board":
 		return runBoard(args[1:], stdout, stderr)
+	case "search":
+		return runSearch(args[1:], stdout, stderr)
 	case "stats":
 		return runStats(args[1:], stdout, stderr)
 	case "mcp":
@@ -90,6 +93,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  agw validator <add|list|disable|run> [flags]")
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
 	fmt.Fprintln(w, "  agw board [--scope personal|work] [--project <id>] [--drift] [--json]")
+	fmt.Fprintln(w, "  agw search [--scope personal|work] [--kind project|task|checklist|config] [--limit 25] [--rebuild] [--json] <query>")
 	fmt.Fprintln(w, "  agw stats [<add-root|list-roots|disable-root>] [flags]")
 	fmt.Fprintln(w, "  agw mcp serve --scope <personal|work>")
 	fmt.Fprintln(w, "  agw doctor [--port 47821]")
@@ -1575,6 +1579,106 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func runSearch(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	scopeStr := fs.String("scope", "", "optional scope filter (personal|work)")
+	kind := fs.String("kind", "", "optional kind filter (project|task|checklist|config)")
+	limit := fs.Int("limit", search.DefaultLimit, "max hits to return (1..100)")
+	rebuild := fs.Bool("rebuild", false, "force rebuild of per-scope disposable search cache")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	normalizedArgs := reorderSearchFlagArgs(args)
+	if err := fs.Parse(normalizedArgs); err != nil {
+		return 2
+	}
+	if fs.NArg() == 0 {
+		fmt.Fprintln(stderr, "error: search query is required")
+		return 2
+	}
+	query := strings.Join(fs.Args(), " ")
+
+	var scopes []project.Scope
+	if s := strings.TrimSpace(*scopeStr); s != "" {
+		sc := project.Scope(s)
+		if !project.ValidScope(sc) {
+			fmt.Fprintf(stderr, "error: invalid scope %q (must be personal or work)\n", s)
+			return 2
+		}
+		scopes = []project.Scope{sc}
+	}
+
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	hSvc, err := handoff.NewService(store)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	bSvc, err := board.NewService(store, hSvc)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	sSvc, err := search.NewService(store, bSvc)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	resp, err := sSvc.Search(context.Background(), search.QueryOptions{
+		Query:   query,
+		Kind:    strings.TrimSpace(*kind),
+		Limit:   *limit,
+		Rebuild: *rebuild,
+	}, scopes...)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		if search.IsInvalidInput(err) {
+			return 2
+		}
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(resp)
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "search: query=%q matches=%d shown=%d truncated=%t\n",
+		resp.Query, resp.TotalMatches, len(resp.Hits), resp.Truncated)
+	for _, h := range resp.Hits {
+		fmt.Fprintf(stdout, "  [%s] (%s/%s score=%d) %s — %s\n",
+			h.Scope, h.Kind, h.MatchType, h.Score, h.Title, h.Subtitle)
+	}
+	return 0
+}
+
+func reorderSearchFlagArgs(args []string) []string {
+	var flags []string
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			flags = append(flags, arg)
+			name := strings.TrimLeft(arg, "-")
+			if !strings.Contains(name, "=") && (name == "scope" || name == "kind" || name == "limit") && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positional = append(positional, arg)
+	}
+	return append(flags, positional...)
 }
 
 func runStats(args []string, stdout, stderr io.Writer) int {
