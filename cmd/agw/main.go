@@ -1726,17 +1726,24 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 		PruneSnapshots: *pruneSnapshots,
 	})
 	if err != nil {
+		if rep.DeletedCount > 0 || len(rep.Candidates) > 0 {
+			printGCReport(stdout, rep, *jsonOut)
+		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		if errors.Is(err, project.ErrInvalidInput) {
 			return 2
 		}
 		return 1
 	}
-	if *jsonOut {
-		_ = json.NewEncoder(stdout).Encode(rep)
-		return 0
-	}
+	printGCReport(stdout, rep, *jsonOut)
+	return 0
+}
 
+func printGCReport(stdout io.Writer, rep gc.Report, jsonOut bool) {
+	if jsonOut {
+		_ = json.NewEncoder(stdout).Encode(rep)
+		return
+	}
 	mode := "dry-run"
 	if !rep.DryRun {
 		mode = "applied"
@@ -1746,7 +1753,6 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 	for _, c := range rep.Candidates {
 		fmt.Fprintf(stdout, "  [%s] %s %s (%s, %d bytes)\n", c.Action, c.Target, c.RelPath, c.Reason, c.SizeBytes)
 	}
-	return 0
 }
 
 func runStats(args []string, stdout, stderr io.Writer) int {

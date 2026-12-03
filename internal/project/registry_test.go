@@ -1160,3 +1160,39 @@ func TestInspectScopeReadOnly_UsageRootsValidation(t *testing.T) {
 		t.Fatalf("expected ErrUnsupportedSchema for corrupt usage-roots.json, got %v", err)
 	}
 }
+
+func TestLockLossDetectionIncludesCacheDir(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	store, err := NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithScopeWriteLock(ScopePersonal, func(scopeDir *os.File) error {
+		cacheDir, err := EnsurePrivateDirAt(int(scopeDir.Fd()), "cache")
+		if err != nil {
+			return err
+		}
+		defer cacheDir.Close()
+		return WriteBytesAtomicAt(cacheDir, "search-index.json", []byte(`{}`))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold original .lock FD while unlinking .lock path.
+	lockPath := filepath.Join(stateDir, "personal", ".lock")
+	origFD, err := syscall.Open(lockPath, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(origFD)
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.WithScopeReadLock(ScopePersonal, func(*os.File, bool) error { return nil }); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("expected ErrInsecurePermissions on read with cache/ and missing .lock, got %v", err)
+	}
+	if err := store.WithScopeWriteLock(ScopePersonal, func(*os.File) error { return nil }); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("expected ErrInsecurePermissions on write with cache/ and missing .lock, got %v", err)
+	}
+}

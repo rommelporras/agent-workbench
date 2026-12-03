@@ -252,3 +252,168 @@ func TestGC_PruneSnapshotsGit(t *testing.T) {
 		t.Fatalf("expected configs.git/HEAD mode 0600 after gc, got %04o", st.Mode&0o7777)
 	}
 }
+
+func initBareTestGit(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "init", "--bare", dir)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=/nonexistent",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"LC_ALL=C",
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, out)
+	}
+	if err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return os.Chmod(path, 0o700)
+		}
+		return os.Chmod(path, 0o600)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGC_RejectsRedirectedAndDisallowedGitConfigAndHardlinkAndInsecureMode(t *testing.T) {
+	store, stateDir := seedScopeLayout(t)
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	snapsDir := filepath.Join(stateDir, "personal", "snapshots")
+	if err := os.MkdirAll(snapsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(snapsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configsGit := filepath.Join(snapsDir, "configs.git")
+	initBareTestGit(t, configsGit)
+
+	// 1. Standalone bare repo check: commondir redirect rejected before touching other repo.
+	otherRepo := filepath.Join(t.TempDir(), "other.git")
+	initBareTestGit(t, otherRepo)
+	commondirPath := filepath.Join(configsGit, "commondir")
+	if err := os.WriteFile(commondirPath, []byte(otherRepo+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Run(ctx, Options{Scope: project.ScopePersonal, Apply: true, PruneSnapshots: true}); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("expected ErrInsecurePermissions on commondir redirect, got %v", err)
+	}
+	_ = os.Remove(commondirPath)
+
+	// 2. Disallowed [maintenance] / core.fsmonitor in configs.git/config rejected without starting Git.
+	cfgPath := filepath.Join(configsGit, "config")
+	origCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, append(origCfg, []byte("[maintenance]\n\tauto = true\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", "") // Ensure git cannot even be spawned.
+	if _, err := svc.Run(ctx, Options{Scope: project.ScopePersonal, Apply: true, PruneSnapshots: true}); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("expected ErrInsecurePermissions on disallowed [maintenance], got %v", err)
+	}
+	if err := os.WriteFile(cfgPath, origCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Hard-linked file in configs.git rejected during preflight; external mode unchanged.
+	extFile := filepath.Join(t.TempDir(), "external.txt")
+	if err := os.WriteFile(extFile, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(extFile, 0o600)
+	hardLink := filepath.Join(configsGit, "linked-marker")
+	if err := os.Link(extFile, hardLink); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(extFile, 0o644)
+	if _, err := svc.Run(ctx, Options{Scope: project.ScopePersonal, Apply: true, PruneSnapshots: true}); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("expected ErrInsecurePermissions on hard-linked file, got %v", err)
+	}
+	var extSt syscall.Stat_t
+	if err := syscall.Stat(extFile, &extSt); err != nil {
+		t.Fatal(err)
+	}
+	if extSt.Mode&0o7777 != 0o644 {
+		t.Fatalf("expected external file to retain 0644 mode, got %04o", extSt.Mode&0o7777)
+	}
+	_ = os.Remove(hardLink)
+
+	// 13. Insecure 0644 preview alongside valid 0600 candidate fails closed with zero deletions.
+	previewsDir := filepath.Join(stateDir, "personal", "restores", "previews")
+	if err := os.MkdirAll(previewsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(stateDir, "personal", "restores"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	expiredJSON, _ := json.Marshal(map[string]any{"expires_at": time.Now().UTC().Add(-1 * time.Hour)})
+	validCand := filepath.Join(previewsDir, "rst_0011223344556677.json")
+	badPermCand := filepath.Join(previewsDir, "rst_8899aabbccddeeff.json")
+	if err := os.WriteFile(validCand, expiredJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badPermCand, expiredJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(badPermCand, 0o644)
+	if _, err := svc.Run(ctx, Options{Scope: project.ScopePersonal, Apply: true}); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("expected ErrInsecurePermissions on 0644 preview, got %v", err)
+	}
+	if _, err := os.Stat(validCand); err != nil {
+		t.Fatalf("valid candidate must not be deleted when insecure sibling fails preflight: %v", err)
+	}
+}
+
+func TestGC_ReturnsPartialReportWhenGitGCFailsAfterDeletion(t *testing.T) {
+	store, stateDir := seedScopeLayout(t)
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	previewsDir := filepath.Join(stateDir, "personal", "restores", "previews")
+	if err := os.MkdirAll(previewsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(stateDir, "personal", "restores"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	expiredJSON, _ := json.Marshal(map[string]any{"expires_at": time.Now().UTC().Add(-1 * time.Hour)})
+	if err := os.WriteFile(filepath.Join(previewsDir, "rst_0011223344556677.json"), expiredJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	snapsDir := filepath.Join(stateDir, "personal", "snapshots")
+	if err := os.MkdirAll(snapsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(snapsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initBareTestGit(t, filepath.Join(snapsDir, "configs.git"))
+
+	// Force git lookup failure during maintenance after preview deletion succeeds.
+	t.Setenv("PATH", "")
+	rep, err := svc.Run(ctx, Options{Scope: project.ScopePersonal, Apply: true, PruneSnapshots: true})
+	if err == nil {
+		t.Fatal("expected error when git binary is unavailable")
+	}
+	if rep.DeletedCount != 1 || len(rep.Candidates) != 1 {
+		t.Fatalf("expected partial report with DeletedCount=1, got %+v", rep)
+	}
+}

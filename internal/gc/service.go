@@ -97,7 +97,13 @@ func (s *Service) Run(ctx context.Context, opts Options) (Report, error) {
 		})
 	}
 	if runErr != nil {
-		return Report{}, runErr
+		sort.Slice(rep.Candidates, func(i, j int) bool {
+			if rep.Candidates[i].Target != rep.Candidates[j].Target {
+				return rep.Candidates[i].Target < rep.Candidates[j].Target
+			}
+			return rep.Candidates[i].RelPath < rep.Candidates[j].RelPath
+		})
+		return rep, runErr
 	}
 
 	sort.Slice(rep.Candidates, func(i, j int) bool {
@@ -128,7 +134,7 @@ func (s *Service) processScope(ctx context.Context, scopeDir, lockFile *os.File,
 	var gitDirF *os.File
 	if opts.PruneSnapshots {
 		var err error
-		gitDirF, err = s.preflightSnapshotsGit(scopeDir, opts.Apply, &openDirs)
+		gitDirF, err = s.preflightSnapshotsGit(scopeDir, &openDirs)
 		if err != nil {
 			return err
 		}
@@ -314,7 +320,7 @@ func (s *Service) collectCacheCandidates(scopeDir *os.File, openDirs *[]*os.File
 	return nil
 }
 
-func (s *Service) preflightSnapshotsGit(scopeDir *os.File, tighten bool, openDirs *[]*os.File) (*os.File, error) {
+func (s *Service) preflightSnapshotsGit(scopeDir *os.File, openDirs *[]*os.File) (*os.File, error) {
 	snapshotsDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), "snapshots")
 	if err != nil || !exists || snapshotsDir == nil {
 		return nil, err
@@ -327,10 +333,136 @@ func (s *Service) preflightSnapshotsGit(scopeDir *os.File, tighten bool, openDir
 	}
 	*openDirs = append(*openDirs, gitDirF)
 
-	if err := verifyPrivateTreeAt(gitDirF, tighten); err != nil {
+	// Preflight-validate the entire tree read-only before any unlink or chmod.
+	if err := verifyPrivateTreeAt(gitDirF, false); err != nil {
+		return nil, err
+	}
+	if err := validateStandaloneBareGitRepo(gitDirF); err != nil {
 		return nil, err
 	}
 	return gitDirF, nil
+}
+
+func validateStandaloneBareGitRepo(gitDirF *os.File) error {
+	gitFD := int(gitDirF.Fd())
+	for _, forbidden := range []string{"commondir", "gitdir"} {
+		if fd, err := syscall.Openat(gitFD, forbidden, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); err == nil || !errors.Is(err, os.ErrNotExist) {
+			if err == nil {
+				_ = syscall.Close(fd)
+			}
+			return fmt.Errorf("%w: forbidden redirect file %q in configs.git", project.ErrInsecurePermissions, forbidden)
+		}
+	}
+
+	headF, _, err := openRegularNoFollowAt(gitFD, "HEAD", "configs.git")
+	if err != nil {
+		return fmt.Errorf("%w: configs.git missing valid HEAD: %v", project.ErrInsecurePermissions, err)
+	}
+	_ = headF.Close()
+
+	cfgF, _, err := openRegularNoFollowAt(gitFD, "config", "configs.git")
+	if err != nil {
+		return fmt.Errorf("%w: configs.git missing valid config: %v", project.ErrInsecurePermissions, err)
+	}
+	defer cfgF.Close()
+	if err := validateConfigsGitConfig(cfgF); err != nil {
+		return err
+	}
+
+	for _, reqDir := range []string{"objects", "refs"} {
+		subF, exists, dErr := project.OpenDirAtReadOnly(gitFD, reqDir)
+		if dErr != nil {
+			return dErr
+		}
+		if !exists || subF == nil {
+			return fmt.Errorf("%w: configs.git missing required directory %q", project.ErrInsecurePermissions, reqDir)
+		}
+		if reqDir == "objects" {
+			infoF, infoExists, infoErr := project.OpenDirAtReadOnly(int(subF.Fd()), "info")
+			if infoErr != nil {
+				_ = subF.Close()
+				return infoErr
+			}
+			if infoExists && infoF != nil {
+				for _, alt := range []string{"alternates", "http-alternates"} {
+					if fd, aErr := syscall.Openat(int(infoF.Fd()), alt, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); aErr == nil || !errors.Is(aErr, os.ErrNotExist) {
+						if aErr == nil {
+							_ = syscall.Close(fd)
+						}
+						_ = infoF.Close()
+						_ = subF.Close()
+						return fmt.Errorf("%w: forbidden alternates file %q in configs.git/objects/info", project.ErrInsecurePermissions, alt)
+					}
+				}
+				_ = infoF.Close()
+			}
+		}
+		_ = subF.Close()
+	}
+	return nil
+}
+
+func validateConfigsGitConfig(cfgF *os.File) error {
+	raw, err := io.ReadAll(io.LimitReader(cfgF, 64*1024+1))
+	if err != nil {
+		return fmt.Errorf("read configs.git/config: %w", err)
+	}
+	if len(raw) > 64*1024 {
+		return fmt.Errorf("%w: configs.git/config exceeds 64 KiB", project.ErrInsecurePermissions)
+	}
+
+	section := ""
+	hasBareTrue := false
+	hasFormatZero := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if !strings.HasSuffix(trimmed, "]") {
+				return fmt.Errorf("%w: malformed section header in configs.git/config", project.ErrInsecurePermissions)
+			}
+			secName := strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			if secName != "core" {
+				return fmt.Errorf("%w: disallowed git config section [%s] in configs.git/config", project.ErrInsecurePermissions, secName)
+			}
+			section = secName
+			continue
+		}
+		if section != "core" {
+			return fmt.Errorf("%w: git config entry outside [core] in configs.git/config", project.ErrInsecurePermissions)
+		}
+		eq := strings.IndexByte(trimmed, '=')
+		if eq < 0 {
+			return fmt.Errorf("%w: disallowed valueless key in configs.git/config", project.ErrInsecurePermissions)
+		}
+		key := strings.ToLower(strings.TrimSpace(trimmed[:eq]))
+		val := strings.TrimSpace(trimmed[eq+1:])
+		if idx := strings.IndexAny(val, "#;"); idx >= 0 {
+			val = strings.TrimSpace(val[:idx])
+		}
+		switch key {
+		case "repositoryformatversion":
+			if val != "0" {
+				return fmt.Errorf("%w: unsupported core.repositoryformatversion=%q in configs.git/config", project.ErrInsecurePermissions, val)
+			}
+			hasFormatZero = true
+		case "bare":
+			if !strings.EqualFold(val, "true") {
+				return fmt.Errorf("%w: configs.git/config must set core.bare=true", project.ErrInsecurePermissions)
+			}
+			hasBareTrue = true
+		case "filemode", "sharedrepository", "logallrefupdates", "ignorecase", "precomposeunicode":
+			// Safe bare-repo core keys emitted by git init --bare.
+		default:
+			return fmt.Errorf("%w: disallowed git config key core.%s in configs.git/config", project.ErrInsecurePermissions, key)
+		}
+	}
+	if !hasFormatZero || !hasBareTrue {
+		return fmt.Errorf("%w: configs.git/config missing core.repositoryformatversion=0 or core.bare=true", project.ErrInsecurePermissions)
+	}
+	return nil
 }
 
 func openRegularNoFollowAt(parentFD int, name, dirLabel string) (*os.File, syscall.Stat_t, error) {
@@ -350,6 +482,14 @@ func openRegularNoFollowAt(parentFD int, name, dirLabel string) (*os.File, sysca
 	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		_ = f.Close()
 		return nil, st, fmt.Errorf("%w: %s/%s must be a regular file", project.ErrInsecurePermissions, dirLabel, name)
+	}
+	if st.Nlink != 1 {
+		_ = f.Close()
+		return nil, st, fmt.Errorf("%w: %s/%s must not be hard-linked (nlink=%d)", project.ErrInsecurePermissions, dirLabel, name, st.Nlink)
+	}
+	if mode := st.Mode & 0o7777; mode != 0o600 {
+		_ = f.Close()
+		return nil, st, fmt.Errorf("%w: %s/%s has mode %04o, want 0600", project.ErrInsecurePermissions, dirLabel, name, mode)
 	}
 	return f, st, nil
 }
