@@ -16,6 +16,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./com
 import { CheckpointNotesCard } from "./components/CheckpointNotesCard";
 import { ConfigStudioCard } from "./components/ConfigStudioCard";
 import { SafeMarkdownPreview } from "./components/SafeMarkdownPreview";
+import { SearchCard } from "./components/SearchCard";
 import { TaskBoardCard } from "./components/TaskBoardCard";
 import { UsageStatsCard } from "./components/UsageStatsCard";
 import {
@@ -293,6 +294,7 @@ export default function App() {
             </Card>
           </div>
 
+          {hasEnabledReads && <SearchCard enabledScopes={enabledScopes} />}
           {hasEnabledReads && <TaskBoardCard />}
           {hasEnabledReads && <UsageStatsCard />}
           {hasEnabledReads && <CheckpointNotesCard />}

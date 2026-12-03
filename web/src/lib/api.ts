@@ -512,3 +512,57 @@ export async function fetchStats(scope?: string, days = 30, signal?: AbortSignal
   });
   return readJSON<StatsResponse>(res, "Usage stats fetch");
 }
+
+export type SearchKind = "" | "project" | "task" | "checklist" | "config";
+
+export interface SearchHit {
+  kind: "project" | "task" | "checklist" | "config";
+  scope: string;
+  id: string;
+  project_id?: string;
+  root_id?: string;
+  title: string;
+  subtitle?: string;
+  classification?: string;
+  rel_path?: string;
+  line?: number;
+  done?: boolean;
+  section?: string;
+  tool?: string;
+  surface?: string;
+  allowed_agents?: string[];
+  match_type: string;
+  score: number;
+}
+
+export interface SearchResponse {
+  generated_at: string;
+  scopes: string[];
+  query: string;
+  kind?: string;
+  limit: number;
+  total_matches: number;
+  truncated: boolean;
+  hits: SearchHit[];
+}
+
+export async function fetchSearch(opts: {
+  q: string;
+  scope?: string;
+  kind?: SearchKind;
+  limit?: number;
+  signal?: AbortSignal;
+}): Promise<SearchResponse> {
+  const params = new URLSearchParams();
+  params.set("q", opts.q);
+  if (opts.scope) params.set("scope", opts.scope);
+  if (opts.kind) params.set("kind", opts.kind);
+  if (opts.limit && opts.limit > 0) params.set("limit", String(opts.limit));
+  const res = await fetch(`/api/v1/search?${params}`, {
+    method: "GET",
+    headers: { "X-AGW-Request": "1" },
+    cache: "no-store",
+    signal: opts.signal,
+  });
+  return readJSON<SearchResponse>(res, "Workbench search");
+}

@@ -226,6 +226,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
       const headers = { "X-AGW-Request": "1" };
       const getProjects = await fetch("/api/v1/projects", { headers });
       const getBoard = await fetch("/api/v1/board", { headers });
+      const getSearch = await fetch("/api/v1/search?q=test", { headers });
       const getStats = await fetch("/api/v1/stats", { headers });
       const getHandoffs = await fetch("/api/v1/handoffs", { headers });
       const getConfigs = await fetch("/api/v1/config-roots", { headers });
@@ -242,6 +243,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
       return {
         getProjects: getProjects.status,
         getBoard: getBoard.status,
+        getSearch: getSearch.status,
         getStats: getStats.status,
         getHandoffs: getHandoffs.status,
         getConfigs: getConfigs.status,
@@ -251,6 +253,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
     });
     expect(ceilingStatuses.getProjects).toBe(403);
     expect(ceilingStatuses.getBoard).toBe(403);
+    expect(ceilingStatuses.getSearch).toBe(403);
     expect(ceilingStatuses.getStats).toBe(403);
     expect(ceilingStatuses.getHandoffs).toBe(403);
     expect(ceilingStatuses.getConfigs).toBe(403);
@@ -674,13 +677,14 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       const headers = { "X-AGW-Request": "1" };
       const proj = await fetch("/api/v1/projects?scope=work", { headers });
       const board = await fetch("/api/v1/board?scope=work", { headers });
+      const search = await fetch("/api/v1/search?q=test&scope=work", { headers });
       const stats = await fetch("/api/v1/stats?scope=work", { headers });
       const cfgs = await fetch("/api/v1/config-roots?scope=work", { headers });
       const hofs = await fetch("/api/v1/handoffs?scope=work", { headers });
-      return { proj: proj.status, board: board.status, stats: stats.status, cfgs: cfgs.status, hofs: hofs.status };
+      return { proj: proj.status, board: board.status, search: search.status, stats: stats.status, cfgs: cfgs.status, hofs: hofs.status };
     });
-    expect(scopeStatuses).toEqual({ proj: 403, board: 403, stats: 403, cfgs: 403, hofs: 403 });
-    expect(expected403Count).toBeLessThanOrEqual(5);
+    expect(scopeStatuses).toEqual({ proj: 403, board: 403, search: 403, stats: 403, cfgs: 403, hofs: 403 });
+    expect(expected403Count).toBeLessThanOrEqual(6);
 
     // Landmark, current-page navigation, and sequential heading hierarchy checks.
     await expect(page.locator("header")).toHaveCount(1);
@@ -829,6 +833,54 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await statsCard.getByRole("button", { name: "7d", exact: true }).click();
     await expect(statsCard.getByRole("button", { name: "7d", exact: true })).toHaveAttribute("aria-pressed", "true");
     await expect(statsCard).toContainText("321 in / 123 out");
+
+    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+      await page.setViewportSize(vp);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+      expect(overflow, `horizontal overflow at ${vp.width}`).toBe(false);
+    }
+
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
+  test("Phase 3A SearchCard searches enabled scope, filters kinds, escapes XSS, and avoids horizontal overflow", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+
+    const searchCard = page.getByTestId("search-card");
+    await expect(searchCard).toBeVisible();
+
+    const input = searchCard.getByLabel("Search Workbench");
+    await input.fill("board");
+    await searchCard.getByRole("button", { name: "Search", exact: true }).click();
+
+    const results = searchCard.getByTestId("search-results");
+    await expect(results).toBeVisible();
+    await expect(results).toContainText("Ship task board");
+    await expect(results).not.toContainText("secret-work-board-item");
+    await expect(results).not.toContainText("hidden-work-secret-proj");
+
+    const tasksBtn = searchCard.getByRole("button", { name: "Tasks", exact: true });
+    await tasksBtn.click();
+    await expect(tasksBtn).toHaveAttribute("aria-pressed", "true");
+
+    const allBtn = searchCard.getByRole("button", { name: "All", exact: true });
+    await allBtn.click();
+    await expect(allBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Verify any script-like checklist text is rendered as escaped text, never executed.
+    await input.fill("boardxss");
+    await searchCard.getByRole("button", { name: "Search", exact: true }).click();
+    const xssFired = await page.evaluate(() => Boolean((window as unknown as { __boardxss?: unknown }).__boardxss));
+    expect(xssFired).toBe(false);
 
     for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
       await page.setViewportSize(vp);
