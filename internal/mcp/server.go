@@ -79,10 +79,12 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		if err := ctx.Err(); err != nil {
 			return nil
 		}
-		line, err := readBoundedLine(reader, MaxRequestBytes)
+		line, needDrain, err := readBoundedLine(reader, MaxRequestBytes)
 		if errors.Is(err, errFrameTooLarge) {
-			if dErr := discardLine(reader); dErr != nil && !errors.Is(dErr, io.EOF) {
-				return dErr
+			if needDrain {
+				if dErr := discardLine(reader); dErr != nil && !errors.Is(dErr, io.EOF) {
+					return dErr
+				}
 			}
 			if wErr := writeResponse(out, Response{
 				JSONRPC: "2.0",
@@ -114,16 +116,16 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 
 var errFrameTooLarge = errors.New("frame exceeds max bytes")
 
-func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 	var buf []byte
 	for {
 		frag, err := r.ReadSlice('\n')
 		buf = append(buf, frag...)
 		if len(buf) > maxBytes {
-			return nil, errFrameTooLarge
+			return nil, errors.Is(err, bufio.ErrBufferFull), errFrameTooLarge
 		}
 		if err == nil || !errors.Is(err, bufio.ErrBufferFull) {
-			return buf, err
+			return buf, false, err
 		}
 	}
 }
@@ -148,6 +150,13 @@ func writeResponse(w io.Writer, resp Response) error {
 			ID:      resp.ID,
 			Error:   &RPCError{Code: -32603, Message: "response exceeds 512 KiB limit"},
 		})
+		if len(fallback) > MaxResponseBytes {
+			fallback, _ = json.Marshal(Response{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &RPCError{Code: -32600, Message: "response exceeds 512 KiB limit"},
+			})
+		}
 		raw = fallback
 	}
 	_, err = fmt.Fprintf(w, "%s\n", raw)
@@ -155,12 +164,27 @@ func writeResponse(w io.Writer, resp Response) error {
 }
 
 func (s *Server) handleFrame(ctx context.Context, raw []byte) *Response {
-	var req Request
-	if err := decodeStrict(raw, &req); err != nil {
+	var envelope map[string]json.RawMessage
+	if err := decodeStrict(raw, &envelope); err != nil {
 		return &Response{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
 			Error:   &RPCError{Code: -32700, Message: "parse error"},
+		}
+	}
+	var req Request
+	if err := decodeStrict(raw, &req); err != nil {
+		respID := json.RawMessage("null")
+		if rawID, ok := envelope["id"]; ok {
+			trimmed := bytes.TrimSpace(rawID)
+			if isValidRPCID(trimmed) {
+				respID = trimmed
+			}
+		}
+		return &Response{
+			JSONRPC: "2.0",
+			ID:      respID,
+			Error:   &RPCError{Code: -32600, Message: "invalid json-rpc request"},
 		}
 	}
 	trimmedID := bytes.TrimSpace(req.ID)
@@ -173,12 +197,13 @@ func (s *Server) handleFrame(ctx context.Context, raw []byte) *Response {
 		}
 	}
 	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
-		if isNotification {
-			return nil
+		respID := json.RawMessage("null")
+		if !isNotification {
+			respID = req.ID
 		}
 		return &Response{
 			JSONRPC: "2.0",
-			ID:      req.ID,
+			ID:      respID,
 			Error:   &RPCError{Code: -32600, Message: "invalid json-rpc request"},
 		}
 	}

@@ -188,3 +188,121 @@ func TestAnalyticsService_ConfinementAggregationAndZeroPromptLeak(t *testing.T) 
 		t.Fatalf("expected oversized-line root to trigger MaxRootBytes truncation, got %+v", bigRep.Summary)
 	}
 }
+
+func TestAnalytics_AuditHardening(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	store, err := project.NewStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// #8: Wide directory bounded enumeration -> truncated: true.
+	wideDir := filepath.Join(base, "wide-logs")
+	if err := os.MkdirAll(wideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < MaxEntriesPerRoot+10; i++ {
+		name := fmt.Sprintf("ignored-%04d.txt", i)
+		if err := os.WriteFile(filepath.Join(wideDir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := svc.AddRoot(AddRootInput{Scope: project.ScopePersonal, Tool: "generic-jsonl", Path: wideDir}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := svc.Summarize(QueryOptions{Days: 30}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Summary.Truncated {
+		t.Fatalf("expected truncated=true for wide directory, got %+v", rep.Summary)
+	}
+
+	// #9, #11, #17: Just-over-limit terminated line + valid event, strict model validation, trailing garbage.
+	edgeDir := filepath.Join(base, "edge-logs")
+	if err := os.MkdirAll(edgeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nowTS := time.Now().UTC().Format(time.RFC3339)
+	overLimitTerminated := `{"model":"x","pad":"` + strings.Repeat("a", MaxLineBytes+10) + `"}` + "\n"
+	trailingGarbage := `{"timestamp":"` + nowTS + `","model":"claude-sonnet-4","usage":{"input_tokens":50,"output_tokens":10}} trailing` + "\n"
+	badModelPath := `{"timestamp":"` + nowTS + `","model":"/etc/passwd","usage":{"input_tokens":10,"output_tokens":5}}` + "\n"
+	badModelSpace := `{"timestamp":"` + nowTS + `","model":"has space","usage":{"input_tokens":10,"output_tokens":5}}` + "\n"
+	badModelLong := `{"timestamp":"` + nowTS + `","model":"` + strings.Repeat("m", 65) + `","usage":{"input_tokens":10,"output_tokens":5}}` + "\n"
+	validLine := `{"timestamp":"` + nowTS + `","model":"gpt-5.1","usage":{"input_tokens":20,"output_tokens":10}}` + "\n"
+	if err := os.WriteFile(filepath.Join(edgeDir, "events.jsonl"),
+		[]byte(overLimitTerminated+trailingGarbage+badModelPath+badModelSpace+badModelLong+validLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddRoot(AddRootInput{Scope: project.ScopePersonal, Tool: "codex-cli", Path: edgeDir}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = svc.Summarize(QueryOptions{Days: 30}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Summary.MalformedLines != 2 || rep.Summary.Requests != 4 || rep.Summary.InputTokens != 50 {
+		t.Fatalf("unexpected summary after #9/#17: %+v", rep.Summary)
+	}
+	for _, tu := range rep.ByTool {
+		if tu.Tool == "codex-cli" {
+			for _, m := range tu.Models {
+				if m != "unknown" && m != "gpt-5.1" {
+					t.Fatalf("sanitizeModel leaked invalid model %q", m)
+				}
+			}
+		}
+	}
+
+	// #12: Overlapping active usage root is rejected by AddRoot, and preexisting nested roots deduplicate files.
+	nestedDir := filepath.Join(edgeDir, "nested")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddRoot(AddRootInput{Scope: project.ScopePersonal, Tool: "claude-code", Path: nestedDir}); !errors.Is(err, project.ErrConflict) {
+		t.Fatalf("expected ErrConflict for overlapping usage root, got %v", err)
+	}
+
+	// Simulate preexisting nested roots on disk and verify file deduplication.
+	if err := os.WriteFile(filepath.Join(nestedDir, "sub.jsonl"),
+		[]byte(`{"timestamp":"`+nowTS+`","model":"gpt-5.1","usage":{"input_tokens":7,"output_tokens":3}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithScopeWriteLock(project.ScopePersonal, func(scopeDir *os.File) error {
+		regDir, _, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), "registry")
+		if err != nil {
+			return err
+		}
+		defer regDir.Close()
+		st, err := readUsageRootsAt(regDir, project.ScopePersonal)
+		if err != nil {
+			return err
+		}
+		st.Roots = append(st.Roots, UsageRoot{
+			SchemaVersion:        SchemaVersion,
+			ID:                   "use_0011223344556677",
+			Scope:                project.ScopePersonal,
+			Tool:                 "claude-code",
+			ResolvedPath:         nestedDir,
+			RegistrationRevision: 1,
+			CreatedAt:            time.Now().UTC(),
+			UpdatedAt:            time.Now().UTC(),
+		})
+		return project.WriteJSONAtomicAt(regDir, usageRootsFileName, st)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = svc.Summarize(QueryOptions{Days: 30}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// sub.jsonl must be counted once (50 + 7 = 57), not twice (64).
+	if rep.Summary.InputTokens != 57 {
+		t.Fatalf("expected deduplicated InputTokens=57 across preexisting nested roots, got %d", rep.Summary.InputTokens)
+	}
+}

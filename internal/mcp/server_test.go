@@ -380,3 +380,62 @@ func TestMCPServer_SearchWorkbenchTool(t *testing.T) {
 		t.Fatalf("MCP search_workbench must not create cache/, got %v", err)
 	}
 }
+
+func TestMCPServer_FramingOversizedTerminatedAndFallbackAndEnvelope(t *testing.T) {
+	base := t.TempDir()
+	store, err := project.NewStore(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(project.ScopePersonal, "test", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// #9: Just-over-limit terminated line followed by valid ping must still process the ping.
+	oversizedTerminated := `{"jsonrpc":"2.0","id":1,"method":"ping","pad":"` + strings.Repeat("a", MaxRequestBytes+10) + `"}` + "\n"
+	validPing := `{"jsonrpc":"2.0","id":2,"method":"ping"}` + "\n"
+	// #16: {} and wrong-type method return -32600 instead of silent drop or -32700; valid notification produces no response.
+	emptyObj := `{}` + "\n"
+	badMethodType := `{"jsonrpc":"2.0","id":3,"method":123}` + "\n"
+	validNotif := `{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"
+	malformed := `{bad` + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(oversizedTerminated+validPing+emptyObj+badMethodType+validNotif+malformed), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 responses (valid notification suppressed), got %d:\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], `-32600`) {
+		t.Fatalf("expected -32600 for oversized frame, got %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"id":2`) || !strings.Contains(lines[1], `"result":{}`) {
+		t.Fatalf("expected valid ping response after oversized terminated line, got %s", lines[1])
+	}
+	if !strings.Contains(lines[2], `-32600`) {
+		t.Fatalf("expected -32600 for {}, got %s", lines[2])
+	}
+	if !strings.Contains(lines[3], `-32600`) || !strings.Contains(lines[3], `"id":3`) {
+		t.Fatalf("expected -32600 with id:3 for wrong-type method, got %s", lines[3])
+	}
+	if !strings.Contains(lines[4], `-32700`) {
+		t.Fatalf("expected -32700 for malformed JSON, got %s", lines[4])
+	}
+
+	// #10: writeResponse bounds fallback even when string ID escapes/expands past MaxResponseBytes.
+	hugeEscapedID, _ := json.Marshal(strings.Repeat("\x01", 100*1024)) // \u0001 expands 6x -> 600 KiB > 512 KiB
+	var fallbackBuf bytes.Buffer
+	if err := writeResponse(&fallbackBuf, Response{
+		JSONRPC: "2.0",
+		ID:      hugeEscapedID,
+		Result:  strings.Repeat("x", MaxResponseBytes),
+	}); err != nil {
+		t.Fatalf("writeResponse: %v", err)
+	}
+	if fallbackBuf.Len() > MaxResponseBytes+1 {
+		t.Fatalf("fallback response exceeded MaxResponseBytes: %d", fallbackBuf.Len())
+	}
+}

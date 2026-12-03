@@ -119,6 +119,9 @@ func (s *Service) AddRoot(input AddRootInput) (UsageRoot, error) {
 			if existing.Tool == input.Tool && existing.ResolvedPath == resolved {
 				return fmt.Errorf("%w: usage root (%s, %s) already registered", project.ErrConflict, input.Tool, resolved)
 			}
+			if !existing.Disabled && project.PathsOverlap(existing.ResolvedPath, resolved) {
+				return fmt.Errorf("%w: usage root %s overlaps active root %s (%s)", project.ErrConflict, resolved, existing.ID, existing.ResolvedPath)
+			}
 		}
 
 		id, err := project.NewOpaqueID("use_")
@@ -293,9 +296,10 @@ func (s *Service) Summarize(opts QueryOptions, allowedScopes ...project.Scope) (
 		}
 
 		// Scan filesystem roots outside the scope read lock so slow logs never starve writers.
+		seenFiles := make(map[fileKey]bool)
 		scanned := make([]rootScanResult, 0, len(roots))
 		for _, r := range roots {
-			scanned = append(scanned, scanUsageRoot(r, cutoff))
+			scanned = append(scanned, scanUsageRoot(r, cutoff, seenFiles))
 		}
 
 		// Re-verify root revisions under a brief follow-up read lock.
