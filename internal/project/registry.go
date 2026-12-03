@@ -255,6 +255,9 @@ func (s *Store) AddProject(input AddProjectInput) (Project, error) {
 	if err := checkCrossScopeProjectConflict(otherProjects.Projects, otherConfigs.ConfigRoots, res); err != nil {
 		return Project{}, err
 	}
+	if err := s.checkCrossScopeUsageRootConflict(otherReg, OtherScope(input.Scope), res.RepoPath, res.GitCommonDir); err != nil {
+		return Project{}, err
+	}
 	for _, existing := range targetStore.Projects {
 		if existing.RepoPath == res.RepoPath {
 			return Project{}, fmt.Errorf("%w: repo_path %s is already registered in %s scope", ErrConflict, res.RepoPath, input.Scope)
@@ -416,6 +419,9 @@ func (s *Store) RebindProject(input RebindProjectInput) (Project, error) {
 		if err := checkCrossScopeProjectConflict(otherProjects.Projects, otherConfigs.ConfigRoots, res); err != nil {
 			return Project{}, err
 		}
+		if err := s.checkCrossScopeUsageRootConflict(otherReg, OtherScope(sc), res.RepoPath, res.GitCommonDir); err != nil {
+			return Project{}, err
+		}
 		for i, existing := range targetStore.Projects {
 			if i != idx && existing.RepoPath == res.RepoPath {
 				return Project{}, fmt.Errorf("%w: repo_path %s is already registered in %s scope", ErrConflict, res.RepoPath, sc)
@@ -493,6 +499,9 @@ func (s *Store) AddConfigRoot(input AddConfigRootInput) (ConfigRoot, error) {
 			return ConfigRoot{}, fmt.Errorf("%w: config root %s overlaps project %s in %s scope", ErrCrossScopeConflict, expectedResolved, existing.RepoPath, OtherScope(input.Scope))
 		}
 	}
+	if err := s.checkCrossScopeUsageRootConflict(otherReg, OtherScope(input.Scope), expectedResolved, logicalPath); err != nil {
+		return ConfigRoot{}, err
+	}
 	for _, existing := range targetStore.ConfigRoots {
 		if existing.Tool == input.Tool && existing.Surface == surface &&
 			(existing.ExpectedResolvedPath == expectedResolved || existing.LogicalPath == logicalPath) {
@@ -563,6 +572,77 @@ func (s *Store) ListConfigRoots(scopes ...Scope) ([]ConfigRoot, error) {
 		return out[i].CreatedAt.Before(out[j].CreatedAt)
 	})
 	return out, nil
+}
+
+// ListConfigRootsInScopeLocked reads all config roots in scopeDir for callers already holding the scope lock.
+func (s *Store) ListConfigRootsInScopeLocked(scopeDir *os.File, scope Scope) ([]ConfigRoot, error) {
+	if !ValidScope(scope) {
+		return nil, fmt.Errorf("%w: invalid scope %q", ErrInvalidInput, scope)
+	}
+	regDir, exists, err := OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return []ConfigRoot{}, nil
+	}
+	defer regDir.Close()
+	st, err := s.readConfigRootsAt(regDir, scope)
+	if err != nil {
+		return nil, err
+	}
+	if st.ConfigRoots == nil {
+		return []ConfigRoot{}, nil
+	}
+	return st.ConfigRoots, nil
+}
+
+type usageRootRef struct {
+	SchemaVersion int    `json:"schema_version"`
+	ID            string `json:"id"`
+	Scope         Scope  `json:"scope"`
+	ResolvedPath  string `json:"resolved_path"`
+}
+
+type usageRootStoreRef struct {
+	SchemaVersion int            `json:"schema_version"`
+	Roots         []usageRootRef `json:"roots"`
+}
+
+func (s *Store) checkCrossScopeUsageRootConflict(otherReg *os.File, otherScope Scope, paths ...string) error {
+	st, err := ReadJSONFileAt(
+		otherReg,
+		"usage-roots.json",
+		usageRootStoreRef{SchemaVersion: SchemaVersion, Roots: []usageRootRef{}},
+		func(u usageRootStoreRef) error {
+			if u.SchemaVersion != SchemaVersion {
+				return fmt.Errorf("%w: usage-roots schema_version=%d", ErrUnsupportedSchema, u.SchemaVersion)
+			}
+			for _, r := range u.Roots {
+				if r.SchemaVersion != SchemaVersion || !IsValidOpaqueID(r.ID, "use_") || r.ResolvedPath == "" {
+					return fmt.Errorf("%w: invalid usage root record", ErrUnsupportedSchema)
+				}
+				if r.Scope != otherScope {
+					return fmt.Errorf("%w: usage root %s scope=%s", ErrCrossScopeConflict, r.ID, r.Scope)
+				}
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	for _, r := range st.Roots {
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			if pathsOverlap(r.ResolvedPath, p) {
+				return fmt.Errorf("%w: path %s overlaps usage root %s in %s scope", ErrCrossScopeConflict, p, r.ResolvedPath, otherScope)
+			}
+		}
+	}
+	return nil
 }
 
 // ResolveTaskID returns an existing opaque task_<16-hex> mapping or creates a new one for (projectID, externalRef).

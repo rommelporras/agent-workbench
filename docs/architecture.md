@@ -69,6 +69,7 @@ Personal and Work data are **physically partitioned** on disk so Work state can 
 │   │   ├── projects.json
 │   │   ├── config-roots.json
 │   │   ├── tasks.json
+│   │   ├── usage-roots.json
 │   │   ├── validators.json
 │   │   └── .validator-<project-id>.lock
 │   ├── checkpoints/<project-id>/<task-id>/
@@ -87,6 +88,7 @@ Personal and Work data are **physically partitioned** on disk so Work state can 
     │   ├── projects.json
     │   ├── config-roots.json
     │   ├── tasks.json
+    │   ├── usage-roots.json
     │   ├── validators.json
     │   └── .validator-<project-id>.lock
     ├── checkpoints/<project-id>/<task-id>/

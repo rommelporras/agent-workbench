@@ -149,16 +149,22 @@ func writeResponse(w io.Writer, resp Response) error {
 
 func (s *Server) handleFrame(ctx context.Context, raw []byte) *Response {
 	var req Request
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
+	if err := decodeStrict(raw, &req); err != nil {
 		return &Response{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
 			Error:   &RPCError{Code: -32700, Message: "parse error"},
 		}
 	}
-	isNotification := len(bytes.TrimSpace(req.ID)) == 0
+	trimmedID := bytes.TrimSpace(req.ID)
+	isNotification := len(trimmedID) == 0
+	if !isNotification && !isValidRPCID(trimmedID) {
+		return &Response{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &RPCError{Code: -32600, Message: "invalid json-rpc id"},
+		}
+	}
 	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
 		if isNotification {
 			return nil
@@ -305,14 +311,21 @@ func (s *Server) handleToolsCall(ctx context.Context, req Request) *Response {
 		payload, callErr = s.board.Build(ctx, board.QueryOptions{ProjectID: args.ProjectID, Drift: args.Drift}, s.scope)
 	case "get_stats":
 		var args struct {
-			Days int `json:"days"`
+			Days *int `json:"days"`
 		}
 		if len(bytes.TrimSpace(params.Arguments)) > 0 {
 			if err := decodeStrict(params.Arguments, &args); err != nil {
 				return toolErrorResp(req.ID, "invalid get_stats arguments")
 			}
 		}
-		payload, callErr = s.analytics.Summarize(analytics.QueryOptions{Days: args.Days}, s.scope)
+		days := 0
+		if args.Days != nil {
+			if *args.Days < 1 || *args.Days > analytics.MaxDays {
+				return toolErrorResp(req.ID, fmt.Sprintf("invalid days %d (must be 1..%d)", *args.Days, analytics.MaxDays))
+			}
+			days = *args.Days
+		}
+		payload, callErr = s.analytics.Summarize(analytics.QueryOptions{Days: days}, s.scope)
 	case "get_sanitized_handoff":
 		var args struct {
 			HandoffID   string `json:"handoff_id"`
@@ -355,6 +368,25 @@ func toolErrorResp(id json.RawMessage, msg string) *Response {
 			IsError: true,
 		},
 	}
+}
+
+func isValidRPCID(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if raw[0] == '"' {
+		var s string
+		return json.Unmarshal(raw, &s) == nil
+	}
+	if raw[0] != '-' && (raw[0] < '0' || raw[0] > '9') {
+		return false
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		// Reject decimals/exponents even if integral.
+		return !bytes.ContainsAny(raw, ".eE")
+	}
+	return false
 }
 
 func decodeStrict(raw []byte, dst any) error {

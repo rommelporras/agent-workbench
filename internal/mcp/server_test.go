@@ -236,4 +236,81 @@ func TestMCPServer_ScopePinningSanitizedHandoffAndZeroDiskWrites(t *testing.T) {
 	if len(wLines) != 2 || !strings.Contains(wLines[0], `"isError":true`) || strings.Contains(wLines[1], `"isError":true`) {
 		t.Fatalf("unexpected sensitive work policy enforcement:\n%s", workOut.String())
 	}
+
+	// Trailing JSON, invalid id types, and get_stats days:0 must fail closed.
+	badFrames := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}{"junk":1}`,
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_stats","arguments":{"days":0}}}`,
+	}, "\n") + "\n"
+	var badOut bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(badFrames), &badOut); err != nil {
+		t.Fatal(err)
+	}
+	bLines := strings.Split(strings.TrimSpace(badOut.String()), "\n")
+	if len(bLines) != 4 {
+		t.Fatalf("expected 4 responses, got %d:\n%s", len(bLines), badOut.String())
+	}
+	var b0, b1, b2 Response
+	_ = json.Unmarshal([]byte(bLines[0]), &b0)
+	_ = json.Unmarshal([]byte(bLines[1]), &b1)
+	_ = json.Unmarshal([]byte(bLines[2]), &b2)
+	if b0.Error == nil || b0.Error.Code != -32700 {
+		t.Fatalf("expected -32700 for trailing json, got %s", bLines[0])
+	}
+	if b1.Error == nil || b1.Error.Code != -32600 || b2.Error == nil || b2.Error.Code != -32600 {
+		t.Fatalf("expected -32600 for invalid id, got %s and %s", bLines[1], bLines[2])
+	}
+	if !strings.Contains(bLines[3], `"isError":true`) {
+		t.Fatalf("expected tool error for days:0, got %s", bLines[3])
+	}
+
+	// Raised project default_classification to sensitive must still allow ReadSanitizedHandoff for kiro-cli.
+	raisedRepo := filepath.Join(base, "raised-repo")
+	initTestRepo(t, raisedRepo)
+	rProj, err := store.AddProject(project.AddProjectInput{
+		Scope:                 project.ScopeWork,
+		Name:                  "raised-proj",
+		RepoPath:              raisedRepo,
+		DefaultClassification: "internal",
+		AllowedAgents:         []string{"kiro-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: rProj.ID, TaskRef: "R-1",
+	}, project.ScopeWork); err != nil {
+		t.Fatal(err)
+	}
+	rHof, err := hSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID: rProj.ID, TaskRef: "R-1", SourceAgent: "kiro-cli", TargetAgent: "kiro-cli",
+	}, project.ScopeWork)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithScopeWriteLock(project.ScopeWork, func(scopeDir *os.File) error {
+		regDir, _, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), "registry")
+		if err != nil {
+			return err
+		}
+		defer regDir.Close()
+		ps, err := project.ReadJSONFileAt(regDir, "projects.json", project.ProjectStore{}, nil)
+		if err != nil {
+			return err
+		}
+		for i := range ps.Projects {
+			if ps.Projects[i].ID == rProj.ID {
+				ps.Projects[i].DefaultClassification = "sensitive"
+			}
+		}
+		return project.WriteJSONAtomicAt(regDir, "projects.json", ps)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sanitized, err := srv.redactions.ReadSanitizedHandoff(rHof.ID, "kiro-cli", project.ScopeWork)
+	if err != nil || sanitized.EffectiveClassification != "sensitive" {
+		t.Fatalf("expected ReadSanitizedHandoff to raise floor to sensitive, got class=%q err=%v", sanitized.EffectiveClassification, err)
+	}
 }

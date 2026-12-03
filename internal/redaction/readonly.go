@@ -57,37 +57,9 @@ func (s *Service) ReadSanitizedHandoff(handoffID, targetAgent string, allowedSco
 		if project.ClassificationRank(curHof.Classification) == 0 {
 			return fmt.Errorf("%w: handoff %s has unsupported classification %q", ErrUnsupportedSchema, curHof.ID, curHof.Classification)
 		}
-		if taskMap.Classification != "" && project.ClassificationRank(taskMap.Classification) == 0 {
-			return fmt.Errorf("%w: task %s has unsupported classification %q", ErrUnsupportedSchema, taskMap.TaskID, taskMap.Classification)
-		}
-		if taskMap.ClassificationHistoryChecked && taskMap.Classification == "" {
-			return fmt.Errorf("%w: task %s has checked empty classification floor", ErrUnsupportedSchema, taskMap.TaskID)
-		}
-
-		effectiveClass, err := handoff.EffectiveClassification(curHof.Scope, proj.DefaultClassification, curHof.Classification)
+		effectiveClass, err := s.handoffs.ComputeTaskClassificationFloorLocked(scopeDir, proj, taskMap, curHof.Classification)
 		if err != nil {
 			return mapHandoffErr(err)
-		}
-		if taskMap.Classification != "" && project.ClassificationRank(taskMap.Classification) > project.ClassificationRank(effectiveClass) {
-			effectiveClass = taskMap.Classification
-		}
-		if !taskMap.ClassificationHistoryChecked {
-			histHofs, err := s.handoffs.ListHandoffsInScopeLocked(scopeDir, curHof.Scope, curHof.ProjectID)
-			if err != nil {
-				return mapHandoffErr(err)
-			}
-			for _, hh := range histHofs {
-				if hh.TaskID != curHof.TaskID {
-					continue
-				}
-				rank := project.ClassificationRank(hh.Classification)
-				if rank == 0 {
-					return fmt.Errorf("%w: historical handoff %s has unsupported classification %q", ErrUnsupportedSchema, hh.ID, hh.Classification)
-				}
-				if rank > project.ClassificationRank(effectiveClass) {
-					effectiveClass = hh.Classification
-				}
-			}
 		}
 
 		notesRev, evidenceRev, liveObservedDigest, err := s.handoffs.CurrentCheckpointFreshnessLocked(scopeDir, curHof)

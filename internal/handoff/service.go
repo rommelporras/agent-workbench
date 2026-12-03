@@ -736,10 +736,9 @@ func (s *Service) persistHandoff(
 	return hof, nil
 }
 
-// ReconcileTaskClassificationFloorLocked computes and persists the authoritative monotonic
-// classification floor under the caller's already-held exclusive scope lock, rejecting
-// malformed or empty historical classifications before marking history checked.
-func (s *Service) ReconcileTaskClassificationFloorLocked(
+// ComputeTaskClassificationFloorLocked computes the authoritative monotonic classification floor
+// without mutating tasks.json, rejecting malformed or empty historical classifications.
+func (s *Service) ComputeTaskClassificationFloorLocked(
 	scopeDir *os.File,
 	proj project.Project,
 	taskMap project.TaskMapping,
@@ -793,6 +792,22 @@ func (s *Service) ReconcileTaskClassificationFloorLocked(
 				floor = histFloor
 			}
 		}
+	}
+	return floor, nil
+}
+
+// ReconcileTaskClassificationFloorLocked computes and persists the authoritative monotonic
+// classification floor under the caller's already-held exclusive scope lock, rejecting
+// malformed or empty historical classifications before marking history checked.
+func (s *Service) ReconcileTaskClassificationFloorLocked(
+	scopeDir *os.File,
+	proj project.Project,
+	taskMap project.TaskMapping,
+	extraClassifications ...string,
+) (string, error) {
+	floor, err := s.ComputeTaskClassificationFloorLocked(scopeDir, proj, taskMap, extraClassifications...)
+	if err != nil {
+		return "", err
 	}
 	if !taskMap.ClassificationHistoryChecked || project.ClassificationRank(floor) > project.ClassificationRank(taskMap.Classification) {
 		updated, err := s.store.RaiseTaskClassificationLocked(scopeDir, proj.Scope, proj.ID, taskMap.TaskID, floor)

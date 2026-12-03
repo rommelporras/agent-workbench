@@ -14,11 +14,12 @@ const (
 	DefaultDays = 30
 	MaxDays     = 365
 
-	MaxWalkDepth    = 4
-	MaxFilesPerRoot = 200
-	MaxFileBytes    = 4 << 20   // 4 MiB
-	MaxRootBytes    = 16 << 20  // 16 MiB
-	MaxLineBytes    = 256 << 10 // 256 KiB
+	MaxWalkDepth      = 4
+	MaxFilesPerRoot   = 200
+	MaxEntriesPerRoot = 4000
+	MaxFileBytes      = 4 << 20   // 4 MiB
+	MaxRootBytes      = 16 << 20  // 16 MiB
+	MaxLineBytes      = 256 << 10 // 256 KiB
 )
 
 var allowedTools = []string{

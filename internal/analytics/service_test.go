@@ -136,4 +136,55 @@ func TestAnalyticsService_ConfinementAggregationAndZeroPromptLeak(t *testing.T) 
 	if repAfter.Summary.ActiveRootCount != 0 || repAfter.Summary.Requests != 0 {
 		t.Fatalf("expected disabled root to yield 0 requests, got %+v", repAfter.Summary)
 	}
+
+	// Cross-scope ConfigRoot <-> UsageRoot conflict (both directions).
+	cfgDir := filepath.Join(base, "work-cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopeWork,
+		Tool:         "kiro-cli",
+		Path:         cfgDir,
+		IncludeGlobs: []string{"**"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddRoot(AddRootInput{
+		Scope: project.ScopePersonal,
+		Tool:  "kiro-cli",
+		Path:  cfgDir,
+	}); !errors.Is(err, project.ErrCrossScopeConflict) {
+		t.Fatalf("expected ErrCrossScopeConflict against work ConfigRoot, got %v", err)
+	}
+	if _, err := store.AddConfigRoot(project.AddConfigRootInput{
+		Scope:        project.ScopeWork,
+		Tool:         "claude-code",
+		Path:         pLogs,
+		IncludeGlobs: []string{"**"},
+	}); !errors.Is(err, project.ErrCrossScopeConflict) {
+		t.Fatalf("expected ErrCrossScopeConflict for ConfigRoot overlapping personal UsageRoot, got %v", err)
+	}
+
+	// Oversized JSONL lines count toward MaxRootBytes truncation.
+	bigDir := filepath.Join(base, "big-logs")
+	if err := os.MkdirAll(bigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bigLine := strings.Repeat("x", MaxLineBytes+64) + "\n"
+	for i := range 65 {
+		if err := os.WriteFile(filepath.Join(bigDir, fmt.Sprintf("f%02d.jsonl", i)), []byte(bigLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := svc.AddRoot(AddRootInput{Scope: project.ScopePersonal, Tool: "generic-jsonl", Path: bigDir}); err != nil {
+		t.Fatal(err)
+	}
+	bigRep, err := svc.Summarize(QueryOptions{Days: 7}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bigRep.Summary.Truncated {
+		t.Fatalf("expected oversized-line root to trigger MaxRootBytes truncation, got %+v", bigRep.Summary)
+	}
 }

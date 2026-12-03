@@ -2,7 +2,7 @@
 
 A local-first development control plane for switching across multiple AI coding tools (Kiro, Claude Code, Codex, Antigravity) while managing their native configurations safely.
 
-> **Current status.** Phase 1 and 1.2 provide the local registry, checkpoints, handoffs, config snapshots and CLI validators. Phase 2A and 2B add the read-only multi-repo task board and optional Git drift detection.
+> **Current status.** Phase 1 and 1.2 provide the local registry, checkpoints, handoffs, config snapshots and CLI validators. Phase 2A–2D add the read-only multi-repo task board, optional Git drift detection, offline usage/quota analytics, and optional read-only stdio MCP server.
 
 ## Quickstart (`v0.2`)
 

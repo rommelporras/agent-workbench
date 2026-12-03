@@ -67,7 +67,8 @@ func scanUsageRoot(root UsageRoot, cutoff time.Time) rootScanResult {
 	}
 
 	var totalBytes int64
-	walkDirFD(int(rootDir.Fd()), 0, cutoff, &totalBytes, &res)
+	var visitedEntries int
+	walkDirFD(int(rootDir.Fd()), 0, cutoff, &totalBytes, &visitedEntries, &res)
 	return res
 }
 
@@ -84,18 +85,17 @@ func classifyOpenErr(err error) string {
 	}
 }
 
-func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, res *rootScanResult) {
+func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, visitedEntries *int, res *rootScanResult) {
 	if depth > MaxWalkDepth || res.summary.Truncated {
 		res.summary.Truncated = true
 		return
 	}
 
-	dupFD, err := syscall.Dup(dirFD)
+	dupFD, err := syscall.Openat(dirFD, ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		res.summary.FilesSkipped++
 		return
 	}
-	syscall.CloseOnExec(dupFD)
 	f := os.NewFile(uintptr(dupFD), "dir")
 	defer f.Close()
 
@@ -110,7 +110,8 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, res *rootS
 		if name == "." || name == ".." {
 			continue
 		}
-		if res.summary.FilesScanned >= MaxFilesPerRoot || *totalBytes >= MaxRootBytes {
+		*visitedEntries++
+		if *visitedEntries > MaxEntriesPerRoot || res.summary.FilesScanned >= MaxFilesPerRoot || *totalBytes >= MaxRootBytes {
 			res.summary.Truncated = true
 			return
 		}
@@ -134,7 +135,7 @@ func walkDirFD(dirFD, depth int, cutoff time.Time, totalBytes *int64, res *rootS
 				res.summary.Truncated = true
 				continue
 			}
-			walkDirFD(childFD, depth+1, cutoff, totalBytes, res)
+			walkDirFD(childFD, depth+1, cutoff, totalBytes, visitedEntries, res)
 			_ = syscall.Close(childFD)
 		case syscall.S_IFREG:
 			ext := strings.ToLower(filepath.Ext(name))
@@ -184,13 +185,13 @@ func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, 
 	res.summary.FilesScanned++
 	reader := bufio.NewReaderSize(io.LimitReader(f, limit+1), 64*1024)
 	for {
-		line, err := readBoundedLine(reader, MaxLineBytes)
+		line, consumed, err := readBoundedLine(reader, MaxLineBytes)
+		*totalBytes += int64(consumed)
+		if *totalBytes > MaxRootBytes {
+			res.summary.Truncated = true
+			return
+		}
 		if len(line) > 0 {
-			*totalBytes += int64(len(line))
-			if *totalBytes > MaxRootBytes {
-				res.summary.Truncated = true
-				return
-			}
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
 				parseUsageRecord(trimmed, st, cutoff, res)
@@ -199,7 +200,13 @@ func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, 
 		if err != nil {
 			if errors.Is(err, errLineTooLong) {
 				res.summary.MalformedLines++
-				if discardErr := discardUntilNewline(reader); discardErr != nil && !errors.Is(discardErr, io.EOF) {
+				discarded, discardErr := discardUntilNewline(reader)
+				*totalBytes += int64(discarded)
+				if *totalBytes > MaxRootBytes {
+					res.summary.Truncated = true
+					return
+				}
+				if discardErr != nil && !errors.Is(discardErr, io.EOF) {
 					return
 				}
 				continue
@@ -211,25 +218,29 @@ func scanUsageFile(f *os.File, ext string, st syscall.Stat_t, cutoff time.Time, 
 
 var errLineTooLong = errors.New("line exceeds max bytes")
 
-func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, int, error) {
 	var buf []byte
+	consumed := 0
 	for {
 		frag, err := r.ReadSlice('\n')
+		consumed += len(frag)
 		buf = append(buf, frag...)
 		if len(buf) > maxBytes {
-			return nil, errLineTooLong
+			return nil, consumed, errLineTooLong
 		}
 		if err == nil || !errors.Is(err, bufio.ErrBufferFull) {
-			return buf, err
+			return buf, consumed, err
 		}
 	}
 }
 
-func discardUntilNewline(r *bufio.Reader) error {
+func discardUntilNewline(r *bufio.Reader) (int, error) {
+	consumed := 0
 	for {
-		_, err := r.ReadSlice('\n')
+		frag, err := r.ReadSlice('\n')
+		consumed += len(frag)
 		if !errors.Is(err, bufio.ErrBufferFull) {
-			return err
+			return consumed, err
 		}
 	}
 }

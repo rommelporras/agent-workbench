@@ -51,10 +51,10 @@ func (s *Service) AddRoot(input AddRootInput) (UsageRoot, error) {
 	if err != nil {
 		return UsageRoot{}, fmt.Errorf("%w: %v", project.ErrInvalidInput, err)
 	}
-	_ = dirF.Close()
-
 	var st syscall.Stat_t
-	if err := syscall.Lstat(absPath, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+	fstatErr := syscall.Fstat(int(dirF.Fd()), &st)
+	_ = dirF.Close()
+	if fstatErr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 		return UsageRoot{}, fmt.Errorf("%w: path must be a real directory", project.ErrInvalidInput)
 	}
 	resolved := filepath.Clean(absPath)
@@ -98,6 +98,15 @@ func (s *Service) AddRoot(input AddRootInput) (UsageRoot, error) {
 			for _, p := range otherProjects {
 				if project.PathsOverlap(p.RepoPath, resolved) || project.PathsOverlap(p.GitCommonDir, resolved) {
 					return fmt.Errorf("%w: usage root %s overlaps project %s in %s scope", project.ErrCrossScopeConflict, resolved, p.RepoPath, otherScope)
+				}
+			}
+			otherConfigs, err := s.store.ListConfigRootsInScopeLocked(scopeDirs[otherScope], otherScope)
+			if err != nil {
+				return err
+			}
+			for _, c := range otherConfigs {
+				if project.PathsOverlap(c.ExpectedResolvedPath, resolved) || project.PathsOverlap(c.LogicalPath, resolved) {
+					return fmt.Errorf("%w: usage root %s overlaps config root %s in %s scope", project.ErrCrossScopeConflict, resolved, c.ExpectedResolvedPath, otherScope)
 				}
 			}
 		}
