@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Architecture
 
-> **Status:** Architecture — **Implemented (`Phase 1` `v0.2` + `Phase 1.2` + `Phase 2A/2B` Task Board & Drift + `Phase 2C` Offline Usage Analytics + `Phase 2D` Read-Only Local MCP + `Phase 3A/3B` Disposable Search Index & CLI Retention/GC)**.
+> **Status:** Architecture — **Implemented (`Phase 1` `v0.3` + `Phase 1.2` + `Phase 2A/2B` Task Board & Drift + `Phase 2C` Offline Usage Analytics + `Phase 2D` Read-Only Local MCP + `Phase 3A/3B` Disposable Search Index & CLI Retention/GC)**.
 
 ## 1. Product Thesis & Non-Goals
 

@@ -144,7 +144,7 @@ func TestMCPServer_ScopePinningSanitizedHandoffAndZeroDiskWrites(t *testing.T) {
 		t.Fatal("expected error for invalid scope")
 	}
 
-	srv, err := NewServer(project.ScopePersonal, "0.2.0", store)
+	srv, err := NewServer(project.ScopePersonal, "0.3.0", store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestMCPServer_ScopePinningSanitizedHandoffAndZeroDiskWrites(t *testing.T) {
 	}
 
 	// Sensitive work handoff denied for claude-code, allowed for kiro-cli.
-	workSrv, err := NewServer(project.ScopeWork, "0.2.0", store)
+	workSrv, err := NewServer(project.ScopeWork, "0.3.0", store)
 	if err != nil {
 		t.Fatal(err)
 	}

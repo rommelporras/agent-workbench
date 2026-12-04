@@ -1,6 +1,6 @@
 # Agent Workbench (`agw`) — Setup & Runtime Guide
 
-## 1. Supported Foreground Baseline (WSL2, `v0.2`)
+## 1. Supported Foreground Baseline (WSL2, `v0.3`)
 
 Agent Workbench's supported baseline is running `agw serve` in a foreground WSL2 Ubuntu terminal and opening it in your Windows 11 browser:
 

@@ -235,8 +235,8 @@ func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 		enabledScopes = []project.Scope{}
 	}
 	if len(enabledScopes) > 0 {
-		milestone = "v0.2"
-		ceiling = "gated-v0.2"
+		milestone = "v0.3"
+		ceiling = "gated-v0.3"
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
 		"status":              "ok",

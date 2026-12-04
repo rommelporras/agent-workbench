@@ -4,7 +4,7 @@ A local-first development control plane for switching across multiple AI coding 
 
 > **Current status.** Phase 1 and 1.2 provide the local registry, checkpoints, handoffs, config snapshots and CLI validators. Phase 2A–2D add the read-only multi-repo task board, optional Git drift detection, offline usage/quota analytics, and optional read-only stdio MCP server. Phase 3A–3B add the stdlib disposable cross-repo search index (`agw search`, `GET /api/v1/search`, MCP `search_workbench`, `SearchCard`) and dry-run-default CLI retention/GC (`agw gc`) plus `agw doctor` usage-root checks.
 
-## Quickstart (`v0.2`)
+## Quickstart (`v0.3`)
 
 Prerequisites: Go 1.24+, Node.js 22+, npm, and Git.
 

@@ -139,17 +139,68 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
       if (msg.type() === "error") consoleErrors.push(msg.text());
     });
 
+    const privateApiPrefixes = [
+      "/api/v1/projects",
+      "/api/v1/board",
+      "/api/v1/search",
+      "/api/v1/stats",
+      "/api/v1/handoffs",
+      "/api/v1/config-roots",
+    ];
+    let trackPrivateRequests = true;
+    const unexpectedPrivateRequests: string[] = [];
+    page.on("request", (req) => {
+      if (!trackPrivateRequests) return;
+      const pathname = new URL(req.url()).pathname;
+      if (privateApiPrefixes.some((prefix) => pathname.startsWith(prefix))) {
+        unexpectedPrivateRequests.push(pathname);
+      }
+    });
+
     // 1. Legitimate same-origin load + smoke mutation.
+    await page.setViewportSize({ width: 1440, height: 900 });
     const rootResp = await page.goto(`http://localhost:${agwPort}/`, { waitUntil: "networkidle" });
     expect(rootResp?.status()).toBe(200);
     expect(rootResp?.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
     expect(rootResp?.headers()["x-frame-options"]).toBe("DENY");
 
+    await expect(page.locator("h1")).toHaveText("Local Control Plane — Milestone 0");
+    const m0Hint = page.getByTestId("m0-unlock-hint");
+    await expect(m0Hint).toBeVisible();
+    await expect(m0Hint).toContainText("--enable-personal-reads");
+    await expect(m0Hint).toContainText("--enable-work-reads");
+    await expect(m0Hint).toContainText("agw project add");
+    await expect(m0Hint).toContainText("agw config add");
+    await expect(m0Hint).toContainText("agw stats add-root");
+
+    for (const lockedLabel of ["Search", "Task Board", "Usage Stats", "Handoffs & Checkpoints", "Config Studio"]) {
+      const btn = page.locator('nav[aria-label="Primary"]').getByRole("button", { name: new RegExp(lockedLabel) });
+      await expect(btn).toBeDisabled();
+      await expect(btn).toHaveAttribute("aria-disabled", "true");
+    }
+
     await expect(page.getByTestId("smoke-count")).toHaveText("0");
     await page.getByRole("button", { name: "Run Smoke" }).click();
     await expect(page.getByTestId("smoke-result")).toContainText("smoke_count: 1");
     await expect(page.getByTestId("smoke-count")).toHaveText("1");
+
+    // Navigating directly to any private hash in M0 mode must clamp to Overview and never call private APIs.
+    for (const hash of ["#search", "#board", "#usage", "#handoffs", "#config"]) {
+      await page.goto(`http://localhost:${agwPort}/${hash}`, { waitUntil: "networkidle" });
+      await expect(page.locator('nav[aria-label="Primary"] a[aria-current="page"]')).toContainText("Overview");
+      await expect(page.getByTestId("search-card")).toHaveCount(0);
+      await expect(m0Hint).toBeVisible();
+    }
+    expect(unexpectedPrivateRequests).toEqual([]);
+
+    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+      await page.setViewportSize(vp);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+      expect(overflow, `M0 horizontal overflow at ${vp.width}`).toBe(false);
+    }
+
     expect(consoleErrors).toEqual([]);
+    trackPrivateRequests = false;
 
     // 2. Framing blocked by CSP frame-ancestors 'none' + X-Frame-Options: DENY.
     const framePage = await context.newPage();
@@ -443,10 +494,12 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
 
-    await expect(page.locator("h1")).toHaveText("Local Control Plane — Phase 3 (v0.2)");
+    await expect(page.locator("h1")).toHaveText("Local Control Plane — Phase 3 (v0.3)");
     await expect(page.getByText("Opt-In HTTP Scope (personal)")).toBeVisible();
-    await expect(page.locator("aside")).toContainText("v0.2");
+    await expect(page.locator("aside")).toContainText("v0.3");
+    await expect(page.getByTestId("m0-unlock-hint")).toHaveCount(0);
 
+    await page.locator('nav[aria-label="Primary"]').getByRole("link", { name: "Handoffs & Checkpoints" }).click();
     const preview = page.getByTestId("safe-markdown-preview");
     await expect(preview).toBeVisible();
     await expect(preview).toContainText("Deep Heading");
@@ -512,6 +565,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     });
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    await page.locator('nav[aria-label="Primary"]').getByRole("link", { name: "Handoffs & Checkpoints" }).click();
 
     const preview = page.getByTestId("safe-markdown-preview");
     await expect(preview).toBeVisible();
@@ -537,6 +591,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    await page.locator('nav[aria-label="Primary"]').getByRole("link", { name: "Handoffs & Checkpoints" }).click();
     await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("1");
 
     // 1. Successful edit: 1 -> 2, persisted across reload.
@@ -611,6 +666,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    await page.locator('nav[aria-label="Primary"]').getByRole("link", { name: "Config Studio" }).click();
     const filesList = page.getByTestId("config-studio-files");
     await expect(filesList).toBeVisible();
     await expect(filesList).toContainText("agents/rule.md");
@@ -704,6 +760,11 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     // Keyboard Tab traversal reaches interactive controls with visible :focus-visible rings.
     const focusTargets = [
       { tag: "A", textContains: "Overview" },
+      { tag: "A", textContains: "Search" },
+      { tag: "A", textContains: "Task Board" },
+      { tag: "A", textContains: "Usage Stats" },
+      { tag: "A", textContains: "Handoffs & Checkpoints" },
+      { tag: "A", textContains: "Config Studio" },
       { tag: "BUTTON", textContains: "Refresh Status" },
       { tag: "INPUT", ariaLabel: "Smoke payload message" },
       { tag: "BUTTON", textContains: "Run Smoke" },
@@ -756,6 +817,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    await page.locator('nav[aria-label="Primary"]').getByRole("link", { name: "Task Board" }).click();
 
     const boardCard = page.getByTestId("task-board-card");
     await expect(boardCard).toBeVisible();
@@ -820,6 +882,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    await page.locator('nav[aria-label="Primary"]').getByRole("link", { name: "Usage Stats" }).click();
 
     const statsCard = page.getByTestId("usage-stats-card");
     await expect(statsCard).toBeVisible();
@@ -854,6 +917,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    await page.locator('nav[aria-label="Primary"]').getByRole("link", { name: "Search" }).click();
 
     const searchCard = page.getByTestId("search-card");
     await expect(searchCard).toBeVisible();
@@ -887,6 +951,55 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       await page.setViewportSize(vp);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
       expect(overflow, `horizontal overflow at ${vp.width}`).toBe(false);
+    }
+
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
+  test("Sidebar navigation switches across all views with aria-current, heading order, and zero overflow", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    const nav = page.locator('nav[aria-label="Primary"]');
+
+    const views: Array<{ label: string; hash: string; marker: string }> = [
+      { label: "Search", hash: "#search", marker: '[data-testid="search-card"]' },
+      { label: "Task Board", hash: "#board", marker: '[data-testid="task-board-card"]' },
+      { label: "Usage Stats", hash: "#usage", marker: '[data-testid="usage-stats-card"]' },
+      { label: "Handoffs & Checkpoints", hash: "#handoffs", marker: '[data-testid="checkpoint-notes-revision"]' },
+      { label: "Config Studio", hash: "#config", marker: '[data-testid="config-studio-files"]' },
+      { label: "Overview", hash: "#overview", marker: '[data-testid="smoke-count"]' },
+    ];
+
+    for (const view of views) {
+      await nav.getByRole("link", { name: view.label }).click();
+      await expect(nav.locator('a[aria-current="page"]')).toHaveCount(1);
+      await expect(nav.locator('a[aria-current="page"]')).toContainText(view.label);
+      expect(new URL(page.url()).hash).toBe(view.hash);
+      await expect(page.locator(view.marker)).toBeVisible();
+
+      const headings = await page.evaluate(() =>
+        Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((el) => Number(el.tagName.slice(1))),
+      );
+      expect(headings[0]).toBe(1);
+      expect(headings.filter((l) => l === 1).length).toBe(1);
+      for (let i = 1; i < headings.length; i++) {
+        expect(headings[i] - headings[i - 1], `heading level skip in ${view.label}`).toBeLessThanOrEqual(1);
+      }
+
+      for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+        await page.setViewportSize(vp);
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+        expect(overflow, `horizontal overflow in ${view.label} at ${vp.width}`).toBe(false);
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
     }
 
     expect(errors).toEqual([]);

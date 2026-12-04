@@ -17,7 +17,7 @@ func TestEndToEndPhase1HandoffRedactionAndScopeIsolation(t *testing.T) {
 
 	// 1. Uninitialized doctor exits 0 and performs zero filesystem creation.
 	code, docOut, docErr := runAGW(t, stateDir, "doctor")
-	if code != 0 || !strings.Contains(docOut, "v0.2") || !strings.Contains(docOut, "uninitialized") {
+	if code != 0 || !strings.Contains(docOut, "v0.3") || !strings.Contains(docOut, "uninitialized") {
 		t.Fatalf("unexpected initial doctor: code=%d out=%q err=%q", code, docOut, docErr)
 	}
 	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
@@ -112,7 +112,7 @@ func TestEndToEndPhase1HandoffRedactionAndScopeIsolation(t *testing.T) {
 	// 4. Opt-in personal reads never disclose work scope data.
 	personalURL, personalHost := startAGWServer(t, stateDir, "--enable-personal-reads")
 	st, _, body = doHTTPReq(t, http.MethodGet, personalURL+"/api/v1/health", personalHost, sameOriginHeaders(personalHost, false), "")
-	if st != http.StatusOK || !strings.Contains(string(body), `"gated-v0.2"`) || !strings.Contains(string(body), `"v0.2"`) {
+	if st != http.StatusOK || !strings.Contains(string(body), `"gated-v0.3"`) || !strings.Contains(string(body), `"v0.3"`) {
 		t.Fatalf("opt-in /api/v1/health unexpected: status=%d body=%s", st, body)
 	}
 	st, _, body = doHTTPReq(t, http.MethodGet, personalURL+"/api/v1/projects", personalHost, sameOriginHeaders(personalHost, false), "")
