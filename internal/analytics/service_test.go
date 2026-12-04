@@ -453,7 +453,7 @@ func TestAnalytics_AuditHardening(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	jsonArrayPayload := "[\n  {\"timestamp\":\"" + nowTS + "\",\"model\":\"gpt-5.1\",\"usage\":{\"input_tokens\":42,\"output_tokens\":8}}\n]\n"
+	jsonArrayPayload := `[{"timestamp":"` + nowTS + `","model":"gpt-5.1","usage":{"input_tokens":42,"output_tokens":8}}]` + "\n"
 	alias1 := filepath.Join(r1Dir, "alias.jsonl")
 	alias2 := filepath.Join(r2Dir, "alias.json")
 	if err := os.WriteFile(alias1, []byte(jsonArrayPayload), 0o600); err != nil {
@@ -479,8 +479,8 @@ func TestAnalytics_AuditHardening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if linkRep.Summary.InputTokens != 42 || linkRep.Summary.OutputTokens != 8 {
-		t.Fatalf("expected alias.json to parse as JSON array (42 in / 8 out), got %+v", linkRep.Summary)
+	if linkRep.Summary.InputTokens != 42 || linkRep.Summary.OutputTokens != 8 || linkRep.Summary.MalformedLines != 0 {
+		t.Fatalf("expected alias.json to parse as JSON array (42 in / 8 out, 0 malformed), got %+v", linkRep.Summary)
 	}
 }
 

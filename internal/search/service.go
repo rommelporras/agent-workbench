@@ -37,6 +37,7 @@ type Service struct {
 	board             *board.Service
 	now               func() time.Time
 	beforePublishHook func()
+	withWriteLock     func(sc project.Scope, fn func(scopeDir *os.File) error) error
 }
 
 // NewService constructs a search Service over the project registry and read-only task board.
@@ -48,9 +49,10 @@ func NewService(store *project.Store, boardSvc *board.Service) (*Service, error)
 		return nil, fmt.Errorf("%w: board service is required", project.ErrInvalidInput)
 	}
 	return &Service{
-		store: store,
-		board: boardSvc,
-		now:   func() time.Time { return time.Now().UTC() },
+		store:         store,
+		board:         boardSvc,
+		now:           func() time.Time { return time.Now().UTC() },
+		withWriteLock: store.WithScopeWriteLock,
 	}, nil
 }
 
@@ -262,9 +264,32 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 	}
 
 	if stampsValid {
-		err = s.store.WithScopeWriteLock(sc, func(scopeDir *os.File) error {
+		entered := false
+		writeLockFn := s.withWriteLock
+		if writeLockFn == nil {
+			writeLockFn = s.store.WithScopeWriteLock
+		}
+		writeErr := writeLockFn(sc, func(scopeDir *os.File) error {
+			entered = true
 			return filterAndMaybePersist(scopeDir, true)
 		})
+		if writeErr != nil {
+			if entered {
+				return nil, writeErr
+			}
+			// If write-lock setup failed (e.g. read-only mount), perform final verification
+			// under the shared read lock and skip cache publication.
+			err = s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
+				if !exists || scopeDir == nil {
+					docs = nil
+					return nil
+				}
+				return filterAndMaybePersist(scopeDir, false)
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
 	} else {
 		err = s.store.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
 			if !exists || scopeDir == nil {
@@ -273,9 +298,9 @@ func (s *Service) loadOrBuildScopeDocs(ctx context.Context, sc project.Scope, re
 			}
 			return filterAndMaybePersist(scopeDir, false)
 		})
-	}
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return docs, nil

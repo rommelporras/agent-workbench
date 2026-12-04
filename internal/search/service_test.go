@@ -645,6 +645,37 @@ func TestSearch_RegistryReadFailureDuringFinalVerifyFailsClosed(t *testing.T) {
 	}
 }
 
+func TestSearch_ReadOnlyMountFallsBackToSharedLockVerify(t *testing.T) {
+	_, _, svc, stateDir, _, _ := setupSearchFixture(t)
+	ctx := context.Background()
+
+	// Simulate write-lock setup failing before entering fn (e.g. chmod on read-only mount).
+	svc.withWriteLock = func(sc project.Scope, fn func(scopeDir *os.File) error) error {
+		return project.ErrInsecurePermissions
+	}
+
+	resp, err := svc.Search(ctx, QueryOptions{Query: "Alpha", Rebuild: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatalf("expected shared-lock fallback to succeed on read-only mount, got %v", err)
+	}
+	if len(resp.Hits) == 0 {
+		t.Fatal("expected hits from shared-lock fallback")
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "personal", "cache")); !os.IsNotExist(err) {
+		t.Fatalf("expected no cache dir created on read-only fallback, got %v", err)
+	}
+
+	// Under the same simulated RO mount, an insecure registry file must still fail closed.
+	projectsPath := filepath.Join(stateDir, "personal", "registry", "projects.json")
+	svc.beforePublishHook = func() {
+		svc.beforePublishHook = nil
+		_ = os.Chmod(projectsPath, 0o644)
+	}
+	if _, err := svc.Search(ctx, QueryOptions{Query: "Alpha", Rebuild: true}, project.ScopePersonal); !errors.Is(err, project.ErrInsecurePermissions) {
+		t.Fatalf("expected shared-lock fallback to fail closed on 0644 registry, got %v", err)
+	}
+}
+
 func TestSearch_SameSizePreservedMtimeReplacementAndLockFreePublishAndCrossTaskValidationAndBackupIgnore(t *testing.T) {
 	store, hSvc, svc, stateDir, pProj, _ := setupSearchFixture(t)
 	ctx := context.Background()
