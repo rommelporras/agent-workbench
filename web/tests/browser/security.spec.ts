@@ -501,16 +501,27 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
   });
 
   test("palette opens by keyboard and jumps to a view", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
     await page.keyboard.press("Control+k");
     const palette = page.getByRole("dialog", { name: "Command palette" });
     await expect(palette).toBeVisible();
+    await page.keyboard.press("Control+k");
+    await expect(palette).toBeVisible();
     await expect(page.locator("[style], style")).toHaveCount(0);
     await palette.getByLabel("Find a view or search records").fill("PROJ-99");
     await expect(palette.getByRole("button", { name: /PROJ-99/ })).toBeVisible();
+    await palette.getByLabel("Find a view or search records").fill("zzzz-no-match");
+    await expect(palette.getByText("No matching views or records.")).toBeVisible();
     await palette.getByLabel("Find a view or search records").fill("");
     await palette.getByRole("button", { name: "Usage Stats" }).click();
     await expect(page.getByTestId("usage-stats-card")).toBeVisible();
+    expect(errors).toEqual([]);
   });
 
   test("renders opt-in M3 UI, inert hash/heading/XSS Markdown, with zero overflow at desktop and split viewports", async ({ browser }) => {
@@ -733,6 +744,11 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await expect(restoreRes).toBeVisible();
     await expect(restoreRes).toContainText("rst_");
     await expect(restoreRes).toContainText("agw config restore --execute --preview-id");
+
+    // Creating a newer snapshot invalidates the previous restore preview and command.
+    await page.getByLabel("Snapshot reason").fill("second snapshot");
+    await page.getByRole("button", { name: "Create Snapshot" }).click();
+    await expect(page.getByTestId("config-restore-preview-result")).toHaveCount(0);
 
     for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
       await page.setViewportSize(vp);

@@ -7,34 +7,44 @@ export function ProjectDetailDialog({ id, onClose, onConfigRoot }: { id: string;
   const [detail, setDetail] = useState<Awaited<ReturnType<typeof fetchProjectDetail>>>();
   const [error, setError] = useState("");
   useEffect(() => {
-    dialog.current?.showModal();
+    const el = dialog.current;
+    if (el && !el.open) el.showModal();
+  }, []);
+
+  useEffect(() => {
+    setDetail(undefined);
+    setError("");
     const controller = new AbortController();
-    fetchProjectDetail(id, controller.signal).then(setDetail).catch(() => {
+    fetchProjectDetail(id, controller.signal).then((data) => {
+      if (!controller.signal.aborted) setDetail(data);
+    }).catch(() => {
       if (!controller.signal.aborted) setError("Could not load project details.");
     });
     return () => controller.abort();
   }, [id]);
-  return <dialog ref={dialog} className="drawer" aria-label="Project details" onClose={onClose}>
-    <h2>{detail?.project.name ?? "Project details"}</h2>
+  const currentDetail = detail?.project.id === id ? detail : undefined;
+  return <dialog ref={dialog} className="drawer" aria-label="Project details" onClose={() => { if (!dialog.current?.open) onClose(); }}>
+    <h2>{currentDetail?.project.name ?? "Project details"}</h2>
     {error && <p role="alert">{error}</p>}
-    {detail && <>
+    {!currentDetail && !error && <p>Loading project details…</p>}
+    {currentDetail && <>
       <dl>{Object.entries({
-        Repository: detail.project.repo_path, "Git common directory": detail.project.git_common_dir,
-        "Allowed agents": detail.project.allowed_agents.join(", "), "Policy revision": detail.project.policy_revision,
-        "Registration revision": detail.project.registration_revision,
+        Repository: currentDetail.project.repo_path, "Git common directory": currentDetail.project.git_common_dir,
+        "Allowed agents": (currentDetail.project.allowed_agents ?? []).join(", "), "Policy revision": currentDetail.project.policy_revision,
+        "Registration revision": currentDetail.project.registration_revision,
       }).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
         <div>
           <dt>Config roots</dt>
           <dd>
-            {detail.project.config_root_ids?.length ? <ul>{detail.project.config_root_ids.map(rootID =>
-              <li key={rootID}><button className="jump-link" onClick={() => {
+            {currentDetail.project.config_root_ids?.length ? <ul>{currentDetail.project.config_root_ids.map(rootID =>
+              <li key={rootID}><button type="button" className="jump-link" onClick={() => {
                 dialog.current?.close();
                 onConfigRoot(rootID);
               }}>{rootID}</button></li>)}</ul> : "None"}
           </dd>
         </div>
       </dl>
-      <h3>Checkpoints</h3>{detail.checkpoints?.length ? <ul>{detail.checkpoints.map(item =>
+      <h3>Checkpoints</h3>{currentDetail.checkpoints?.length ? <ul>{currentDetail.checkpoints.map(item =>
         <li key={item.id}>{item.task_ref} · <code>{item.id}</code></li>)}</ul> : <p>No checkpoints.</p>}
     </>}
     <Button variant="outline" onClick={() => dialog.current?.close()}>Close</Button>

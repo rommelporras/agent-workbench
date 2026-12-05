@@ -10,7 +10,7 @@ export function OverviewSummary({ scopes, onProject, handoffs, onHandoff }: { ha
     const controller = new AbortController();
     const showError = () => { if (!controller.signal.aborted) setError("Some metrics are unavailable."); };
     fetchBoard(undefined, false, controller.signal).then(setBoard).catch(showError);
-    fetchStats(undefined, 7, controller.signal).then(stats => setTokens(stats.summary.input_tokens + stats.summary.output_tokens)).catch(showError);
+    fetchStats(undefined, 7, controller.signal).then(stats => setTokens((stats.summary?.input_tokens ?? 0) + (stats.summary?.output_tokens ?? 0))).catch(showError);
     return () => controller.abort();
   }, []);
   const summary = board?.summary;
@@ -26,8 +26,8 @@ export function OverviewSummary({ scopes, onProject, handoffs, onHandoff }: { ha
     }} />
     {error && <p role="alert">{error}</p>}
     {!!projects.length && <div className="mt-4 flex flex-wrap gap-3">{projects.slice(0, 4).map(({ project }) =>
-      <button className="jump-link" key={project.project_id} onClick={() => onProject(project.project_id)}>{project.name} ›</button>)}</div>}
+      <button type="button" className="jump-link" key={project.project_id} onClick={() => onProject(project.project_id)}>{project.name} ›</button>)}</div>}
     {!!recentHandoffs.length && <div className="mt-3 flex flex-wrap gap-3">{recentHandoffs.map(item =>
-      <button key={item.id} className="jump-link" onClick={() => onHandoff(item.id)}>Handoff · {item.task_ref}</button>)}</div>}
+      <button type="button" key={item.id} className="jump-link" onClick={() => onHandoff(item.id)}>Handoff · {item.task_ref}</button>)}</div>}
   </section>;
 }

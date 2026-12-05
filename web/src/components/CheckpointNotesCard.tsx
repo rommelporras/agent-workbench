@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { NotebookPen } from "lucide-react";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -115,18 +115,25 @@ export function CheckpointNotesCard({ additionalCheckpoints }: { additionalCheck
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const selected = checkpoints.find((c) => c.id === selectedID) ?? null;
   const revision = selected?.notes?.notes_revision ?? 0;
 
   const load = useCallback(async (keepID?: string) => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
-      const projects = await fetchProjects();
+      const projects = await fetchProjects(controller.signal);
       const all: CheckpointSummary[] = [];
       for (const p of projects) {
-        all.push(...(await fetchProjectCheckpoints(p.id)));
+        all.push(...(await fetchProjectCheckpoints(p.id, controller.signal)));
       }
+      if (seq !== loadSeqRef.current) return;
       setCheckpoints(all);
       setLoadError(null);
       setSaveError(null);
@@ -135,14 +142,22 @@ export function CheckpointNotesCard({ additionalCheckpoints }: { additionalCheck
       setSelectedID(next?.id ?? "");
       setNotes(next?.notes?.advisory_notes ?? emptyNotes());
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setLoadError(err instanceof Error ? err.message : "Failed to load checkpoints");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void load();
+    return () => {
+      loadSeqRef.current += 1;
+      loadAbortRef.current?.abort();
+    };
   }, [load]);
 
   useEffect(() => {
@@ -210,9 +225,13 @@ export function CheckpointNotesCard({ additionalCheckpoints }: { additionalCheck
         {loadError && (
           <div className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">{loadError}</div>
         )}
-        {checkpoints.length === 0 && !loadError ? (
+        {loading && checkpoints.length === 0 ? (
           <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 text-xs text-zinc-400">
-            No checkpoints yet. Create one with `agw checkpoint create`.
+            Loading checkpoints…
+          </div>
+        ) : checkpoints.length === 0 && !loadError ? (
+          <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 text-xs text-zinc-400">
+            No checkpoints yet. Capture one above or run `agw checkpoint create`.
           </div>
         ) : (
           <form onSubmit={(e) => void submit(e)}>

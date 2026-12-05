@@ -205,7 +205,7 @@ export function SearchCard({ enabledScopes, onHit }: { enabledScopes: string[]; 
                 className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-1"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <button className="jump-link" onClick={() => onHit(hit)}>{hit.title}</button>
+                  <button type="button" className="jump-link" onClick={() => onHit(hit)}>{hit.title}</button>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <ScopeBadge scope={hit.scope} />
                     <Badge variant="outline" className="border-zinc-700 text-zinc-300">

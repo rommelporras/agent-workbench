@@ -17,18 +17,16 @@ export interface SmokeResponse {
   side_effect: string;
 }
 
-export async function fetchHealth(): Promise<HealthResponse> {
+export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   const res = await fetch("/api/v1/health", {
     method: "GET",
     headers: {
       "X-AGW-Request": "1",
     },
     cache: "no-store",
+    signal,
   });
-  if (!res.ok) {
-    throw new Error(`Health check failed (${res.status})`);
-  }
-  return (await res.json()) as HealthResponse;
+  return readJSON<HealthResponse>(res, "Health check");
 }
 
 export interface HandoffSummary {
@@ -49,22 +47,20 @@ export interface HandoffSummary {
   capture_warnings: string[];
 }
 
-export async function fetchHandoffs(): Promise<HandoffSummary[]> {
+export async function fetchHandoffs(signal?: AbortSignal): Promise<HandoffSummary[]> {
   const res = await fetch("/api/v1/handoffs", {
     method: "GET",
     headers: {
       "X-AGW-Request": "1",
     },
     cache: "no-store",
+    signal,
   });
-  if (!res.ok) {
-    throw new Error(`Handoffs fetch failed (${res.status})`);
-  }
-  const data = (await res.json()) as { handoffs?: HandoffSummary[] };
+  const data = await readJSON<{ handoffs?: HandoffSummary[] }>(res, "Handoffs fetch");
   return data.handoffs ?? [];
 }
 
-export async function runSmoke(message: string): Promise<SmokeResponse> {
+export async function runSmoke(message: string, signal?: AbortSignal): Promise<SmokeResponse> {
   const res = await fetch("/api/v1/smoke", {
     method: "POST",
     headers: {
@@ -73,11 +69,9 @@ export async function runSmoke(message: string): Promise<SmokeResponse> {
     },
     body: JSON.stringify({ message }),
     cache: "no-store",
+    signal,
   });
-  if (!res.ok) {
-    throw new Error(`Smoke request failed (${res.status})`);
-  }
-  return (await res.json()) as SmokeResponse;
+  return readJSON<SmokeResponse>(res, "Smoke request");
 }
 
 export class ApiError extends Error {
@@ -139,8 +133,13 @@ async function readJSON<T>(res: Response, label: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function fetchProjects(): Promise<ProjectDetail[]> {
-  const res = await fetch("/api/v1/projects", { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" });
+export async function fetchProjects(signal?: AbortSignal): Promise<ProjectDetail[]> {
+  const res = await fetch("/api/v1/projects", {
+    method: "GET",
+    headers: { "X-AGW-Request": "1" },
+    cache: "no-store",
+    signal,
+  });
   const data = await readJSON<{ projects?: ProjectDetail[] }>(res, "Projects fetch");
   return data.projects ?? [];
 }
@@ -163,8 +162,8 @@ export async function fetchProjectDetail(projectID: string, signal?: AbortSignal
   return readJSON<{ project: ProjectDetail; checkpoints: CheckpointSummary[] }>(response, "Project detail");
 }
 
-export async function fetchProjectCheckpoints(projectID: string) {
-  return (await fetchProjectDetail(projectID)).checkpoints ?? [];
+export async function fetchProjectCheckpoints(projectID: string, signal?: AbortSignal) {
+  return (await fetchProjectDetail(projectID, signal)).checkpoints ?? [];
 }
 
 export interface HandoffInput {
@@ -278,34 +277,48 @@ export interface ConfigFileDiff {
   note?: string;
 }
 
-export async function fetchConfigRoots(): Promise<ConfigRootSummary[]> {
-  const res = await fetch("/api/v1/config-roots", { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" });
+export async function fetchConfigRoots(signal?: AbortSignal): Promise<ConfigRootSummary[]> {
+  const res = await fetch("/api/v1/config-roots", {
+    method: "GET",
+    headers: { "X-AGW-Request": "1" },
+    cache: "no-store",
+    signal,
+  });
   const data = await readJSON<{ config_roots?: ConfigRootSummary[] }>(res, "Config roots fetch");
   return data.config_roots ?? [];
 }
 
-export async function fetchConfigRootFiles(rootID: string): Promise<ConfigRootInspection> {
+export async function fetchConfigRootFiles(rootID: string, signal?: AbortSignal): Promise<ConfigRootInspection> {
   const res = await fetch(`/api/v1/config-roots/${encodeURIComponent(rootID)}/files`, {
     method: "GET",
     headers: { "X-AGW-Request": "1" },
     cache: "no-store",
+    signal,
   });
   return readJSON<ConfigRootInspection>(res, "Config root inspection");
 }
 
-export async function fetchConfigRootFile(rootID: string, fileID: string): Promise<ConfigFileContent> {
+export async function fetchConfigRootFile(
+  rootID: string,
+  fileID: string,
+  signal?: AbortSignal,
+): Promise<ConfigFileContent> {
   const res = await fetch(
     `/api/v1/config-roots/${encodeURIComponent(rootID)}/files?file_id=${encodeURIComponent(fileID)}`,
-    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" },
+    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store", signal },
   );
   const data = await readJSON<{ file: ConfigFileContent }>(res, "Config file read");
   return data.file;
 }
 
-export async function fetchConfigRootDiff(rootID: string, fileID: string): Promise<ConfigFileDiff> {
+export async function fetchConfigRootDiff(
+  rootID: string,
+  fileID: string,
+  signal?: AbortSignal,
+): Promise<ConfigFileDiff> {
   const res = await fetch(
     `/api/v1/config-roots/${encodeURIComponent(rootID)}/diff?file_id=${encodeURIComponent(fileID)}`,
-    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" },
+    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store", signal },
   );
   return readJSON<ConfigFileDiff>(res, "Config diff read");
 }
@@ -332,11 +345,12 @@ export interface ConfigSnapshot {
   file_manifest: SnapshotFileEntry[];
 }
 
-export async function fetchConfigRootSnapshots(rootID: string): Promise<ConfigSnapshot[]> {
+export async function fetchConfigRootSnapshots(rootID: string, signal?: AbortSignal): Promise<ConfigSnapshot[]> {
   const res = await fetch(`/api/v1/config-roots/${encodeURIComponent(rootID)}/snapshots`, {
     method: "GET",
     headers: { "X-AGW-Request": "1" },
     cache: "no-store",
+    signal,
   });
   const data = await readJSON<{ snapshots?: ConfigSnapshot[] }>(res, "Snapshots fetch");
   return data.snapshots ?? [];

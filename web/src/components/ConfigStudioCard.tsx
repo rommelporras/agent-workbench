@@ -36,15 +36,32 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
   const [restoreSnapshotID, setRestoreSnapshotID] = useState<string>("");
   const [restoreCommitSHA, setRestoreCommitSHA] = useState<string>("HEAD");
   const [restorePreview, setRestorePreview] = useState<RestorePreview | null>(null);
+  const [restorePreviewKey, setRestorePreviewKey] = useState<string>("");
   const [creatingRestorePreview, setCreatingRestorePreview] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadingRoots, setLoadingRoots] = useState<boolean>(true);
   const rootSeqRef = useRef(0);
   const fileSeqRef = useRef(0);
+  const restoreSeqRef = useRef(0);
+  const rootAbortRef = useRef<AbortController | null>(null);
+  const fileAbortRef = useRef<AbortController | null>(null);
+
+  const currentRestoreKey = `${selectedRootID}:${selectedFileID}:${restoreSourceStore}:${restoreSourceStore === "private_configs_git" ? restoreSnapshotID : restoreCommitSHA}`;
+
+  function invalidateRestorePreview() {
+    restoreSeqRef.current += 1;
+    setRestorePreview(null);
+    setRestorePreviewKey("");
+  }
 
   const loadRoots = useCallback(async () => {
+    rootAbortRef.current?.abort();
+    const controller = new AbortController();
+    rootAbortRef.current = controller;
     const seq = ++rootSeqRef.current;
+    setLoadingRoots(true);
     try {
-      const list = await fetchConfigRoots();
+      const list = await fetchConfigRoots(controller.signal);
       if (seq !== rootSeqRef.current) return;
       setRoots(list);
       const linkedRoot = initialRoot && list.find(root => root.id === initialRoot);
@@ -53,8 +70,8 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
         const firstID = linkedRoot ? linkedRoot.id : list[0].id;
         setSelectedRootID(firstID);
         const [insp, snaps] = await Promise.all([
-          fetchConfigRootFiles(firstID),
-          fetchConfigRootSnapshots(firstID),
+          fetchConfigRootFiles(firstID, controller.signal),
+          fetchConfigRootSnapshots(firstID, controller.signal),
         ]);
         if (seq !== rootSeqRef.current) return;
         setInspection(insp);
@@ -63,31 +80,46 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
       }
     } catch (err) {
       if (seq !== rootSeqRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setInspection(null);
       setSnapshots([]);
       setError(err instanceof Error ? err.message : "Failed to load config roots");
+    } finally {
+      if (seq === rootSeqRef.current) {
+        setLoadingRoots(false);
+      }
     }
   }, [initialRoot]);
 
   useEffect(() => {
     void loadRoots();
+    return () => {
+      rootSeqRef.current += 1;
+      fileSeqRef.current += 1;
+      rootAbortRef.current?.abort();
+      fileAbortRef.current?.abort();
+    };
   }, [loadRoots]);
 
   async function handleSelectRoot(id: string) {
+    rootAbortRef.current?.abort();
+    fileAbortRef.current?.abort();
+    const controller = new AbortController();
+    rootAbortRef.current = controller;
     const seq = ++rootSeqRef.current;
     ++fileSeqRef.current;
     setSelectedRootID(id);
     setSelectedFileID("");
     setFileContent(null);
     setFileDiff(null);
-    setRestorePreview(null);
+    invalidateRestorePreview();
     setRestoreSnapshotID("");
     setInspection(null);
     setSnapshots([]);
     try {
       const [insp, snaps] = await Promise.all([
-        fetchConfigRootFiles(id),
-        fetchConfigRootSnapshots(id),
+        fetchConfigRootFiles(id, controller.signal),
+        fetchConfigRootSnapshots(id, controller.signal),
       ]);
       if (seq !== rootSeqRef.current) return;
       setInspection(insp);
@@ -96,6 +128,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
       setError(null);
     } catch (err) {
       if (seq !== rootSeqRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setInspection(null);
       setSnapshots([]);
       setError(err instanceof Error ? err.message : "Failed to inspect config root");
@@ -112,6 +145,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
       if (seq !== rootSeqRef.current) return;
       setSnapshots((prev) => [created, ...prev]);
       setRestoreSnapshotID(created.id);
+      invalidateRestorePreview();
       setSnapshotReason("");
       setError(null);
     } catch (err) {
@@ -124,17 +158,20 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
 
   async function handleInspectFile(fileID: string) {
     if (!selectedRootID) return;
+    fileAbortRef.current?.abort();
+    const controller = new AbortController();
+    fileAbortRef.current = controller;
     const rSeq = rootSeqRef.current;
     const fSeq = ++fileSeqRef.current;
     setPanel("File content");
     setSelectedFileID(fileID);
     setFileContent(null);
     setFileDiff(null);
-    setRestorePreview(null);
+    invalidateRestorePreview();
     try {
       const [f, d] = await Promise.all([
-        fetchConfigRootFile(selectedRootID, fileID),
-        fetchConfigRootDiff(selectedRootID, fileID),
+        fetchConfigRootFile(selectedRootID, fileID, controller.signal),
+        fetchConfigRootDiff(selectedRootID, fileID, controller.signal),
       ]);
       if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current) return;
       setFileContent(f.content);
@@ -142,6 +179,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
       setError(null);
     } catch (err) {
       if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setFileContent(null);
       setFileDiff(null);
       setError(err instanceof Error ? err.message : "Failed to read config file");
@@ -153,6 +191,8 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
     if (!selectedRootID || !selectedFileID || creatingRestorePreview) return;
     const rSeq = rootSeqRef.current;
     const fSeq = fileSeqRef.current;
+    const pSeq = ++restoreSeqRef.current;
+    const reqKey = currentRestoreKey;
     setCreatingRestorePreview(true);
     try {
       const preview = await createRestorePreview(selectedRootID, {
@@ -161,12 +201,13 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
         snapshot_id: restoreSourceStore === "private_configs_git" ? restoreSnapshotID : undefined,
         commit_sha: restoreSourceStore === "native_repo_git" ? restoreCommitSHA : undefined,
       });
-      if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current) return;
+      if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current || pSeq !== restoreSeqRef.current) return;
       setRestorePreview(preview);
+      setRestorePreviewKey(reqKey);
       setError(null);
     } catch (err) {
-      if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current) return;
-      setRestorePreview(null);
+      if (rSeq !== rootSeqRef.current || fSeq !== fileSeqRef.current || pSeq !== restoreSeqRef.current) return;
+      invalidateRestorePreview();
       setError(err instanceof Error ? err.message : "Failed to create restore preview");
     } finally {
       setCreatingRestorePreview(false);
@@ -195,11 +236,15 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
             {error}
           </div>
         )}
-        {roots.length === 0 && !error ? (
+        {loadingRoots && roots.length === 0 ? (
+          <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 text-xs text-zinc-400">
+            Loading config roots…
+          </div>
+        ) : roots.length === 0 && !error ? (
           <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 text-xs text-zinc-400">
             No config roots registered for enabled scopes yet. Register via `agw config add`.
           </div>
-        ) : (
+        ) : roots.length > 0 ? (
           <div className="studio-grid"><div className="space-y-3 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor="config-root-select" className="text-xs text-zinc-400">
@@ -304,7 +349,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                         value={restoreSourceStore}
                         onChange={(e) => {
                           setRestoreSourceStore(e.target.value);
-                          setRestorePreview(null);
+                          invalidateRestorePreview();
                         }}
                         className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                       >
@@ -319,7 +364,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                           <select
                             id="restore-snapshot-select" disabled={creatingRestorePreview}
                             value={restoreSnapshotID}
-                            onChange={(e) => { setRestoreSnapshotID(e.target.value); setRestorePreview(null); }}
+                            onChange={(e) => { setRestoreSnapshotID(e.target.value); invalidateRestorePreview(); }}
                             className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                           >
                             {snapshots.length === 0 ? (
@@ -342,7 +387,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                             id="restore-commit-input" disabled={creatingRestorePreview}
                             type="text"
                             value={restoreCommitSHA}
-                            onChange={(e) => { setRestoreCommitSHA(e.target.value); setRestorePreview(null); }}
+                            onChange={(e) => { setRestoreCommitSHA(e.target.value); invalidateRestorePreview(); }}
                             placeholder="HEAD"
                             className="w-32 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                           />
@@ -359,7 +404,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                         {creatingRestorePreview ? "Preparing..." : "Preview Restore"}
                       </Button>
                     </form>
-                    {restorePreview && (
+                    {restorePreview && restorePreviewKey === currentRestoreKey && (
                       <div className="space-y-1.5 rounded border border-zinc-800 bg-zinc-950 p-2 text-[11px]" data-testid="config-restore-preview-result">
                         <div className="font-mono text-emerald-300">
                           {restorePreview.preview_id} · {restorePreview.source_store} · reg_rev:{restorePreview.registration_revision}
@@ -451,7 +496,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
               )}
             </div>
           </div></div>
-        )}
+        ) : null}
       </CardContent>
     </Card>
   );

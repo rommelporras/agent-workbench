@@ -16,6 +16,7 @@ export function HandoffWorkspace({ handoffs, error, onRefresh, initialSelection 
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
   const [projects, setProjects] = useState<ProjectDetail[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(true);
   const [projectID, setProjectID] = useState("");
   const [task, setTask] = useState("");
   const [source, setSource] = useState("");
@@ -28,31 +29,48 @@ export function HandoffWorkspace({ handoffs, error, onRefresh, initialSelection 
   const [report, setReport] = useState<RedactionReport>();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  const [failure, setFailure] = useState("");
+  const [readError, setReadError] = useState("");
+  const [submitError, setSubmitError] = useState("");
   const [revision, setRevision] = useState(0);
   const project = projects.find(item => item.id === projectID);
   const selected = handoffs.find(item => item.id === selection) ?? handoffs[0];
   const matching = checkpoints.filter(item => item.task_ref === task.trim());
+  const selectedCheckpointID = matching.some(item => item.id === checkpointID) ? checkpointID : "";
   const agents = project?.allowed_agents ?? [];
   useEffect(() => {
-    let active = true;
-    fetchProjects().then(records => {
-      if (active) { setProjects(records); setProjectID(records[0]?.id ?? ""); }
-    }).catch(() => { if (active) setFailure("Could not load projects."); });
-    return () => { active = false; };
+    const controller = new AbortController();
+    setLoadingProjects(true);
+    fetchProjects(controller.signal).then(records => {
+      if (!controller.signal.aborted) {
+        setProjects(records);
+        setProjectID(records[0]?.id ?? "");
+        setReadError("");
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setReadError("Could not load projects.");
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoadingProjects(false);
+    });
+    return () => controller.abort();
   }, []);
   useEffect(() => {
     if (!projectID) return;
     const controller = new AbortController();
     fetchProjectDetail(projectID, controller.signal).then(detail => {
-      if (!controller.signal.aborted) setCheckpoints(detail.checkpoints ?? []);
-    }).catch(() => { if (!controller.signal.aborted) setFailure("Could not load checkpoints."); });
+      if (!controller.signal.aborted) {
+        setCheckpoints(detail.checkpoints ?? []);
+        setReadError("");
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setReadError("Could not load checkpoints.");
+    });
     return () => controller.abort();
   }, [projectID, revision]);
 
   async function submit(action: "checkpoint" | "preview" | "recover") {
     if (busy || !project || !task.trim()) return;
-    setBusy(true); setMessage(""); setFailure(""); setReport(undefined);
+    if (action !== "checkpoint" && !agents.length) return;
+    setBusy(true); setMessage(""); setSubmitError(""); setReport(undefined);
     const input = { project_id: project.id, task_ref: task.trim(), source_agent: source || agents[0],
       target_agent: target || agents[0], mode, classification: classification || undefined };
     try {
@@ -65,13 +83,13 @@ export function HandoffWorkspace({ handoffs, error, onRefresh, initialSelection 
         setSelection(result.handoff.id);
         setMessage(`Recovered handoff ${result.handoff.id}`);
       } else {
-        const result = await previewHandoff({ ...input, source_checkpoint_id: checkpointID || undefined });
+        const result = await previewHandoff({ ...input, source_checkpoint_id: selectedCheckpointID || undefined });
         setSelection(result.handoff.id);
         setReport(result.redaction_report);
         setMessage(`Generated preview ${result.handoff.id}`);
       }
     } catch (cause) {
-      setFailure(`${cause instanceof Error ? cause.message : "Request failed"}. Check stored records before retrying.`);
+      setSubmitError(`${cause instanceof Error ? cause.message : "Request failed"}. Check stored records before retrying.`);
     } finally {
       setRevision(value => value + 1);
       await onRefresh();
@@ -84,10 +102,16 @@ export function HandoffWorkspace({ handoffs, error, onRefresh, initialSelection 
     <div role="tabpanel" id="handoff-panel" aria-labelledby={notesOpen ? "handoff-panel-tab-1" : "handoff-panel-tab-0"} className="space-y-4">
     <Card><CardHeader><CardTitle>{notesOpen ? "Capture checkpoint" : "Prepare handoff"}</CardTitle></CardHeader>
       <CardContent>
+        {!loadingProjects && projects.length === 0 && !readError ? (
+          <p className="text-xs text-zinc-400">
+            No projects registered for enabled scopes yet. Register via `agw project add`.
+          </p>
+        ) : (
+        <>
         <fieldset disabled={busy} className="workflow">
           <label>Project<select value={projectID} onChange={event => {
             setProjectID(event.target.value); setSource(""); setTarget(""); setClassification("");
-            setCheckpoints([]); setCheckpointID(""); setTask("");
+            setCheckpoints([]); setCheckpointID(""); setTask(""); setSubmitError("");
           }}>{projects.map(item => <option key={item.id} value={item.id}>{item.name} · {item.scope}</option>)}</select></label>
           <label>Task reference<input value={task} onChange={event => { setTask(event.target.value); setCheckpointID(""); }} /></label>
           {!notesOpen && <>
@@ -98,7 +122,7 @@ export function HandoffWorkspace({ handoffs, error, onRefresh, initialSelection 
               <option value="">Inherit policy</option>
               {(project?.scope === "work" ? ["general_development","internal","sensitive"] : ["personal","sensitive"]).map(item => <option key={item}>{item}</option>)}
             </select></label>
-            <label>Source checkpoint<select value={checkpointID} onChange={event => setCheckpointID(event.target.value)}>
+            <label>Source checkpoint<select value={selectedCheckpointID} onChange={event => setCheckpointID(event.target.value)}>
               <option value="">Latest matching checkpoint</option>{matching.map(item => <option key={item.id}>{item.id}</option>)}
             </select></label>
           </>}
@@ -110,7 +134,10 @@ export function HandoffWorkspace({ handoffs, error, onRefresh, initialSelection 
         </div>
         {!notesOpen && task && !matching.length && <p>Create a matching checkpoint to generate a normal preview.</p>}
         <p role="status">{busy ? "Saving…" : message}</p>
-        {(failure || error) && <p role="alert">{failure || error}</p>}
+        </>
+        )}
+        {submitError && <p role="alert">{submitError}</p>}
+        {(readError || error) && <p role="alert">{readError || error}</p>}
       </CardContent>
     </Card>
     <div hidden={!notesOpen}><CheckpointNotesCard additionalCheckpoints={checkpoints} /></div>
