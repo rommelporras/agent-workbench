@@ -37,6 +37,7 @@ export interface HandoffSummary {
   task_id: string;
   task_ref: string;
   source_checkpoint_id?: string;
+  live_checkpoint_id?: string;
   scope: string;
   classification: string;
   source_agent: string;
@@ -187,36 +188,38 @@ export interface RedactionReport {
   findings: { rule_id: string; severity: string; location: string; redacted_preview: string }[] | null;
 }
 
-async function postWorkflow<T>(path: string, payload: object) {
+async function postWorkflow<T>(path: string, payload: object, signal?: AbortSignal) {
   const response = await fetch(`/api/v1/${path}`, {
     method: "POST", headers: { "Content-Type": "application/json", "X-AGW-Request": "1" },
-    body: JSON.stringify(payload), cache: "no-store",
+    body: JSON.stringify(payload), cache: "no-store", signal,
   });
   return readJSON<T>(response, path);
 }
 
-export function createCheckpoint(projectID: string, taskRef: string) {
-  return postWorkflow<{ checkpoint: CheckpointSummary }>("checkpoints", { project_id: projectID, task_ref: taskRef });
+export function createCheckpoint(projectID: string, taskRef: string, signal?: AbortSignal) {
+  return postWorkflow<{ checkpoint: CheckpointSummary }>("checkpoints", { project_id: projectID, task_ref: taskRef }, signal);
 }
 
-export function previewHandoff(input: HandoffInput & { source_checkpoint_id?: string }) {
-  return postWorkflow<{ handoff: HandoffSummary; redaction_report: RedactionReport }>("handoffs/preview", input);
+export function previewHandoff(input: HandoffInput & { source_checkpoint_id?: string }, signal?: AbortSignal) {
+  return postWorkflow<{ handoff: HandoffSummary; redaction_report: RedactionReport }>("handoffs/preview", input, signal);
 }
 
-export function recoverHandoff(input: HandoffInput) {
-  return postWorkflow<{ handoff: HandoffSummary }>("handoffs/recover", input);
+export function recoverHandoff(input: HandoffInput, signal?: AbortSignal) {
+  return postWorkflow<{ handoff: HandoffSummary }>("handoffs/recover", input, signal);
 }
 
 export async function updateCheckpointNotes(
   checkpointID: string,
   expectedNotesRevision: number,
   advisoryNotes: AdvisoryNotesPayload,
+  signal?: AbortSignal,
 ): Promise<CheckpointSummary> {
   const res = await fetch(`/api/v1/checkpoints/${encodeURIComponent(checkpointID)}/notes`, {
     method: "PUT",
     headers: { "Content-Type": "application/json", "X-AGW-Request": "1" },
     body: JSON.stringify({ expected_notes_revision: expectedNotesRevision, advisory_notes: advisoryNotes }),
     cache: "no-store",
+    signal,
   });
   const data = await readJSON<{ checkpoint: CheckpointSummary }>(res, "Notes update");
   return data.checkpoint;

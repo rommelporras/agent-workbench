@@ -89,11 +89,18 @@ export default function App() {
       const data = await fetchHealth();
       if (sequence !== healthSequence.current) return;
       setHealth(data);
+      const nextContext = privateContext(data);
+      setHandoffContext((prev) => {
+        if (prev && prev !== nextContext) {
+          setJump({ project: "", root: "", query: "", handoff: "" });
+        }
+        return prev;
+      });
       if ((data.enabled_read_scopes ?? []).length > 0) {
         try {
           const list = await fetchHandoffs();
           if (sequence !== healthSequence.current) return;
-          setHandoffContext(privateContext(data));
+          setHandoffContext(nextContext);
           setHandoffs(list);
           setHandoffsError(null);
         } catch (err) {
@@ -432,7 +439,7 @@ export default function App() {
           {hasEnabledReads && activeView === "search" && <SearchCard onHit={openHit} enabledScopes={enabledScopes} />}
           {hasEnabledReads && activeView === "board" && <TaskBoardCard key={JSON.stringify(jump)} initialProject={jump.project} initialQuery={jump.query} onConfigRoot={id => navigate("config", "", id)} />}
           {hasEnabledReads && activeView === "usage" && <UsageStatsCard scopes={enabledScopes} />}
-          {hasEnabledReads && activeView === "handoffs" && <HandoffWorkspace key={jump.handoff} initialSelection={jump.handoff} handoffs={handoffs} error={handoffsError} onRefresh={loadHealth} />}
+          {hasEnabledReads && activeView === "handoffs" && <HandoffWorkspace key={`${context}:${jump.handoff}`} scopeContext={context} initialSelection={jump.handoff} handoffs={handoffs} error={handoffsError} onRefresh={loadHealth} />}
           {hasEnabledReads && activeView === "config" && <ConfigStudioCard key={jump.root} initialRoot={jump.root} />}
         </div>
       </main>

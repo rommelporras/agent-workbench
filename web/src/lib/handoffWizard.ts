@@ -12,6 +12,23 @@ export interface HandoffModeOption {
   description: string;
 }
 
+export interface QuickNoteEdits {
+  objective?: string;
+  nextSteps?: string;
+}
+
+export interface ReconcileHandoffCriteria {
+  knownIDs: ReadonlySet<string>;
+  projectID: string;
+  taskRef: string;
+  sourceAgent: string;
+  targetAgent: string;
+  mode: string;
+  classification?: string;
+  pinnedCheckpointID?: string;
+  startedAtMs: number;
+}
+
 export const HANDOFF_MODES: readonly HandoffModeOption[] = [
   {
     value: "quick",
@@ -50,20 +67,41 @@ export function createEmptyAdvisoryNotes(): AdvisoryNotesPayload {
   };
 }
 
+export function normalizeNextSteps(raw: string): string[] {
+  return raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+}
+
 export function mergeQuickNotes(
   base: AdvisoryNotesPayload | null | undefined,
-  quickObjective: string,
-  quickNextSteps: string,
+  edits: QuickNoteEdits,
 ): AdvisoryNotesPayload {
   const source = base ?? createEmptyAdvisoryNotes();
   return {
     ...source,
-    objective: quickObjective,
-    next_steps: quickNextSteps
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line !== ""),
+    objective: edits.objective !== undefined ? edits.objective : source.objective,
+    next_steps: edits.nextSteps !== undefined ? normalizeNextSteps(edits.nextSteps) : source.next_steps,
   };
+}
+
+export function areQuickNoteEditsPersisted(
+  advisory: AdvisoryNotesPayload | null | undefined,
+  edits: QuickNoteEdits,
+): boolean {
+  if (!advisory) return false;
+  if (edits.objective !== undefined && advisory.objective !== edits.objective) {
+    return false;
+  }
+  if (edits.nextSteps !== undefined) {
+    const expected = normalizeNextSteps(edits.nextSteps);
+    const actual = advisory.next_steps ?? [];
+    if (actual.length !== expected.length || actual.some((item, idx) => item !== expected[idx])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function getLatestMatchingCheckpoint(
@@ -85,35 +123,41 @@ export function findReconciledCheckpoint(
   checkpoints: readonly CheckpointSummary[],
   knownIDs: ReadonlySet<string>,
   taskRef: string,
-): CheckpointSummary | null {
+  startedAtMs?: number,
+): CheckpointSummary[] {
   const normalizedRef = taskRef.trim();
-  if (!normalizedRef) return null;
-  for (let i = checkpoints.length - 1; i >= 0; i -= 1) {
-    const candidate = checkpoints[i];
-    if (candidate && candidate.task_ref === normalizedRef && !knownIDs.has(candidate.id)) {
-      return candidate;
+  if (!normalizedRef) return [];
+  return checkpoints.filter((candidate) => {
+    if (candidate.task_ref !== normalizedRef || knownIDs.has(candidate.id)) return false;
+    if (startedAtMs !== undefined && candidate.capture_started_at) {
+      const capturedMs = Date.parse(candidate.capture_started_at);
+      if (Number.isFinite(capturedMs) && capturedMs < startedAtMs - 2000) return false;
     }
-  }
-  return null;
+    return true;
+  });
 }
 
 export function findReconciledHandoff(
   handoffs: readonly HandoffSummary[],
-  knownIDs: ReadonlySet<string>,
-  projectID: string,
-  taskRef: string,
-  pinnedCheckpointID?: string,
-): HandoffSummary | null {
-  const normalizedRef = taskRef.trim();
-  if (!projectID || !normalizedRef) return null;
-  const freshMatches = handoffs.filter(
-    (item) =>
-      !knownIDs.has(item.id) &&
-      item.project_id === projectID &&
-      item.task_ref === normalizedRef,
-  );
-  if (freshMatches.length === 0) return null;
-  const sorted = [...freshMatches].sort((a, b) => {
+  criteria: ReconcileHandoffCriteria,
+): HandoffSummary[] {
+  const normalizedRef = criteria.taskRef.trim();
+  if (!criteria.projectID || !normalizedRef) return [];
+  const freshMatches = handoffs.filter((item) => {
+    if (criteria.knownIDs.has(item.id)) return false;
+    if (item.handoff_kind !== "normal") return false;
+    if (item.project_id !== criteria.projectID || item.task_ref !== normalizedRef) return false;
+    if (item.source_agent !== criteria.sourceAgent || item.target_agent !== criteria.targetAgent) return false;
+    if (item.mode !== criteria.mode) return false;
+    if (criteria.classification && item.classification !== criteria.classification) return false;
+    if (criteria.pinnedCheckpointID && item.source_checkpoint_id !== criteria.pinnedCheckpointID) return false;
+    if (item.created_at) {
+      const createdMs = Date.parse(item.created_at);
+      if (Number.isFinite(createdMs) && createdMs < criteria.startedAtMs - 2000) return false;
+    }
+    return true;
+  });
+  return [...freshMatches].sort((a, b) => {
     const aMs = Date.parse(a.created_at);
     const bMs = Date.parse(b.created_at);
     if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
@@ -122,9 +166,4 @@ export function findReconciledHandoff(
     const timeOrder = b.created_at.localeCompare(a.created_at);
     return timeOrder !== 0 ? timeOrder : b.id.localeCompare(a.id);
   });
-  if (pinnedCheckpointID) {
-    const pinnedMatch = sorted.find((item) => item.source_checkpoint_id === pinnedCheckpointID);
-    if (pinnedMatch) return pinnedMatch;
-  }
-  return sorted[0] ?? null;
 }

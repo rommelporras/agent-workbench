@@ -1058,7 +1058,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
             record("Inline style mutation");
           }
         }
-      }).observe(document.documentElement, { attributes: true, attributeFilter: ["style"], childList: true, subtree: true });
+      }).observe(document, { attributes: true, attributeFilter: ["style"], childList: true, subtree: true });
     });
 
     const views: Array<{ label: string; hash: string; marker: string }> = [
@@ -1239,6 +1239,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await expect(wizard.getByText("simulated preview failure")).toBeVisible();
     expect(checkpointCreates).toBe(1);
 
+    await wizard.getByRole("button", { name: "Dismiss & allow new preview" }).click();
     await wizard.getByRole("button", { name: "Resume handoff preview" }).click();
     await expect(page.getByLabel("Redaction report")).toContainText("passed");
     expect(checkpointCreates).toBe(1);
@@ -1320,10 +1321,12 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
 
     let interceptedProjectID = "";
+    let interceptedCheckpointID = "";
     let failReconcileFetch = true;
     await page.route("**/api/v1/handoffs/preview", async (route) => {
-      const body = route.request().postDataJSON() as { project_id?: string } | null;
+      const body = route.request().postDataJSON() as { project_id?: string; source_checkpoint_id?: string } | null;
       interceptedProjectID = body?.project_id ?? "";
+      interceptedCheckpointID = body?.source_checkpoint_id ?? "";
       await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "dropped response" }) });
     }, { times: 1 });
     await page.route("**/api/v1/handoffs", async (route) => {
@@ -1343,6 +1346,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
           project_id: interceptedProjectID,
           task_id: "task_0011223344556677",
           task_ref: "WIZARD-RECONCILE",
+          source_checkpoint_id: interceptedCheckpointID,
           scope: "personal",
           classification: "personal",
           source_agent: "codex-cli",
@@ -1370,6 +1374,8 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
 
     await wizard.getByRole("button", { name: "Check stored records" }).click();
+    await expect(page.getByTestId("handoff-reconcile-banner").getByRole("button", { name: "Inspect hof_deadbeef00112233" })).toBeVisible();
+    await page.getByTestId("handoff-reconcile-banner").getByRole("button", { name: "Inspect hof_deadbeef00112233" }).click();
     await expect(page.getByTestId("handoff-unscanned-notice")).toBeVisible();
     await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
     await expect(page.getByTestId("handoff-preview-card")).toContainText("WIZARD-RECONCILE");
@@ -1422,21 +1428,797 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     expect(errors).toEqual([]);
   });
 
-  test("Slice 5B: wizard matrix passes dark/light themes, 1440x900 and 768x900, and zero CSP/style violations", async ({ browser }) => {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    const page = await context.newPage();
+  test("Slice 5B: invalidates private wizard state on scope narrowing and server-instance changes", async ({ page }) => {
     const errors: string[] = [];
-    const styleEvents: string[] = [];
     page.on("console", (msg) => {
       if (msg.type() === "error") errors.push(`console:${msg.text()}`);
     });
     page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
 
-    await page.exposeFunction("recordWizardStyleIssue", (issue: string) => styleEvents.push(issue));
+    let scopes = ["personal", "work"];
+    let instanceID = "inst-1";
+    let releasePreview!: () => void;
+    const previewGate = new Promise<void>((resolve) => { releasePreview = resolve; });
+    let releaseCheckpoint!: () => void;
+    const checkpointGate = new Promise<void>((resolve) => { releaseCheckpoint = resolve; });
+    let followUpMutations = 0;
+
+    await page.route("**/api/v1/health", async (route) => {
+      await route.fulfill({ json: { status: "ok", instance_id: instanceID, smoke_count: 0, enabled_read_scopes: scopes } });
+    });
+    await page.route("**/api/v1/projects", async (route) => {
+      const list = scopes.includes("work")
+        ? [
+            { id: "proj_0000000000000001", name: "work-repo", scope: "work", repo_path: "/tmp/w", git_common_dir: "/tmp/w/.git", default_classification: "internal", policy_revision: 1, registration_revision: 1, allowed_agents: ["codex-cli", "claude-code"], config_root_ids: [] },
+            { id: "proj_0000000000000002", name: "personal-repo", scope: "personal", repo_path: "/tmp/p", git_common_dir: "/tmp/p/.git", default_classification: "personal", policy_revision: 1, registration_revision: 1, allowed_agents: ["codex-cli", "claude-code"], config_root_ids: [] },
+          ]
+        : [
+            { id: "proj_0000000000000002", name: "personal-repo", scope: "personal", repo_path: "/tmp/p", git_common_dir: "/tmp/p/.git", default_classification: "personal", policy_revision: 1, registration_revision: 1, allowed_agents: ["codex-cli", "claude-code"], config_root_ids: [] },
+          ];
+      await route.fulfill({ json: { projects: list } });
+    });
+    await page.route("**/api/v1/projects/proj_0000000000000001", async (route) => {
+      await route.fulfill({ json: { project: { id: "proj_0000000000000001", name: "work-repo", scope: "work" }, checkpoints: [{ id: "chk_0000000000000001", project_id: "proj_0000000000000001", task_ref: "WORK-1", scope: "work", notes: null }] } });
+    });
+    await page.route("**/api/v1/projects/proj_0000000000000002", async (route) => {
+      await route.fulfill({ json: { project: { id: "proj_0000000000000002", name: "personal-repo", scope: "personal" }, checkpoints: [] } });
+    });
+    await page.route("**/api/v1/handoffs", async (route) => {
+      await route.fulfill({ json: { handoffs: [] } });
+    });
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      if (scopes.includes("work")) {
+        await previewGate;
+        await route.fulfill({
+          status: 201,
+          json: {
+            handoff: { id: "hof_0000000000000099", handoff_kind: "normal", created_at: new Date().toISOString(), project_id: "proj_0000000000000001", task_id: "task_0000000000000001", task_ref: "WORK-1", scope: "work", classification: "internal", source_agent: "codex-cli", target_agent: "claude-code", mode: "standard", estimated_tokens: 10, markdown_preview: "WORK-SECRET-PREVIEW", omitted_sections: [], capture_warnings: [] },
+            redaction_report: { id: "red_0000000000000099", handoff_id: "hof_0000000000000099", scan_outcome: "passed", blocked_by_policy: false, block_reasons: null, findings: null },
+          },
+        });
+        return;
+      }
+      followUpMutations += 1;
+      await route.fulfill({ status: 400, json: { error: "unexpected follow-up" } });
+    });
+    await page.route("**/api/v1/checkpoints", async (route) => {
+      await checkpointGate;
+      await route.fulfill({ status: 201, json: { checkpoint: { id: "chk_0000000000000002", project_id: "proj_0000000000000002", task_ref: "INST-1", scope: "personal", notes: null } } });
+    });
+    await page.route("**/api/v1/checkpoints/*/notes", async (route) => {
+      followUpMutations += 1;
+      await route.fulfill({ status: 400, json: { error: "unexpected follow-up" } });
+    });
+
     await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
-    await page.evaluate(() => {
-      const record = (window as unknown as { recordWizardStyleIssue: (issue: string) => void }).recordWizardStyleIssue;
-      document.addEventListener("securitypolicyviolation", (event) => record(event.effectiveDirective));
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WORK-1");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    scopes = ["personal"];
+    await page.getByRole("button", { name: "Refresh Status" }).click();
+    await expect(page.getByText("Opt-In HTTP Scope (personal)", { exact: true })).toBeVisible();
+    releasePreview();
+
+    await expect(page.getByTestId("handoff-preview-card")).not.toContainText("WORK-SECRET-PREVIEW");
+    await expect(page.getByTestId("handoff-preview-card")).not.toContainText("hof_0000000000000099");
+
+    // Instance change while POST /checkpoints is in flight must drop stale response and send zero follow-up mutations.
+    await wizard.getByLabel("Task reference").fill("INST-1");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByLabel("Quick objective (optional)").fill("Should not follow up");
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+    instanceID = "inst-2";
+    await page.getByRole("button", { name: "Refresh Status" }).click();
+    await expect(wizard.getByLabel("Task reference")).toHaveValue("");
+    releaseCheckpoint();
+    await page.waitForTimeout(150);
+    expect(followUpMutations).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: tracks per-field quick notes, deliberate clears, concurrent untouched-field 409, and ambiguous PUT", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("409") && !msg.text().includes("500")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let currentRev = 0;
+    page.on("response", async (res) => {
+      if (res.url().includes("/api/v1/projects/proj_") && res.request().method() === "GET" && res.status() === 200) {
+        try {
+          const body = (await res.json()) as { checkpoints?: Array<{ id: string; notes?: { notes_revision: number } }> };
+          const target = body.checkpoints?.find((c) => c.id === m3CheckpointID);
+          if (target?.notes) currentRev = target.notes.notes_revision;
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    const putPayloads: Array<Record<string, unknown>> = [];
+    let simulateAmbiguousPut = false;
+    let previewPosts = 0;
+    await page.route(`**/api/v1/checkpoints/${m3CheckpointID}/notes`, async (route) => {
+      if (route.request().method() === "PUT") {
+        if (simulateAmbiguousPut) {
+          simulateAmbiguousPut = false;
+          execFileSync(
+            m3Bin,
+            ["checkpoint", "notes", "--id", m3CheckpointID, "--expected-revision", String(currentRev), "--notes-json", JSON.stringify({ objective: "Different concurrent server edit" }), "--json"],
+            { env: m3Env, encoding: "utf8" },
+          );
+          await route.fulfill({ status: 500, json: { error: "dropped put response" } });
+          return;
+        }
+        putPayloads.push(route.request().postDataJSON() as Record<string, unknown>);
+      }
+      await route.continue();
+    });
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      previewPosts += 1;
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByRole("button", { name: "PROJ-99" }).click();
+    await wizard.getByLabel("Source checkpoint").selectOption(m3CheckpointID);
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+
+    // 1. Edit ONLY Quick objective while CLI concurrently updates next_steps + requirements.
+    await wizard.getByLabel("Quick objective (optional)").fill("Edited objective only");
+    execFileSync(
+      m3Bin,
+      ["checkpoint", "notes", "--id", m3CheckpointID, "--expected-revision", String(currentRev), "--notes-json", JSON.stringify({
+        objective: "CLI objective",
+        next_steps: ["CLI concurrent step"],
+        requirements: { list_state: "provided", items: [{ text: "CLI concurrent req", provenance: "document" }] },
+      }), "--json"],
+      { env: m3Env, encoding: "utf8" },
+    );
+
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+    await expect(page.getByTestId("handoff-notes-conflict")).toBeVisible();
+    await wizard.getByRole("button", { name: "Reload latest checkpoint" }).click();
+    await expect(wizard.getByLabel("Quick objective (optional)")).toHaveValue("Edited objective only");
+    await expect(wizard.getByLabel("Quick next steps (optional, one per line)")).toHaveValue("CLI concurrent step");
+
+    await wizard.getByRole("button", { name: "Resume handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    const mergedAfter409 = putPayloads[putPayloads.length - 1]?.["advisory_notes"] as { objective: string; next_steps: string[]; requirements: { items: Array<{ text: string; provenance: string }> } };
+    expect(mergedAfter409.objective).toBe("Edited objective only");
+    expect(mergedAfter409.next_steps).toEqual(["CLI concurrent step"]);
+    expect(mergedAfter409.requirements.items).toEqual([{ text: "CLI concurrent req", provenance: "document" }]);
+
+    // 2. Deliberate clear of Quick objective sends objective: "".
+    await wizard.getByRole("button", { name: "Adjust route & notes" }).click();
+    await wizard.getByLabel("Quick objective (optional)").fill("");
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    const clearedPayload = putPayloads[putPayloads.length - 1]?.["advisory_notes"] as { objective: string; next_steps: string[] };
+    expect(clearedPayload.objective).toBe("");
+    expect(clearedPayload.next_steps).toEqual(["CLI concurrent step"]);
+
+    // 3. Ambiguous PUT (500) with concurrent revision bump for different text must NOT clear draft or post preview.
+    await wizard.getByRole("button", { name: "Adjust route & notes" }).click();
+    await wizard.getByLabel("Quick objective (optional)").fill("Ambiguous PUT draft");
+    simulateAmbiguousPut = true;
+    const postsBeforeAmbiguousPut = previewPosts;
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+    await expect(page.getByTestId("handoff-notes-conflict")).toBeVisible();
+    await expect(wizard.getByLabel("Quick objective (optional)")).toHaveValue("Ambiguous PUT draft");
+    expect(previewPosts).toBe(postsBeforeAmbiguousPut);
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: reconciles only attributable preview results and gates repeat POSTs across selection changes", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("500")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let interceptedProjectID = "";
+    let interceptedCheckpointID = "";
+    let phase = 0;
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      const body = route.request().postDataJSON() as { project_id?: string; source_checkpoint_id?: string } | null;
+      interceptedProjectID = body?.project_id ?? "";
+      interceptedCheckpointID = body?.source_checkpoint_id ?? "";
+      await route.fulfill({ status: 500, json: { error: "dropped preview" } });
+    }, { times: 1 });
+    await page.route("**/api/v1/handoffs", async (route) => {
+      if (interceptedProjectID && route.request().method() === "GET") {
+        phase += 1;
+        const base = {
+          created_at: new Date().toISOString(),
+          project_id: interceptedProjectID,
+          task_id: "task_0011223344556677",
+          task_ref: "WIZARD-ATTR",
+          source_checkpoint_id: interceptedCheckpointID,
+          scope: "personal",
+          classification: "personal",
+          source_agent: "codex-cli",
+          target_agent: "claude-code",
+          mode: "standard",
+          estimated_tokens: 40,
+          markdown_preview: "# Candidate",
+          omitted_sections: [],
+          capture_warnings: [],
+        };
+        if (phase === 1) {
+          // Non-attributable candidates: wrong checkpoint, recovery, wrong mode, wrong target_agent.
+          await route.fulfill({
+            json: {
+              handoffs: [
+                { ...base, id: "hof_00000000000000a0", handoff_kind: "normal", source_checkpoint_id: "chk_ffffffffffffffff" },
+                { ...base, id: "hof_00000000000000a1", handoff_kind: "recovery" },
+                { ...base, id: "hof_00000000000000a2", handoff_kind: "normal", mode: "quick" },
+                { ...base, id: "hof_00000000000000a3", handoff_kind: "normal", target_agent: "kiro-cli" },
+              ],
+            },
+          });
+          return;
+        }
+        if (phase === 2) {
+          await route.fulfill({ status: 500, json: { error: "lookup unavailable" } });
+          return;
+        }
+        if (phase === 3) {
+          await route.fulfill({ json: { handoffs: [] } });
+          return;
+        }
+        await route.fulfill({
+          json: { handoffs: [{ ...base, id: "hof_00000000000000a4", handoff_kind: "normal", markdown_preview: "# Attributable Preview" }] },
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WIZARD-ATTR");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    await expect(page.getByTestId("handoff-reconcile-banner")).toBeVisible();
+    await expect(page.getByTestId("handoff-preview-card")).not.toContainText("hof_00000000000000a1");
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+
+    // Changing task reference must NOT clear the unresolved reconcile gate.
+    await wizard.getByRole("button", { name: "Back to Step 1" }).click();
+    await wizard.getByLabel("Task reference").fill("OTHER-TASK");
+    await expect(page.getByTestId("handoff-reconcile-banner")).toBeVisible();
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+
+    // Phase 2: unavailable lookup -> stays gated.
+    await wizard.getByRole("button", { name: "Check stored records" }).click();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+    // Phase 3: empty lookup -> stays gated.
+    await wizard.getByRole("button", { name: "Check stored records" }).click();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+    // Phase 4: delayed attributable handoff -> candidate shown, explicit inspect required, still gated until dismissed.
+    await wizard.getByRole("button", { name: "Check stored records" }).click();
+    await expect(page.getByTestId("handoff-reconcile-banner").getByRole("button", { name: "Inspect hof_00000000000000a4" })).toBeVisible();
+    await expect(page.getByTestId("handoff-preview-card")).not.toContainText("hof_00000000000000a4");
+    await page.getByTestId("handoff-reconcile-banner").getByRole("button", { name: "Inspect hof_00000000000000a4" }).click();
+    await expect(page.getByTestId("handoff-unscanned-notice")).toBeVisible();
+    await expect(page.getByTestId("handoff-preview-card")).toContainText("hof_00000000000000a4");
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+    await wizard.getByRole("button", { name: "Dismiss & allow new preview" }).click();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeEnabled();
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: preserves ambiguous checkpoint capture across Retry lookup and omits source_checkpoint_id on implicit-latest", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("500")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let checkpointCreates = 0;
+    let failImmediateLookup = false;
+    let createdAmbiguousID = "";
+    const previewPayloads: Array<Record<string, unknown>> = [];
+
+    await page.route("**/api/v1/checkpoints", async (route) => {
+      if (route.request().method() === "POST") {
+        checkpointCreates += 1;
+        const body = route.request().postDataJSON() as { project_id: string; task_ref: string };
+        const raw = execFileSync(
+          m3Bin,
+          ["checkpoint", "create", "--project", body.project_id, "--task", body.task_ref, "--json"],
+          { env: m3Env, encoding: "utf8" },
+        );
+        createdAmbiguousID = (JSON.parse(raw) as { id: string }).id;
+        failImmediateLookup = true;
+        await route.fulfill({ status: 500, json: { error: "dropped create response" } });
+        return;
+      }
+      await route.continue();
+    }, { times: 1 });
+    await page.route("**/api/v1/projects/proj_*", async (route) => {
+      if (failImmediateLookup) {
+        failImmediateLookup = false;
+        await route.fulfill({ status: 500, json: { error: "lookup failed right after capture" } });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      previewPayloads.push(route.request().postDataJSON() as Record<string, unknown>);
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WIZARD-AMBIG-CHK");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    await expect(wizard.getByRole("button", { name: "Retry lookup" })).toBeVisible();
+    await wizard.getByRole("button", { name: "Retry lookup" }).click();
+    await expect(page.getByTestId("handoff-capture-reconcile-banner").getByRole("button", { name: `Use checkpoint ${createdAmbiguousID}` })).toBeVisible();
+    await page.getByTestId("handoff-capture-reconcile-banner").getByRole("button", { name: `Use checkpoint ${createdAmbiguousID}` }).click();
+    await expect(wizard.getByRole("button", { name: "Resume handoff preview" })).toBeEnabled();
+    await wizard.getByRole("button", { name: "Resume handoff preview" }).click();
+
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    expect(checkpointCreates).toBe(1);
+    expect(previewPayloads[0]?.["source_checkpoint_id"]).toBe(createdAmbiguousID);
+
+    // Ordinary implicit-latest path omits source_checkpoint_id.
+    await wizard.getByRole("button", { name: "Start another handoff" }).click();
+    await wizard.getByRole("button", { name: "PROJ-99" }).click();
+    await wizard.getByLabel("Source checkpoint").selectOption("");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    expect("source_checkpoint_id" in (previewPayloads[1] ?? {})).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: reconciles saved handoff after redaction 409 and preserves pending reconciliation across dirty Git recovery", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("409")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let interceptedProjectID = "";
+    let interceptedCheckpointID = "";
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      const body = route.request().postDataJSON() as { project_id?: string; source_checkpoint_id?: string } | null;
+      interceptedProjectID = body?.project_id ?? "";
+      interceptedCheckpointID = body?.source_checkpoint_id ?? "";
+      await route.fulfill({ status: 409, json: { error: "redaction policy 409 after handoff persisted" } });
+    }, { times: 1 });
+    await page.route("**/api/v1/handoffs", async (route) => {
+      if (interceptedProjectID && route.request().method() === "GET") {
+        const res = await route.fetch();
+        const data = (await res.json()) as { handoffs?: Array<Record<string, unknown>> };
+        const persisted = {
+          id: "hof_0000000000000409",
+          handoff_kind: "normal",
+          created_at: new Date().toISOString(),
+          project_id: interceptedProjectID,
+          task_id: "task_0011223344556677",
+          task_ref: "WIZARD-REDACT-409",
+          source_checkpoint_id: interceptedCheckpointID,
+          scope: "personal",
+          classification: "personal",
+          source_agent: "codex-cli",
+          target_agent: "claude-code",
+          mode: "standard",
+          estimated_tokens: 48,
+          markdown_preview: "# Persisted Before Redaction 409",
+          omitted_sections: [],
+          capture_warnings: [],
+        };
+        await route.fulfill({ json: { handoffs: [persisted, ...(data.handoffs ?? [])] } });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WIZARD-REDACT-409");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    await expect(page.getByTestId("handoff-reconcile-banner")).toBeVisible();
+    await expect(page.getByTestId("handoff-reconcile-banner").getByRole("button", { name: "Inspect hof_0000000000000409" })).toBeVisible();
+    await expect(page.getByTestId("handoff-preview-card")).not.toContainText("hof_0000000000000409");
+    await page.getByTestId("handoff-reconcile-banner").getByRole("button", { name: "Inspect hof_0000000000000409" }).click();
+    await expect(page.getByTestId("handoff-unscanned-notice")).toBeVisible();
+    await expect(page.getByTestId("handoff-preview-card")).toContainText("hof_0000000000000409");
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+
+    // Recovery must NOT silently unlock pending preview reconciliation.
+    await wizard.getByRole("button", { name: "Recover from Dirty Git State" }).click();
+    await expect(wizard.getByRole("status").filter({ hasText: "Recovered handoff" })).toBeVisible();
+    await wizard.getByRole("button", { name: "Adjust route & notes" }).click();
+    await expect(page.getByTestId("handoff-reconcile-banner")).toBeVisible();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+
+    await wizard.getByRole("button", { name: "Dismiss & allow new preview" }).click();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeEnabled();
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: requires explicit selection for concurrent/stale handoffs and empty-before-delayed or concurrent checkpoints", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("500")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    // 1. Concurrent same-input handoffs must NOT auto-select; stale timestamp must be ignored.
+    let interceptedProjectID = "";
+    let interceptedCheckpointID = "";
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      const body = route.request().postDataJSON() as { project_id?: string; source_checkpoint_id?: string } | null;
+      interceptedProjectID = body?.project_id ?? "";
+      interceptedCheckpointID = body?.source_checkpoint_id ?? "";
+      await route.fulfill({ status: 500, json: { error: "dropped concurrent preview" } });
+    }, { times: 1 });
+    await page.route("**/api/v1/handoffs", async (route) => {
+      if (interceptedProjectID && route.request().method() === "GET") {
+        const now = Date.now();
+        const base = {
+          handoff_kind: "normal",
+          project_id: interceptedProjectID,
+          task_id: "task_0011223344556677",
+          task_ref: "WIZARD-CONCURRENT-HOF",
+          source_checkpoint_id: interceptedCheckpointID,
+          scope: "personal",
+          classification: "personal",
+          source_agent: "codex-cli",
+          target_agent: "claude-code",
+          mode: "standard",
+          estimated_tokens: 45,
+          markdown_preview: "# Candidate",
+          omitted_sections: [],
+          capture_warnings: [],
+        };
+        await route.fulfill({
+          json: {
+            handoffs: [
+              { ...base, id: "hof_0000000000000c01", created_at: new Date(now + 100).toISOString(), markdown_preview: "# Concurrent 1" },
+              { ...base, id: "hof_0000000000000c02", created_at: new Date(now + 200).toISOString(), markdown_preview: "# Concurrent 2" },
+              { ...base, id: "hof_0000000000000old", created_at: new Date(now - 60_000).toISOString(), markdown_preview: "# Stale" },
+            ],
+          },
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WIZARD-CONCURRENT-HOF");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    const banner = page.getByTestId("handoff-reconcile-banner");
+    await expect(banner).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Inspect hof_0000000000000c01" })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Inspect hof_0000000000000c02" })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Inspect hof_0000000000000old" })).toHaveCount(0);
+    await expect(page.getByTestId("handoff-preview-card")).not.toContainText("Concurrent 1");
+    await banner.getByRole("button", { name: "Inspect hof_0000000000000c02" }).click();
+    await expect(page.getByTestId("handoff-preview-card")).toContainText("Concurrent 2");
+    await expect(page.getByTestId("handoff-unscanned-notice")).toBeVisible();
+    await wizard.getByRole("button", { name: "Dismiss & allow new preview" }).click();
+    await page.unroute("**/api/v1/handoffs");
+    await page.unroute("**/api/v1/handoffs/preview");
+
+    // 2. Ambiguous checkpoint capture: empty read before delayed write, then concurrent checkpoints -> never auto-creates a 2nd checkpoint.
+    let checkpointPosts = 0;
+    let projectReadPhase = 0;
+    let delayedChk: Record<string, unknown> | null = null;
+    let concurrentChk: Record<string, unknown> | null = null;
+    await page.route("**/api/v1/checkpoints", async (route) => {
+      if (route.request().method() === "POST") {
+        checkpointPosts += 1;
+        const body = route.request().postDataJSON() as { project_id: string; task_ref: string };
+        const raw = execFileSync(
+          m3Bin,
+          ["checkpoint", "create", "--project", body.project_id, "--task", body.task_ref, "--json"],
+          { env: m3Env, encoding: "utf8" },
+        );
+        delayedChk = JSON.parse(raw) as Record<string, unknown>;
+        concurrentChk = {
+          ...delayedChk,
+          id: "chk_ffffffff00000002",
+          capture_started_at: new Date(Date.now() + 500).toISOString(),
+        };
+        await route.fulfill({ status: 500, json: { error: "dropped checkpoint create" } });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route("**/api/v1/projects/proj_*", async (route) => {
+      if (checkpointPosts > 0) {
+        projectReadPhase += 1;
+        const res = await route.fetch();
+        const data = (await res.json()) as { project: unknown; checkpoints?: Array<Record<string, unknown>> };
+        if (projectReadPhase === 1) {
+          // Immediate lookup fails.
+          await route.fulfill({ status: 500, json: { error: "immediate lookup failed" } });
+          return;
+        }
+        if (projectReadPhase === 2) {
+          // First Retry lookup sees empty read before delayed write lands.
+          await route.fulfill({
+            json: {
+              project: data.project,
+              checkpoints: (data.checkpoints ?? []).filter((c) => c["task_ref"] !== "WIZARD-DELAYED-CHK"),
+            },
+          });
+          return;
+        }
+        if (projectReadPhase === 3 && delayedChk && concurrentChk) {
+          // Second Retry lookup sees 2 concurrent matching checkpoints -> must require explicit choice.
+          await route.fulfill({
+            json: {
+              project: data.project,
+              checkpoints: [...(data.checkpoints ?? []).filter((c) => c["task_ref"] !== "WIZARD-DELAYED-CHK"), delayedChk, concurrentChk],
+            },
+          });
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    await wizard.getByRole("button", { name: "Back to Step 1" }).click();
+    await wizard.getByLabel("Task reference").fill("WIZARD-DELAYED-CHK");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    const capBanner = page.getByTestId("handoff-capture-reconcile-banner");
+    await expect(capBanner).toBeVisible();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+
+    // First Retry lookup returns empty -> still gated, no 2nd POST /checkpoints.
+    await capBanner.getByRole("button", { name: "Retry lookup" }).click();
+    await expect(capBanner).toBeVisible();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+
+    // Second Retry lookup returns 2 concurrent checkpoints -> explicit candidate buttons shown.
+    await capBanner.getByRole("button", { name: "Retry lookup" }).click();
+    const realID = String(delayedChk!["id"]);
+    await expect(capBanner.getByRole("button", { name: `Use checkpoint ${realID}` })).toBeVisible();
+    await expect(capBanner.getByRole("button", { name: "Use checkpoint chk_ffffffff00000002" })).toBeVisible();
+    await capBanner.getByRole("button", { name: `Use checkpoint ${realID}` }).click();
+
+    await expect(capBanner).toHaveCount(0);
+    await wizard.getByRole("button", { name: "Resume handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    expect(checkpointPosts).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: never auto-adopts a single concurrent handoff or checkpoint without explicit selection", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("500")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    // 1. Stale baseline / clean list load + single concurrent same-input handoff must NOT auto-select.
+    let interceptedProjectID = "";
+    let interceptedCheckpointID = "";
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      const body = route.request().postDataJSON() as { project_id?: string; source_checkpoint_id?: string } | null;
+      interceptedProjectID = body?.project_id ?? "";
+      interceptedCheckpointID = body?.source_checkpoint_id ?? "";
+      await route.fulfill({ status: 500, json: { error: "dropped preview" } });
+    }, { times: 1 });
+    await page.route("**/api/v1/handoffs", async (route) => {
+      if (interceptedProjectID && route.request().method() === "GET") {
+        await route.fulfill({
+          json: {
+            handoffs: [
+              {
+                id: "hof_0000000000000501",
+                handoff_kind: "normal",
+                created_at: new Date().toISOString(),
+                project_id: interceptedProjectID,
+                task_id: "task_0011223344556677",
+                task_ref: "WIZARD-NO-AUTO",
+                source_checkpoint_id: interceptedCheckpointID,
+                scope: "personal",
+                classification: "personal",
+                source_agent: "codex-cli",
+                target_agent: "claude-code",
+                mode: "standard",
+                estimated_tokens: 42,
+                markdown_preview: "# Concurrent Single Handoff",
+                omitted_sections: [],
+                capture_warnings: [],
+              },
+            ],
+          },
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WIZARD-NO-AUTO");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    const banner = page.getByTestId("handoff-reconcile-banner");
+    await expect(banner).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Inspect hof_0000000000000501" })).toBeVisible();
+    await expect(page.getByTestId("handoff-preview-card")).not.toContainText("Concurrent Single Handoff");
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+    await wizard.getByRole("button", { name: "Dismiss & allow new preview" }).click();
+    await page.unroute("**/api/v1/handoffs");
+    await page.unroute("**/api/v1/handoffs/preview");
+
+    // 2. Single concurrent checkpoint on failed POST /checkpoints must NOT auto-pin or fire PUT /notes or POST /preview.
+    let checkpointPosts = 0;
+    let notesPuts = 0;
+    let previewPosts = 0;
+    let concurrentChk: Record<string, unknown> | null = null;
+    await page.route("**/api/v1/checkpoints", async (route) => {
+      if (route.request().method() === "POST") {
+        checkpointPosts += 1;
+        const body = route.request().postDataJSON() as { project_id: string; task_ref: string };
+        const raw = execFileSync(
+          m3Bin,
+          ["checkpoint", "create", "--project", body.project_id, "--task", body.task_ref, "--json"],
+          { env: m3Env, encoding: "utf8" },
+        );
+        concurrentChk = JSON.parse(raw) as Record<string, unknown>;
+        await route.fulfill({ status: 500, json: { error: "dropped checkpoint create" } });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route("**/api/v1/checkpoints/*/notes", async (route) => {
+      notesPuts += 1;
+      await route.continue();
+    });
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      previewPosts += 1;
+      await route.continue();
+    });
+
+    await wizard.getByRole("button", { name: "Back to Step 1" }).click();
+    await wizard.getByLabel("Task reference").fill("WIZARD-NO-AUTO-CHK");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByLabel("Quick objective (optional)").fill("Wait for explicit checkpoint choice");
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    const capBanner = page.getByTestId("handoff-capture-reconcile-banner");
+    const chkID = String(concurrentChk!["id"]);
+    await expect(capBanner).toBeVisible();
+    await expect(capBanner.getByRole("button", { name: `Use checkpoint ${chkID}` })).toBeVisible();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+    expect(notesPuts).toBe(0);
+    expect(previewPosts).toBe(0);
+
+    await capBanner.getByRole("button", { name: `Use checkpoint ${chkID}` }).click();
+    await expect(capBanner).toHaveCount(0);
+    await wizard.getByRole("button", { name: "Resume handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    expect(checkpointPosts).toBe(1);
+    expect(notesPuts).toBe(1);
+    expect(previewPosts).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: dirty Git recovery cannot clear unresolved capture and Checkpoints & Notes shares the same-task capture gate", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("500")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let checkpointPosts = 0;
+    let notesPuts = 0;
+    let previewPosts = 0;
+    let failImmediateLookup = false;
+    let recoveryLiveChkID = "";
+
+    await page.route("**/api/v1/checkpoints", async (route) => {
+      if (route.request().method() === "POST") {
+        checkpointPosts += 1;
+        failImmediateLookup = true;
+        await route.fulfill({ status: 500, json: { error: "dropped capture" } });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route("**/api/v1/projects/proj_*", async (route) => {
+      if (failImmediateLookup) {
+        failImmediateLookup = false;
+        await route.fulfill({ status: 500, json: { error: "lookup unavailable" } });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route("**/api/v1/checkpoints/*/notes", async (route) => {
+      notesPuts += 1;
+      await route.continue();
+    });
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      previewPosts += 1;
+      await route.continue();
+    });
+    page.on("response", async (res) => {
+      if (res.url().includes("/api/v1/handoffs/recover") && res.request().method() === "POST" && res.status() === 201) {
+        try {
+          const body = (await res.json()) as { handoff?: { live_checkpoint_id?: string } };
+          recoveryLiveChkID = body.handoff?.live_checkpoint_id ?? "";
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WIZARD-CAP-GATE");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByLabel("Quick objective (optional)").fill("Must not auto-resume");
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    const capBanner = page.getByTestId("handoff-capture-reconcile-banner");
+    await expect(capBanner).toBeVisible();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+
+    // Run Dirty Git recovery for the same task: its live_checkpoint_id must NOT clear or pin the unresolved capture.
+    await wizard.getByRole("button", { name: "Recover from Dirty Git State" }).click();
+    await expect(wizard.getByRole("status").filter({ hasText: "Recovered handoff" })).toBeVisible();
+    expect(recoveryLiveChkID).toMatch(/^chk_/);
+    await wizard.getByRole("button", { name: "Adjust route & notes" }).click();
+    await expect(capBanner).toBeVisible();
+    await expect(capBanner.getByRole("button", { name: `Use checkpoint ${recoveryLiveChkID}` })).toHaveCount(0);
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+    expect(notesPuts).toBe(0);
+    expect(previewPosts).toBe(0);
+
+    // Switch to Checkpoints & Notes tab: same-task Create checkpoint must be gated with resolution controls visible.
+    await page.getByRole("tab", { name: "Checkpoints & Notes" }).click();
+    const notesTabBanner = page.getByTestId("handoff-capture-reconcile-banner");
+    await expect(notesTabBanner).toBeVisible();
+    await expect(page.getByRole("button", { name: "Create checkpoint", exact: true })).toBeDisabled();
+    await expect(notesTabBanner.getByRole("button", { name: "Retry lookup" })).toBeVisible();
+    await notesTabBanner.getByRole("button", { name: "Dismiss & allow new capture" }).click();
+    await expect(page.getByRole("button", { name: "Create checkpoint", exact: true })).toBeEnabled();
+    expect(checkpointPosts).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: wizard matrix passes dark/light themes, keyboard focus, WCAG AA contrast, and initScript CSP/style checks", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("409")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    await page.addInitScript(() => {
+      const issues: string[] = [];
+      (window as unknown as { __styleIssues: string[] }).__styleIssues = issues;
+      document.addEventListener("securitypolicyviolation", (event) => issues.push(event.effectiveDirective));
       new MutationObserver((records) => {
         for (const change of records) {
           if (
@@ -1445,39 +2227,203 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
               (node) => node instanceof Element && (node.matches("style,[style]") || node.querySelector("style,[style]")),
             )
           ) {
-            record("Inline style mutation");
+            issues.push("Inline style mutation");
           }
         }
-      }).observe(document.documentElement, { attributes: true, attributeFilter: ["style"], childList: true, subtree: true });
+      }).observe(document, { attributes: true, attributeFilter: ["style"], childList: true, subtree: true });
     });
 
+    await page.route("**/api/v1/checkpoints/*/notes", async (route) => {
+      await route.fulfill({ status: 409, json: { error: "conflict for alert contrast check" } });
+    }, { times: 1 });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
     const wizard = page.getByTestId("handoff-wizard");
     await wizard.getByLabel("Task reference").fill("PROJ-99");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByLabel("Quick objective (optional)").fill("Contrast check");
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+    await expect(page.getByTestId("handoff-notes-conflict")).toBeVisible();
 
     for (const theme of ["dark", "light"]) {
       if (theme === "light") await page.getByRole("button", { name: "Light theme" }).click();
-      for (const stepName of ["1. Project & Task", "2. Route, Mode & Notes", "3. Preview & Export"]) {
-        await wizard.getByRole("button", { name: stepName }).click();
-        const headings = await page.evaluate(() =>
-          Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((el) => Number(el.tagName.slice(1))),
-        );
-        expect(headings[0]).toBe(1);
-        expect(headings.filter((l) => l === 1).length).toBe(1);
-        for (let i = 1; i < headings.length; i++) {
-          expect(headings[i] - headings[i - 1], `heading level skip on ${stepName} (${theme})`).toBeLessThanOrEqual(1);
-        }
-        for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
-          await page.setViewportSize(vp);
+      for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+        await page.setViewportSize(vp);
+        for (const stepName of ["1. Project & Task", "2. Route, Mode & Notes", "3. Preview & Export"]) {
+          await wizard.getByRole("button", { name: stepName }).click();
+          if (stepName === "1. Project & Task") {
+            await wizard.getByRole("button", { name: "1. Project & Task" }).focus();
+            await page.keyboard.press("Tab");
+            const focusInfo = await page.evaluate(() => {
+              const el = document.activeElement as HTMLElement | null;
+              if (!el) return null;
+              const st = getComputedStyle(el);
+              return { focusVisible: el.matches(":focus-visible"), outline: st.outlineStyle, shadow: st.boxShadow };
+            });
+            expect(focusInfo?.focusVisible, `keyboard focus-visible (${theme} ${vp.width})`).toBe(true);
+            expect(focusInfo?.outline !== "none" || focusInfo?.shadow !== "none").toBe(true);
+          }
+
+          const headings = await page.evaluate(() =>
+            Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((el) => Number(el.tagName.slice(1))),
+          );
+          expect(headings[0]).toBe(1);
+          expect(headings.filter((l) => l === 1).length).toBe(1);
+          for (let i = 1; i < headings.length; i++) {
+            expect(headings[i] - headings[i - 1], `heading level skip on ${stepName} (${theme} ${vp.width})`).toBeLessThanOrEqual(1);
+          }
+
+          const contrastFailures = await page.evaluate(() => {
+            function parseRGBA(str: string): [number, number, number, number] {
+              const ok = str.match(/oklab\(([\d.]+)\s+([-\d.]+)\s+([-\d.]+)(?:\s*\/\s*([\d.]+))?\)/);
+              if (ok) {
+                const L = Number(ok[1]), a = Number(ok[2]), b = Number(ok[3]);
+                const alpha = ok[4] === undefined ? 1 : Number(ok[4]);
+                const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+                const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+                const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+                const l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+                const toSRGB = (x: number) => {
+                  const c = Math.max(0, Math.min(1, x));
+                  return Math.round((c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055) * 255);
+                };
+                return [
+                  toSRGB(+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+                  toSRGB(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+                  toSRGB(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s),
+                  alpha,
+                ];
+              }
+              const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+              if (!m) return [0, 0, 0, 1];
+              return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+            }
+            function composite(fg: [number, number, number, number], bg: [number, number, number]): [number, number, number] {
+              const a = fg[3];
+              return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a)];
+            }
+            function luminance([r, g, b]: [number, number, number]): number {
+              const ch = [r, g, b].map((v) => {
+                const s = v / 255;
+                return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+              });
+              return 0.2126 * ch[0]! + 0.7152 * ch[1]! + 0.0722 * ch[2]!;
+            }
+            function effectiveBg(el: Element): [number, number, number] {
+              const chain: Array<[number, number, number, number]> = [];
+              let cur: Element | null = el;
+              while (cur) {
+                chain.unshift(parseRGBA(getComputedStyle(cur).backgroundColor));
+                cur = cur.parentElement;
+              }
+              let bg: [number, number, number] = [255, 255, 255];
+              for (const layer of chain) bg = composite(layer, bg);
+              return bg;
+            }
+            const bad: string[] = [];
+            const selectors = '[data-testid="handoff-wizard"] p, [data-testid="handoff-wizard"] button, [data-testid="handoff-wizard"] [role="alert"], [data-testid="handoff-preview-card"] p';
+            for (const el of document.querySelectorAll(selectors)) {
+              if (!(el instanceof HTMLElement) || el.offsetParent === null || !el.textContent?.trim()) continue;
+              const fg = parseRGBA(getComputedStyle(el).color);
+              const bg = effectiveBg(el);
+              const l1 = luminance(composite(fg, bg));
+              const l2 = luminance(bg);
+              const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+              if (ratio < 4.5) bad.push(`${el.tagName}:${el.textContent.slice(0, 24)}=${ratio.toFixed(2)}`);
+            }
+            return bad;
+          });
+          expect(contrastFailures, `WCAG AA contrast failures on ${stepName} (${theme} ${vp.width})`).toEqual([]);
+
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
-          expect(overflow, `horizontal overflow on ${stepName} (${theme}) at ${vp.width}`).toBe(false);
+          expect(overflow, `horizontal overflow on ${stepName} (${theme} ${vp.width})`).toBe(false);
+          await expect(page.locator("[style], style")).toHaveCount(0);
         }
-        await expect(page.locator("[style], style")).toHaveCount(0);
-        await page.setViewportSize({ width: 1440, height: 900 });
       }
+      await page.setViewportSize({ width: 1440, height: 900 });
     }
-    expect(styleEvents).toEqual([]);
+    const issues = await page.evaluate(() => (window as unknown as { __styleIssues: string[] }).__styleIssues);
+    expect(issues).toEqual([]);
     expect(errors).toEqual([]);
     await context.close();
+  });
+
+  test("Slice 5B: resumes a pending capture on its original project and task after selection changes", async ({ page }) => {
+    const otherRepo = path.join(tmpRoot, "other-capture-repo");
+    execFileSync("git", ["clone", "--quiet", path.join(tmpRoot, "repo"), otherRepo], { env: m3Env });
+    const otherProject = JSON.parse(execFileSync(
+      m3Bin,
+      ["project", "add", "--scope", "personal", "--name", "other-capture-project", "--path", otherRepo, "--agent", "codex-cli", "--json"],
+      { env: m3Env, encoding: "utf8" },
+    )) as { id: string };
+
+    let checkpointPosts = 0;
+    let capturedID = "";
+    const previewPosts: unknown[] = [];
+    await page.route("**/api/v1/checkpoints", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      checkpointPosts += 1;
+      const input = route.request().postDataJSON() as { project_id: string; task_ref: string };
+      const captured = JSON.parse(execFileSync(
+        m3Bin,
+        ["checkpoint", "create", "--project", input.project_id, "--task", input.task_ref, "--json"],
+        { env: m3Env, encoding: "utf8" },
+      )) as { id: string };
+      capturedID = captured.id;
+      await route.fulfill({ status: 500, json: { error: "dropped checkpoint response" } });
+    });
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/api/v1/handoffs/preview")) {
+        previewPosts.push(request.postDataJSON());
+      }
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    const project = wizard.getByRole("combobox", { name: /^Project/ });
+    const task = wizard.getByLabel("Task reference");
+    await project.selectOption(otherProject.id);
+    await project.selectOption({ label: "m3-demo · personal" });
+    const originalProjectID = await project.inputValue();
+    await task.fill("CAPTURE-TASK-A");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    const banner = wizard.getByTestId("handoff-capture-reconcile-banner");
+    await expect(banner).toBeVisible();
+    const useCheckpoint = banner.getByRole("button", { name: `Use checkpoint ${capturedID}` });
+    await expect(useCheckpoint).toBeEnabled();
+    await wizard.getByRole("button", { name: "Back to Step 1" }).click();
+    await task.fill("CAPTURE-TASK-B");
+    await expect(useCheckpoint).toBeDisabled();
+    expect(previewPosts).toHaveLength(0);
+
+    const otherLookup = page.waitForResponse((response) =>
+      response.url().endsWith(`/api/v1/projects/${otherProject.id}`));
+    await project.selectOption(otherProject.id);
+    expect((await otherLookup).ok()).toBe(true);
+    await expect(useCheckpoint).toBeDisabled();
+    const retryLookup = page.waitForRequest((request) =>
+      request.method() === "GET" && request.url().includes("/api/v1/projects/proj_"));
+    await banner.getByRole("button", { name: /retry lookup/i }).click();
+    expect((await retryLookup).url()).toContain(`/api/v1/projects/${originalProjectID}`);
+    await expect(project).toHaveValue(originalProjectID);
+    await expect(task).toHaveValue("CAPTURE-TASK-A");
+    await useCheckpoint.click();
+    await expect(banner).toHaveCount(0);
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Resume handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+
+    expect(checkpointPosts).toBe(1);
+    expect(previewPosts).toEqual([expect.objectContaining({
+      project_id: originalProjectID,
+      task_ref: "CAPTURE-TASK-A",
+      source_checkpoint_id: capturedID,
+    })]);
   });
 
 });

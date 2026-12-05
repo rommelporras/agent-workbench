@@ -99,6 +99,8 @@ dialog input, .workflow :is(input,select,textarea) { background: var(--surface-c
 .redaction-table { width: 100%; border-collapse: collapse; font-size: .8rem; margin-top: .5rem; }
 .redaction-table :is(th,td) { border: 1px solid var(--border-subtle); padding: .4rem .55rem; text-align: left; overflow-wrap: anywhere; }
 .redaction-table th { background: var(--surface-elevated); color: var(--text-primary); }
+.alert-warning { border: 1px solid var(--alert-warning-border); background: var(--alert-warning-bg); color: var(--alert-warning-text); border-radius: .5rem; padding: .75rem; font-size: .875rem; }
+.alert-error { border: 1px solid var(--alert-error-border); background: var(--alert-error-bg); color: var(--alert-error-text); border-radius: .5rem; padding: .75rem; font-size: .875rem; }
 .record-select { max-width: 100%; padding: .5rem; background: var(--surface-code); border: 1px solid var(--border-strong); }
 .studio-grid { display: grid; gap: 1rem; align-items: start; }
 @media (min-width: 1100px) { .studio-grid { grid-template-columns: minmax(16rem, 2fr) minmax(0, 3fr); } }
@@ -115,8 +117,8 @@ figure th:first-child { text-align: left; }
 .removed { color: var(--color-red-300); }
 .hunk { color: var(--color-sky-300); }
 progress { accent-color: var(--focus-ring); width: 5rem; }
-:root { --color-amber-200: #794400; --color-sky-400: #00638d; --color-zinc-500: var(--text-muted); }
-.dark { --color-amber-200: #ffdc94; --color-sky-400: #78cdf2; }
+:root { --color-amber-200: #794400; --color-sky-400: #00638d; --color-zinc-500: var(--text-muted); --alert-warning-bg: #fef3c7; --alert-warning-border: #d97706; --alert-warning-text: #78350f; --alert-error-bg: #fee2e2; --alert-error-border: #dc2626; --alert-error-text: #7f1d1d; }
+.dark { --color-amber-200: #ffdc94; --color-sky-400: #78cdf2; --alert-warning-bg: rgb(245 158 11 / .12); --alert-warning-border: rgb(245 158 11 / .4); --alert-warning-text: #fde68a; --alert-error-bg: rgb(239 68 68 / .12); --alert-error-border: rgb(239 68 68 / .35); --alert-error-text: #fecaca; }
 .policy-personal { color: var(--color-sky-300); }
 .policy-work, [data-classification=internal] { color: var(--color-amber-300); }
 [data-classification=general_development] { color: var(--color-emerald-300); }
