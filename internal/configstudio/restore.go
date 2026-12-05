@@ -140,6 +140,13 @@ func (rs *RestoreService) CreateRestorePreview(input CreateRestorePreviewInput, 
 	}
 
 	if err := rs.store.WithScopeWriteLock(cfgRoot.Scope, func(scopeDir *os.File) error {
+		liveRoot, err := rs.store.GetConfigRootInScopeLocked(scopeDir, cfgRoot.Scope, cfgRoot.ID)
+		if err != nil {
+			return mapProjectErr(err)
+		}
+		if liveRoot.RegistrationRevision != cfgRoot.RegistrationRevision {
+			return fmt.Errorf("%w: config root registration_revision changed (%d != %d)", ErrRootDrift, liveRoot.RegistrationRevision, cfgRoot.RegistrationRevision)
+		}
 		restoresDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "restores")
 		if err != nil {
 			return err
@@ -318,8 +325,26 @@ func (rs *RestoreService) ExecuteRestore(input ExecuteRestoreInput, allowedScope
 		return result, fmt.Errorf("%w: target modified concurrently before rename (%s != %s)", ErrConflict, recheckSHA, preview.ExpectedCurrentSHA256)
 	}
 
-	if err := syscall.Renameat(parentFD, tmpName, parentFD, leafName); err != nil {
-		return result, fmt.Errorf("atomic rename: %w", err)
+	// Recheck live root registration and execute final atomic rename under scope read lock
+	// (canonical lock order: restores/.exec.lock -> <scope>/.lock).
+	renameErr := rs.store.WithScopeReadLock(preview.Scope, func(scopeDir *os.File, exists bool) error {
+		if !exists || scopeDir == nil {
+			return fmt.Errorf("%w: config root %s", ErrNotFound, preview.RootID)
+		}
+		liveRoot, err := rs.store.GetConfigRootInScopeLocked(scopeDir, preview.Scope, preview.RootID)
+		if err != nil {
+			return mapProjectErr(err)
+		}
+		if liveRoot.RegistrationRevision != preview.RegistrationRevision {
+			return fmt.Errorf("%w: config root registration_revision changed (%d != %d)", ErrRootDrift, liveRoot.RegistrationRevision, preview.RegistrationRevision)
+		}
+		if err := syscall.Renameat(parentFD, tmpName, parentFD, leafName); err != nil {
+			return fmt.Errorf("atomic rename: %w", err)
+		}
+		return nil
+	})
+	if renameErr != nil {
+		return result, renameErr
 	}
 	cleanupTmp = false
 	result.Renamed = true

@@ -402,7 +402,20 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		}
 		drift = true
 	}
-	b, err := s.board.Build(r.Context(), board.QueryOptions{ProjectID: projID, Drift: drift}, scopes...)
+	gitFlag := false
+	if vals, ok := query["git"]; ok {
+		if len(vals) != 1 || vals[0] != "1" {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid git flag"})
+			return
+		}
+		gitFlag = true
+	}
+	b, err := s.board.Build(r.Context(), board.QueryOptions{
+		ProjectID:       projID,
+		Drift:           drift,
+		Git:             gitFlag,
+		IncludeSpecDocs: true,
+	}, scopes...)
 	if err != nil {
 		writeStoreError(w, r, err)
 		return

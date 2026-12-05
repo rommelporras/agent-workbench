@@ -18,55 +18,102 @@ import (
 	"github.com/agent-workbench/agent-workbench/internal/redaction"
 )
 
-// inspectProjectMarkdownDocs reads only the fixed AllowlistedMarkdownDocs inside repoPath
-// using FD-confined openat(..., O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC) calls.
+type gitBoardInspector func(ctx context.Context, dir string, opts gitops.BoardGitOptions) (gitops.BoardGitResult, error)
+
+type repoInspection struct {
+	accessible         bool
+	warning            string
+	docs               []ChecklistDoc
+	driftStatus        string
+	specDocs           []SpecDocSummary
+	specDocsIncomplete bool
+	gitSummary         *GitSummary
+}
+
 func inspectProjectMarkdownDocs(ctx context.Context, proj project.Project, drift bool) (bool, string, []ChecklistDoc, string) {
+	res := inspectProjectRepo(ctx, proj, QueryOptions{Drift: drift}, gitops.InspectBoardGit)
+	return res.accessible, res.warning, res.docs, res.driftStatus
+}
+
+// inspectProjectRepo reads allowlisted Markdown checklists, optional bounded spec_docs,
+// and optional Git drift/summary inside repoPath using FD-confined openat calls.
+func inspectProjectRepo(ctx context.Context, proj project.Project, opts QueryOptions, gitFn gitBoardInspector) repoInspection {
 	repoPath := proj.RepoPath
-	driftStatus := ""
-	if drift {
-		driftStatus = "incomplete"
+	res := repoInspection{
+		docs: []ChecklistDoc{},
+	}
+	if opts.Drift {
+		res.driftStatus = "incomplete"
+	}
+	if opts.Git {
+		res.gitSummary = &GitSummary{Status: "incomplete"}
 	}
 	if !filepath.IsAbs(repoPath) || filepath.Clean(repoPath) != repoPath {
-		return false, "repo_inaccessible", []ChecklistDoc{}, driftStatus
+		res.warning = "repo_inaccessible"
+		return res
 	}
 	parent, err := project.OpenAbsDirChainNoFollow(filepath.Dir(repoPath))
 	if err != nil {
-		return false, classifyRepoOpenErr(err), []ChecklistDoc{}, driftStatus
+		res.warning = classifyRepoOpenErr(err)
+		return res
 	}
 	defer parent.Close()
 	rootFD, err := syscall.Openat(int(parent.Fd()), filepath.Base(repoPath), syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return false, classifyRepoOpenErr(err), []ChecklistDoc{}, driftStatus
+		res.warning = classifyRepoOpenErr(err)
+		return res
 	}
 	defer syscall.Close(rootFD)
 
 	var st syscall.Stat_t
 	if err := syscall.Fstat(rootFD, &st); err != nil {
-		return false, "repo_inaccessible", []ChecklistDoc{}, driftStatus
+		res.warning = "repo_inaccessible"
+		return res
 	}
 	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
-		return false, "repo_not_directory", []ChecklistDoc{}, driftStatus
+		res.warning = "repo_not_directory"
+		return res
 	}
 
 	var changed map[string]bool
-	if drift {
-		var complete bool
-		changed, complete, err = gitops.ChangedPaths(ctx, fmt.Sprintf("/proc/self/fd/%d", rootFD), gitops.InspectOptions{ExpectedRepoPath: repoPath, ExpectedGitCommonDir: proj.GitCommonDir})
-		if err == nil && complete {
-			driftStatus = "complete"
+	if opts.Drift || opts.Git {
+		gitRes, gerr := gitFn(ctx, fmt.Sprintf("/proc/self/fd/%d", rootFD), gitops.BoardGitOptions{
+			InspectOptions: gitops.InspectOptions{ExpectedRepoPath: repoPath, ExpectedGitCommonDir: proj.GitCommonDir},
+			WantDrift:      opts.Drift,
+			WantSummary:    opts.Git,
+		})
+		changed = gitRes.ChangedPaths
+		if opts.Drift && gerr == nil && gitRes.DriftComplete {
+			res.driftStatus = "complete"
+		}
+		if opts.Git && gitRes.Summary != nil {
+			res.gitSummary = &GitSummary{
+				HeadState:         gitRes.Summary.HeadState,
+				Branch:            gitRes.Summary.Branch,
+				HeadShortSHA:      gitRes.Summary.HeadShortSHA,
+				LastCommitSubject: gitRes.Summary.LastCommitSubject,
+				DirtyCount:        gitRes.Summary.DirtyCount,
+				Status:            gitRes.Summary.Status,
+			}
 		}
 	}
+
 	docs := make([]ChecklistDoc, 0, len(AllowlistedMarkdownDocs))
 	for _, relPath := range AllowlistedMarkdownDocs {
 		doc, include := readAllowlistedMarkdownAt(rootFD, relPath, changed)
 		if include {
-			if drift && (doc.Truncated || doc.Status != DocStatusOK) {
-				driftStatus = "incomplete"
+			if opts.Drift && (doc.Truncated || doc.Status != DocStatusOK) {
+				res.driftStatus = "incomplete"
 			}
 			docs = append(docs, doc)
 		}
 	}
-	return true, "", docs, driftStatus
+	res.accessible = true
+	res.docs = docs
+	if opts.IncludeSpecDocs {
+		res.specDocs, res.specDocsIncomplete = discoverSpecDocsAt(rootFD)
+	}
+	return res
 }
 
 func classifyRepoOpenErr(err error) string {

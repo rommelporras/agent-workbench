@@ -168,6 +168,9 @@ func (s *Service) UpdateCheckpointNotes(input UpdateNotesInput, allowedScopes ..
 
 	var updated Checkpoint
 	err = s.store.WithScopeWriteLock(existing.Scope, func(scopeDir *os.File) error {
+		if _, err := s.store.GetProjectInScopeLocked(scopeDir, existing.Scope, existing.ProjectID); err != nil {
+			return mapProjectErr(err)
+		}
 		taskDir, closeAll, err := project.EnsureTaskDirAt(scopeDir, checkpointsDirName, existing.ProjectID, existing.TaskID)
 		if err != nil {
 			return err
@@ -244,6 +247,9 @@ func (s *Service) AttachObservedTest(input AttachObservedTestInput, allowedScope
 
 	var updated Checkpoint
 	err = s.store.WithScopeWriteLock(existing.Scope, func(scopeDir *os.File) error {
+		if _, err := s.store.GetProjectInScopeLocked(scopeDir, existing.Scope, existing.ProjectID); err != nil {
+			return mapProjectErr(err)
+		}
 		cur, err := s.AttachObservedTestInScopeLocked(scopeDir, existing.Scope, existing.ProjectID, existing.TaskID, input)
 		if err != nil {
 			return err
@@ -507,11 +513,23 @@ func (s *Service) ListHandoffs(projectID string, allowedScopes ...project.Scope)
 			if !exists || scopeDir == nil {
 				return nil
 			}
+			liveProjs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
+			if err != nil {
+				return err
+			}
+			liveByID := make(map[string]struct{}, len(liveProjs))
+			for _, p := range liveProjs {
+				liveByID[p.ID] = struct{}{}
+			}
 			hofs, err := readAllHandoffsInScope(scopeDir, sc, projectID)
 			if err != nil {
 				return err
 			}
-			out = append(out, hofs...)
+			for _, h := range hofs {
+				if _, ok := liveByID[h.ProjectID]; ok {
+					out = append(out, h)
+				}
+			}
 			return nil
 		})
 		if err != nil {
@@ -705,16 +723,20 @@ func (s *Service) persistHandoff(
 	}
 
 	if err := s.store.WithScopeWriteLock(proj.Scope, func(scopeDir *os.File) error {
-		taskDir, closeAll, err := project.EnsureTaskDirAt(scopeDir, handoffsDirName, proj.ID, taskMap.TaskID)
+		liveProj, err := s.store.GetProjectInScopeLocked(scopeDir, proj.Scope, proj.ID)
+		if err != nil {
+			return mapProjectErr(err)
+		}
+		taskDir, closeAll, err := project.EnsureTaskDirAt(scopeDir, handoffsDirName, liveProj.ID, taskMap.TaskID)
 		if err != nil {
 			return mapProjectErr(err)
 		}
 		defer closeAll()
-		lockedTask, err := s.store.GetTaskInScopeLocked(scopeDir, proj.ID, taskMap.TaskID)
+		lockedTask, err := s.store.GetTaskInScopeLocked(scopeDir, liveProj.ID, taskMap.TaskID)
 		if err != nil {
 			return mapProjectErr(err)
 		}
-		floor, err := s.ReconcileTaskClassificationFloorLocked(scopeDir, proj, lockedTask)
+		floor, err := s.ReconcileTaskClassificationFloorLocked(scopeDir, liveProj, lockedTask)
 		if err != nil {
 			return err
 		}

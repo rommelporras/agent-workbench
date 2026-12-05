@@ -34,12 +34,12 @@ The dark-first workspace includes a persistent light theme. In opt-in mode, use 
 |---|---|
 | `agw serve` | Start foreground `127.0.0.1:<port>` server (`47821` default; opt-in `--enable-personal-reads`, `--enable-work-reads`) |
 | `agw doctor` | Verify Git runtime, state directory permissions (`0700`/`0600`), schema versions, and registered root health |
-| `agw project <list\|add\|rebind\|inspect>` | Manage and inspect registered Git repositories under dual-scope locking |
-| `agw config <list\|add\|inspect\|snapshot\|restore>` | Inspect native config roots, create allowlisted `configs.git` snapshots, and run CLI single-file restore |
+| `agw project <list\|add\|rebind\|inspect\|remove>` | Manage and inspect registered Git repositories under dual-scope locking |
+| `agw config <list\|add\|inspect\|snapshot\|restore\|remove>` | Inspect native config roots, create allowlisted `configs.git` snapshots, run CLI single-file restore, and remove stale registrations |
 | `agw checkpoint <create\|notes>` | Capture bounded repository fingerprints and update versioned checkpoint advisory notes |
 | `agw validator <add\|list\|disable\|run>` | Manage allowlisted CLI validators (`trusted_repo_cli`, SHA-256 pinned) and attach observed test results |
 | `agw handoff <preview\|recover\|export>` | Generate/recover private handoffs, run full-artifact redaction scans, and export via CLI |
-| `agw board [--scope personal\|work] [--project <id>] [--drift] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists) |
+| `agw board [--scope personal\|work] [--project <id>] [--drift] [--git] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists, repo spec summaries) |
 | `agw search [--scope personal\|work] [--kind ...] [--limit 25] [--rebuild] [--json] <query>` | Search safe project, task, checklist, and config-root metadata using disposable per-scope JSON caches |
 | `agw stats [<add-root\|list-roots\|disable-root>] [flags]` | Aggregate offline token/session usage from explicitly registered local log roots |
 | `agw mcp serve --scope <personal\|work>` | Run opt-in, single-scope-pinned, strictly read-only stdio MCP server |

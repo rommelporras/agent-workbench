@@ -19,6 +19,7 @@ var allowedGitSubcommands = map[string]bool{
 	"ls-files":     true,
 	"config":       true,
 	"diff":         true,
+	"log":          true,
 }
 
 type runner struct {
