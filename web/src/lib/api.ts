@@ -36,6 +36,7 @@ export interface HandoffSummary {
   project_id: string;
   task_id: string;
   task_ref: string;
+  source_checkpoint_id?: string;
   scope: string;
   classification: string;
   source_agent: string;
@@ -111,6 +112,8 @@ export interface CheckpointSummary {
   project_id: string;
   task_ref: string;
   scope: string;
+  capture_started_at?: string;
+  capture_finished_at?: string;
   notes: { advisory_notes: AdvisoryNotesPayload; notes_revision: number } | null;
 }
 

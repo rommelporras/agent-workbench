@@ -1135,7 +1135,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await page.getByRole("tab", { name: "Checkpoints & notes" }).click();
     const objective = page.getByLabel("Objective", { exact: true });
     await objective.fill("Unsaved checkpoint draft");
-    await page.getByRole("tab", { name: "Handoff previews", exact: true }).click();
+    await page.getByRole("tab", { name: "Switch Agent / Create Handoff", exact: true }).click();
     await page.getByRole("tab", { name: "Checkpoints & notes" }).click();
     await expect(objective).toHaveValue("Unsaved checkpoint draft");
     await page.getByLabel("Task reference").fill("UI-CAPTURE");
@@ -1152,12 +1152,332 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await objective.fill("Revised notes for the new checkpoint");
     await page.getByRole("button", { name: "Save notes" }).click();
     await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("2");
-    await page.getByRole("tab", { name: "Handoff previews", exact: true }).click();
+    await page.getByRole("tab", { name: "Switch Agent / Create Handoff", exact: true }).click();
+    await page.getByRole("button", { name: "Continue to Step 2" }).click();
     await page.getByRole("button", { name: "Generate handoff preview" }).click();
     await expect(page.getByLabel("Redaction report")).toContainText("passed");
-    await page.getByRole("button", { name: "Recover handoff" }).click();
+    await page.getByRole("button", { name: "Adjust route & notes" }).click();
+    await page.getByRole("button", { name: "Recover from Dirty Git State" }).click();
     await expect(page.getByRole("status").filter({ hasText: "Recovered handoff" })).toBeVisible();
     await expect(page.getByLabel("Redaction report")).toHaveCount(0);
+  });
+
+  test("Slice 5B: 3-step wizard auto-captures checkpoint, merges quick notes, and pins preview", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let previewPayload: Record<string, unknown> | null = null;
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      previewPayload = route.request().postDataJSON() as Record<string, unknown>;
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await expect(wizard).toBeVisible();
+    await wizard.getByLabel("Task reference").fill("WIZARD-AUTO");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+
+    await wizard.getByRole("radio", { name: /Quick/ }).check();
+    await wizard.getByLabel("Quick objective (optional)").fill("Auto-captured wizard objective");
+    await wizard.getByLabel("Quick next steps (optional, one per line)").fill("step one\nstep two");
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    await expect(page.getByTestId("safe-markdown-preview")).toContainText("Auto-captured wizard objective");
+    await expect(page.getByTestId("safe-markdown-preview")).toContainText("step one");
+    await expect(page.getByTestId("safe-markdown-preview")).toContainText("step two");
+    await expect(page.getByTestId("handoff-preview-card")).toContainText("agw handoff export --handoff hof_");
+    expect(previewPayload).not.toBeNull();
+    expect(previewPayload!["mode"]).toBe("quick");
+    expect(String(previewPayload!["source_checkpoint_id"] ?? "")).toMatch(/^chk_/);
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: preserves draft on 409 conflict and reuses pinned checkpoint across preview retries", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("409") && !msg.text().includes("500")) {
+        errors.push(`console:${msg.text()}`);
+      }
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let checkpointCreates = 0;
+    await page.route("**/api/v1/checkpoints", async (route) => {
+      if (route.request().method() === "POST") checkpointCreates += 1;
+      await route.continue();
+    });
+    await page.route("**/api/v1/checkpoints/*/notes", async (route) => {
+      await route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "conflict" }) });
+    }, { times: 1 });
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "simulated preview failure" }) });
+    }, { times: 1 });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WIZARD-409");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByLabel("Quick objective (optional)").fill("Draft to preserve across 409");
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    await expect(page.getByTestId("handoff-notes-conflict")).toBeVisible();
+    await expect(wizard.getByRole("button", { name: "Resume handoff preview" })).toBeDisabled();
+    await expect(wizard.getByLabel("Quick objective (optional)")).toHaveValue("Draft to preserve across 409");
+    expect(checkpointCreates).toBe(1);
+
+    await wizard.getByRole("button", { name: "Reload latest checkpoint" }).click();
+    await expect(page.getByTestId("handoff-notes-conflict")).toHaveCount(0);
+    await expect(wizard.getByRole("button", { name: "Resume handoff preview" })).toBeEnabled();
+    await expect(wizard.getByLabel("Quick objective (optional)")).toHaveValue("Draft to preserve across 409");
+
+    await wizard.getByRole("button", { name: "Resume handoff preview" }).click();
+    await expect(wizard.getByText("simulated preview failure")).toBeVisible();
+    expect(checkpointCreates).toBe(1);
+
+    await wizard.getByRole("button", { name: "Resume handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    expect(checkpointCreates).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: preserves structured lists across real CLI 409 conflict on existing checkpoint", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("409")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let currentRev = 0;
+    page.on("response", async (res) => {
+      if (res.url().includes("/api/v1/projects/proj_") && res.request().method() === "GET" && res.status() === 200) {
+        try {
+          const body = (await res.json()) as { checkpoints?: Array<{ id: string; notes?: { notes_revision: number } }> };
+          const target = body.checkpoints?.find((c) => c.id === m3CheckpointID);
+          if (target?.notes) currentRev = target.notes.notes_revision;
+        } catch {
+          // ignore if page closes
+        }
+      }
+    });
+
+    let putPayload: { advisory_notes?: { requirements?: { items?: Array<{ text: string; provenance: string }> } } } | null = null;
+    await page.route(`**/api/v1/checkpoints/${m3CheckpointID}/notes`, async (route) => {
+      if (route.request().method() === "PUT") {
+        putPayload = route.request().postDataJSON() as typeof putPayload;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByRole("button", { name: "PROJ-99" }).click();
+    await wizard.getByLabel("Source checkpoint").selectOption(m3CheckpointID);
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByLabel("Quick objective (optional)").fill("Wizard objective after real 409");
+
+    // Out-of-band CLI edit bumps notes_revision so the wizard's expected revision is stale.
+    const cliBumpNotes = {
+      objective: "CLI bump before wizard save",
+      requirements: {
+        list_state: "provided",
+        items: [{ text: "CLI retained requirement", provenance: "document" }],
+      },
+    };
+    execFileSync(
+      m3Bin,
+      ["checkpoint", "notes", "--id", m3CheckpointID, "--expected-revision", String(currentRev), "--notes-json", JSON.stringify(cliBumpNotes), "--json"],
+      { env: m3Env, encoding: "utf8" },
+    );
+
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+    await expect(page.getByTestId("handoff-notes-conflict")).toBeVisible();
+    await expect(wizard.getByRole("button", { name: "Resume handoff preview" })).toBeDisabled();
+    await expect(wizard.getByLabel("Quick objective (optional)")).toHaveValue("Wizard objective after real 409");
+
+    await wizard.getByRole("button", { name: "Reload latest checkpoint" }).click();
+    await expect(page.getByTestId("handoff-notes-conflict")).toHaveCount(0);
+    await expect(wizard.getByRole("button", { name: "Resume handoff preview" })).toBeEnabled();
+
+    await wizard.getByRole("button", { name: "Resume handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    await expect(page.getByTestId("safe-markdown-preview")).toContainText("Wizard objective after real 409");
+    expect(putPayload?.advisory_notes?.requirements?.items).toEqual([
+      { text: "CLI retained requirement", provenance: "document" },
+    ]);
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: reconciles lost preview responses and labels stored handoffs as unscanned", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("500")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let interceptedProjectID = "";
+    let failReconcileFetch = true;
+    await page.route("**/api/v1/handoffs/preview", async (route) => {
+      const body = route.request().postDataJSON() as { project_id?: string } | null;
+      interceptedProjectID = body?.project_id ?? "";
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "dropped response" }) });
+    }, { times: 1 });
+    await page.route("**/api/v1/handoffs", async (route) => {
+      if (interceptedProjectID && route.request().method() === "GET") {
+        if (failReconcileFetch) {
+          failReconcileFetch = false;
+          await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "handoffs list unavailable" }) });
+          return;
+        }
+        const res = await route.fetch();
+        const data = (await res.json()) as { handoffs?: Array<Record<string, unknown>> };
+        const existing = data.handoffs ?? [];
+        const injected = {
+          id: "hof_deadbeef00112233",
+          handoff_kind: "normal",
+          created_at: new Date().toISOString(),
+          project_id: interceptedProjectID,
+          task_id: "task_0011223344556677",
+          task_ref: "WIZARD-RECONCILE",
+          scope: "personal",
+          classification: "personal",
+          source_agent: "codex-cli",
+          target_agent: "claude-code",
+          mode: "standard",
+          estimated_tokens: 55,
+          markdown_preview: "# Reconciled Handoff\n\nPersisted despite dropped response.",
+          omitted_sections: [],
+          capture_warnings: [],
+        };
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ handoffs: [injected, ...existing] }) });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WIZARD-RECONCILE");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+
+    await expect(page.getByTestId("handoff-reconcile-banner")).toBeVisible();
+    await expect(wizard.getByRole("button", { name: "Check stored records" })).toBeVisible();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+
+    await wizard.getByRole("button", { name: "Check stored records" }).click();
+    await expect(page.getByTestId("handoff-unscanned-notice")).toBeVisible();
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeDisabled();
+    await expect(page.getByTestId("handoff-preview-card")).toContainText("WIZARD-RECONCILE");
+
+    await wizard.getByRole("button", { name: "Dismiss & allow new preview" }).click();
+    await expect(page.getByTestId("handoff-reconcile-banner")).toHaveCount(0);
+    await expect(wizard.getByRole("button", { name: /handoff preview/ })).toBeEnabled();
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: blocks auto-capture until checkpoint lookup succeeds and survives list refresh failure", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("500")) errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    let checkpointCreates = 0;
+    await page.route("**/api/v1/checkpoints", async (route) => {
+      if (route.request().method() === "POST") checkpointCreates += 1;
+      await route.continue();
+    });
+    let failLookup = true;
+    await page.route("**/api/v1/projects/proj_*", async (route) => {
+      if (failLookup) {
+        await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "lookup down" }) });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("WIZARD-LOOKUP");
+    await wizard.getByRole("button", { name: "Continue to Step 2" }).click();
+    await expect(wizard.getByRole("button", { name: "Generate handoff preview" })).toBeDisabled();
+    expect(checkpointCreates).toBe(0);
+
+    failLookup = false;
+    await wizard.getByRole("button", { name: "Retry lookup" }).click();
+    await expect(wizard.getByRole("button", { name: "Generate handoff preview" })).toBeEnabled();
+
+    await page.route("**/api/v1/handoffs", async (route) => {
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "list refresh failed" }) });
+    }, { times: 1 });
+
+    await wizard.getByRole("button", { name: "Generate handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    await expect(wizard.getByRole("button", { name: "Start another handoff" })).toBeEnabled();
+    expect(errors).toEqual([]);
+  });
+
+  test("Slice 5B: wizard matrix passes dark/light themes, 1440x900 and 768x900, and zero CSP/style violations", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    const styleEvents: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console:${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
+
+    await page.exposeFunction("recordWizardStyleIssue", (issue: string) => styleEvents.push(issue));
+    await page.goto(`http://localhost:${m3Port}/#handoffs`, { waitUntil: "networkidle" });
+    await page.evaluate(() => {
+      const record = (window as unknown as { recordWizardStyleIssue: (issue: string) => void }).recordWizardStyleIssue;
+      document.addEventListener("securitypolicyviolation", (event) => record(event.effectiveDirective));
+      new MutationObserver((records) => {
+        for (const change of records) {
+          if (
+            change.type === "attributes" ||
+            [...change.addedNodes].some(
+              (node) => node instanceof Element && (node.matches("style,[style]") || node.querySelector("style,[style]")),
+            )
+          ) {
+            record("Inline style mutation");
+          }
+        }
+      }).observe(document.documentElement, { attributes: true, attributeFilter: ["style"], childList: true, subtree: true });
+    });
+
+    const wizard = page.getByTestId("handoff-wizard");
+    await wizard.getByLabel("Task reference").fill("PROJ-99");
+
+    for (const theme of ["dark", "light"]) {
+      if (theme === "light") await page.getByRole("button", { name: "Light theme" }).click();
+      for (const stepName of ["1. Project & Task", "2. Route, Mode & Notes", "3. Preview & Export"]) {
+        await wizard.getByRole("button", { name: stepName }).click();
+        const headings = await page.evaluate(() =>
+          Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((el) => Number(el.tagName.slice(1))),
+        );
+        expect(headings[0]).toBe(1);
+        expect(headings.filter((l) => l === 1).length).toBe(1);
+        for (let i = 1; i < headings.length; i++) {
+          expect(headings[i] - headings[i - 1], `heading level skip on ${stepName} (${theme})`).toBeLessThanOrEqual(1);
+        }
+        for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+          await page.setViewportSize(vp);
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+          expect(overflow, `horizontal overflow on ${stepName} (${theme}) at ${vp.width}`).toBe(false);
+        }
+        await expect(page.locator("[style], style")).toHaveCount(0);
+        await page.setViewportSize({ width: 1440, height: 900 });
+      }
+    }
+    expect(styleEvents).toEqual([]);
+    expect(errors).toEqual([]);
+    await context.close();
   });
 
 });

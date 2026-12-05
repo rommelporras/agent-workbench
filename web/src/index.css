@@ -83,12 +83,22 @@ nav [aria-current=page] { box-shadow: inset 3px 0 var(--focus-ring); }
 dialog { margin: auto; max-width: min(34rem, 92vw); max-height: 80vh; width: 100%; padding: 1.5rem; border-radius: 1rem; border: 1px solid var(--border-strong); background: var(--surface-card); color: var(--text-primary); }
 dialog::backdrop { background: rgb(6 12 19 / .75); }
 dialog h2, summary { font-weight: 600; margin-bottom: .75rem; }
-dialog input, .workflow :is(input,select) { background: var(--surface-code); padding: .6rem; border: 1px solid var(--border-strong); border-radius: .5rem; width: 100%; }
+dialog input, .workflow :is(input,select,textarea) { background: var(--surface-code); padding: .6rem; border: 1px solid var(--border-strong); border-radius: .5rem; width: 100%; }
 .palette-results { display: grid; gap: .4rem; margin-block: 1rem; }
 .command code { white-space: pre-wrap; overflow-wrap: anywhere; display: block; margin-bottom: .6rem; }
 .workflow { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 13rem),1fr)); gap: 1rem; }
 .workflow label, .record-select { display: block; font-size: .875rem; }
-.workflow :is(input,select), .record-select { margin-top: .3rem; }
+.workflow :is(input,select,textarea), .record-select { margin-top: .3rem; }
+.wizard-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .5rem; }
+.wizard-step-btn { width: 100%; text-align: left; border: 1px solid var(--border-subtle); background: var(--surface-code); color: var(--text-secondary); border-radius: .5rem; padding: .55rem .75rem; font-size: .85rem; cursor: pointer; }
+.wizard-step-btn[aria-current=step] { border-color: var(--focus-ring); background: var(--surface-elevated); color: var(--text-primary); font-weight: 600; }
+.wizard-step-btn:disabled { opacity: .55; cursor: not-allowed; }
+.mode-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .6rem; }
+.mode-option { display: flex; align-items: flex-start; gap: .5rem; border: 1px solid var(--border-subtle); background: var(--surface-code); border-radius: .5rem; padding: .6rem .75rem; font-size: .85rem; cursor: pointer; }
+.mode-option input[type=radio] { width: auto; margin-top: .2rem; accent-color: var(--focus-ring); }
+.redaction-table { width: 100%; border-collapse: collapse; font-size: .8rem; margin-top: .5rem; }
+.redaction-table :is(th,td) { border: 1px solid var(--border-subtle); padding: .4rem .55rem; text-align: left; overflow-wrap: anywhere; }
+.redaction-table th { background: var(--surface-elevated); color: var(--text-primary); }
 .record-select { max-width: 100%; padding: .5rem; background: var(--surface-code); border: 1px solid var(--border-strong); }
 .studio-grid { display: grid; gap: 1rem; align-items: start; }
 @media (min-width: 1100px) { .studio-grid { grid-template-columns: minmax(16rem, 2fr) minmax(0, 3fr); } }
