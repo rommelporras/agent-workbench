@@ -21,6 +21,32 @@ import {
   type RestorePreview,
 } from "../lib/api";
 
+const SURFACE_LABELS: Record<string, string> = {
+  wsl_cli: "WSL CLI",
+  windows_desktop: "Windows desktop",
+  project_local: "Project local",
+};
+
+const OWNERSHIP_LABELS: Record<string, string> = {
+  "symlink-to-tracked": "Symlink to tracked file",
+  "symlink-to-materialized": "Symlink to materialized config",
+  "native-standalone": "Standalone config",
+  "missing-optional": "Optional root missing",
+  drifted: "Root changed",
+  blocked: "Blocked",
+  eligible_for_restore: "Restore eligible",
+  read_only: "Read only",
+  tracked: "Tracked by Git",
+  untracked: "Untracked by Git",
+  ignored: "Ignored by Git",
+  outside_git: "Outside a Git repository",
+  unknown: "Unknown",
+};
+
+function ownershipLabel(value: string): string {
+  return Object.hasOwn(OWNERSHIP_LABELS, value) ? OWNERSHIP_LABELS[value] : "Unknown";
+}
+
 export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
   const [panel, setPanel] = useState("File content");
   const [roots, setRoots] = useState<ConfigRootSummary[]>([]);
@@ -47,11 +73,24 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
   const fileAbortRef = useRef<AbortController | null>(null);
 
   const currentRestoreKey = `${selectedRootID}:${selectedFileID}:${restoreSourceStore}:${restoreSourceStore === "private_configs_git" ? restoreSnapshotID : restoreCommitSHA}`;
+  const selectedFile = inspection?.files.find((file) => file.file_id === selectedFileID);
+  const canPreviewRestore =
+    selectedFile?.browse_allowed === true &&
+    selectedFile.snapshot_allowed &&
+    fileDiff?.fs_type === "ext4" &&
+    fileDiff.ownership.write_policy === "eligible_for_restore";
+  const canSubmitRestorePreview = canPreviewRestore && !creatingRestorePreview &&
+    (restoreSourceStore !== "private_configs_git" || Boolean(restoreSnapshotID));
+  const canCreateSnapshot = !creatingSnapshot && inspection?.fs_type === "ext4" &&
+    inspection.root_ownership.drift_status === "expected";
+  const hasBrokenRoot = inspection && inspection.root_ownership.resolution_status !== "valid" &&
+    inspection.root_ownership.ui_badge !== "missing-optional" && /^cfg_[a-f0-9]{16}$/.test(inspection.root.id);
 
   function invalidateRestorePreview() {
     restoreSeqRef.current += 1;
     setRestorePreview(null);
     setRestorePreviewKey("");
+    setCreatingRestorePreview(false);
   }
 
   const loadRoots = useCallback(async () => {
@@ -64,20 +103,19 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
       const list = await fetchConfigRoots(controller.signal);
       if (seq !== rootSeqRef.current) return;
       setRoots(list);
-      const linkedRoot = initialRoot && list.find(root => root.id === initialRoot);
-      setError(initialRoot && !linkedRoot ? "The linked config root is unavailable." : null);
-      if (list.length > 0) {
-        const firstID = linkedRoot ? linkedRoot.id : list[0].id;
-        setSelectedRootID(firstID);
-        const [insp, snaps] = await Promise.all([
-          fetchConfigRootFiles(firstID, controller.signal),
-          fetchConfigRootSnapshots(firstID, controller.signal),
-        ]);
-        if (seq !== rootSeqRef.current) return;
-        setInspection(insp);
-        setSnapshots(snaps);
-        if (snaps.length > 0) setRestoreSnapshotID(snaps[0].id);
-      }
+      const root = initialRoot ? list.find((item) => item.id === initialRoot) : list[0];
+      setError(initialRoot && !root ? "The linked config root is unavailable." : null);
+      setSelectedRootID(root?.id ?? "");
+      if (!root) return;
+
+      const [insp, snaps] = await Promise.all([
+        fetchConfigRootFiles(root.id, controller.signal),
+        fetchConfigRootSnapshots(root.id, controller.signal),
+      ]);
+      if (seq !== rootSeqRef.current) return;
+      setInspection(insp);
+      setSnapshots(snaps);
+      setRestoreSnapshotID(snaps[0]?.id ?? "");
     } catch (err) {
       if (seq !== rootSeqRef.current) return;
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -96,6 +134,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
     return () => {
       rootSeqRef.current += 1;
       fileSeqRef.current += 1;
+      restoreSeqRef.current += 1;
       rootAbortRef.current?.abort();
       fileAbortRef.current?.abort();
     };
@@ -116,6 +155,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
     setRestoreSnapshotID("");
     setInspection(null);
     setSnapshots([]);
+    setError(null);
     try {
       const [insp, snaps] = await Promise.all([
         fetchConfigRootFiles(id, controller.signal),
@@ -137,7 +177,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
 
   async function handleCreateSnapshot(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedRootID || creatingSnapshot) return;
+    if (!selectedRootID || !canCreateSnapshot) return;
     const seq = rootSeqRef.current;
     setCreatingSnapshot(true);
     try {
@@ -188,7 +228,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
 
   async function handleCreateRestorePreview(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedRootID || !selectedFileID || creatingRestorePreview) return;
+    if (!selectedRootID || !selectedFileID || !canSubmitRestorePreview) return;
     const rSeq = rootSeqRef.current;
     const fSeq = fileSeqRef.current;
     const pSeq = ++restoreSeqRef.current;
@@ -210,16 +250,16 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
       invalidateRestorePreview();
       setError(err instanceof Error ? err.message : "Failed to create restore preview");
     } finally {
-      setCreatingRestorePreview(false);
+      if (pSeq === restoreSeqRef.current) setCreatingRestorePreview(false);
     }
   }
 
   return (
-    <Card>
+    <Card data-testid="config-studio-card">
       <CardHeader>
         <div className="flex items-center justify-between gap-2">
           <CardTitle className="flex items-center gap-2">
-            <SlidersHorizontal className="h-4 w-4 text-sky-400 shrink-0" />
+            <SlidersHorizontal aria-hidden="true" className="h-4 w-4 text-sky-400 shrink-0" />
             Config Studio (Read-Only)
           </CardTitle>
           <Badge variant="outline" className="border-zinc-700 text-zinc-300">
@@ -227,12 +267,12 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
           </Badge>
         </div>
         <CardDescription>
-          Expected vs. observed root topology, 6-dimension ownership badges, and inert file/diff previews.
+          Inspect registered config files and preview changes before restoring from the CLI.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {error && (
-          <div role="alert" data-testid="config-studio-error" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">
+          <div role="alert" data-testid="config-studio-error" className="alert-error">
             {error}
           </div>
         )}
@@ -257,19 +297,20 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                 value={selectedRootID}
                 onChange={(e) => void handleSelectRoot(e.target.value)}
               >
+                <option value="" disabled>Select a config root</option>
                 {roots.map((r) => (
                   <option key={r.id} value={r.id}>
-                    {r.id} · {r.tool} ({r.surface})
+                    {r.tool} · {SURFACE_LABELS[r.surface] ?? r.surface} · {r.logical_path}
                   </option>
                 ))}
               </select>
               {inspection && (
                 <div className="flex flex-wrap gap-1.5 text-xs">
                   <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                    fs:{inspection.fs_type}
+                    File system: {inspection.fs_type}
                   </Badge>
                   <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                    {inspection.root_ownership.ui_badge}
+                    {ownershipLabel(inspection.root_ownership.ui_badge)}
                   </Badge>
                   <Badge variant="outline" className="border-zinc-700 text-zinc-300">
                     {inspection.files_total} files{inspection.files_truncated ? " (truncated)" : ""}
@@ -277,9 +318,17 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                 </div>
               )}
             </div>
+            {selectedRootID && <p className="break-all text-xs text-zinc-400">Registration ID: <code>{selectedRootID}</code></p>}
+
+            {hasBrokenRoot && (
+              <div className="alert-warning space-y-2">
+                <p>Check this root’s registered path. If it is no longer needed, remove its registration from the CLI.</p>
+                <CopyCommandButton command={`agw config remove --id ${inspection.root.id}`} />
+              </div>
+            )}
 
             {inspection && inspection.warnings.length > 0 && (
-              <div data-testid="config-studio-warnings" className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-200">
+              <div data-testid="config-studio-warnings" className="alert-warning space-y-1 break-words">
                 {inspection.warnings.map((w, idx) => (
                   <div key={idx}>{w}</div>
                 ))}
@@ -297,13 +346,13 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                       <span className="font-mono text-zinc-200 break-all">{f.file_id}</span>
                       <div className="mt-1 flex flex-wrap gap-1">
                         <Badge variant="outline" className="border-zinc-800 text-zinc-400">
-                          {f.ownership.ui_badge}
+                          {ownershipLabel(f.ownership.ui_badge)}
                         </Badge>
                         <Badge variant="outline" className="border-zinc-800 text-zinc-400">
-                          {f.ownership.write_policy}
+                          {ownershipLabel(f.ownership.write_policy)}
                         </Badge>
                         <Badge variant="outline" className="border-zinc-800 text-zinc-400">
-                          {f.ownership.git_provenance}
+                          {ownershipLabel(f.ownership.git_provenance)}
                         </Badge>
                       </div>
                     </div>
@@ -328,7 +377,8 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
               <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
                 <div className="text-xs font-mono text-emerald-300">{selectedFileID}</div>
                 <PanelTabs label="File views" panelID="config-panel" choices={["File content", "Unified diff", "Restore preview"]}
-                  selected={panel} onSelect={setPanel} disabled={fileDiff?.ownership.write_policy === "eligible_for_restore" && fileDiff.fs_type === "ext4" ? undefined : "Restore preview"} />
+                  selected={panel} onSelect={setPanel} disabled={canPreviewRestore ? undefined : "Restore preview"} />
+                {!canPreviewRestore && <p className="text-xs text-zinc-400">Restore preview is unavailable for this file.</p>}
                 <div id="config-panel" role="tabpanel" aria-labelledby={`config-panel-tab-${["File content","Unified diff","Restore preview"].indexOf(panel)}`}>
                 <pre hidden={panel !== "File content"}
                   data-testid="config-file-content"
@@ -337,7 +387,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                   <code>{fileContent}</code>
                 </pre>
                 {panel === "Unified diff" && (fileDiff?.has_diff ? <DiffViewer diff={fileDiff.diff} /> : <p>{fileDiff?.note || "No changes."}</p>)}
-                {panel === "Restore preview" && fileDiff?.ownership.write_policy === "eligible_for_restore" && fileDiff.fs_type === "ext4" && (
+                {panel === "Restore preview" && canPreviewRestore && (
                   <div className="space-y-2 border-t border-zinc-800 pt-2" data-testid="config-restore-preview-panel">
                     <div className="text-xs font-medium text-zinc-200">Restore Preview (CLI Execution Only)</div>
                     <form onSubmit={(e) => void handleCreateRestorePreview(e)} className="flex flex-wrap items-center gap-2">
@@ -353,8 +403,8 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                         }}
                         className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                       >
-                        <option value="private_configs_git">private_configs_git</option>
-                        <option value="native_repo_git">native_repo_git</option>
+                        <option value="private_configs_git">Private config snapshot</option>
+                        <option value="native_repo_git">Native Git commit</option>
                       </select>
                       {restoreSourceStore === "private_configs_git" ? (
                         <>
@@ -396,10 +446,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                       <Button
                         type="submit"
                         variant="secondary"
-                        disabled={
-                          creatingRestorePreview ||
-                          (restoreSourceStore === "private_configs_git" && !restoreSnapshotID)
-                        }
+                        disabled={!canSubmitRestorePreview}
                       >
                         {creatingRestorePreview ? "Preparing..." : "Preview Restore"}
                       </Button>
@@ -452,12 +499,7 @@ export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
                 <Button
                   type="submit"
                   variant="secondary"
-                  disabled={
-                    creatingSnapshot ||
-                    !inspection ||
-                    inspection.fs_type !== "ext4" ||
-                    inspection.root_ownership.drift_status !== "expected"
-                  }
+                  disabled={!canCreateSnapshot}
                 >
                   {creatingSnapshot ? "Snapshotting..." : "Create Snapshot"}
                 </Button>

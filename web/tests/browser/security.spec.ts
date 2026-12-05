@@ -1069,6 +1069,12 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       { label: "Config Studio", hash: "#config", marker: '[data-testid="config-studio-files"]' },
       { label: "Overview", hash: "#overview", marker: '[data-testid="overview-projects"]' },
     ];
+    const matrixControls = new Map([
+      ["#overview", { region: "overview-projects", control: page.getByRole("button", { name: "Refresh Git status" }) }],
+      ["#board", { region: "task-board-card", control: page.getByRole("button", { name: "Refresh Git status" }) }],
+      ["#config", { region: "config-studio-card", control: page.getByLabel("Config Root") }],
+      ["#usage", { region: "usage-stats-card", control: page.getByLabel("Usage scope") }],
+    ]);
 
     for (const theme of ["dark", "light"]) {
       if (theme === "light") await page.getByRole("button", { name: "Light theme" }).click();
@@ -1092,14 +1098,14 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
           await page.setViewportSize(vp);
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
           expect(overflow, `horizontal overflow in ${view.label} at ${vp.width}`).toBe(false);
-          if (view.hash === "#overview" || view.hash === "#board") {
-            const region = view.hash === "#overview" ? "overview-projects" : "task-board-card";
-            const refresh = page.getByRole("button", { name: "Refresh Git status" });
-            await expect(refresh).toBeEnabled();
-            await refresh.focus();
+          const check = matrixControls.get(view.hash);
+          if (check) {
+            const { region, control } = check;
+            await expect(control).toBeEnabled();
+            await control.focus();
             await page.keyboard.press("Tab");
             await expect(page.locator(`[data-testid="${region}"] :focus-visible`)).toHaveCount(1);
-            const contrastFailures = await findLowContrastText(page, `[data-testid="${region}"] :is(button,p,h2,h3,h4,dt,dd)`);
+            const contrastFailures = await findLowContrastText(page, `[data-testid="${region}"] :is(button,p,h2,h3,h4,dt,dd,th,td)`);
             expect(contrastFailures, `text contrast in ${view.label} (${theme}) at ${vp.width}`).toEqual([]);
           }
         }
@@ -2570,6 +2576,168 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await board.getByRole("button", { name: "Show all projects" }).click();
     await expect(projectFilter).toHaveValue("");
     await expect(existing).toBeVisible();
+  });
+
+  test("Slice 5D: config links and restore previews stay bound to an eligible file", async ({ page }) => {
+    const activeRoot = {
+      id: "cfg_abcdefabcdefabca", tool: "kiro-cli", surface: "wsl_cli", scope: "personal",
+      logical_path: "/fixture/active-config", optional: false,
+    };
+    const brokenRoot = { ...activeRoot, id: "cfg_abcdefabcdefabcb", logical_path: "/fixture/broken-config" };
+    const missingRootID = "cfg_abcdefabcdefabcc";
+    const ownership = {
+      resolution_status: "valid", fs_kind: "regular_file", git_provenance: "untracked",
+      config_provenance: "native", drift_status: "expected", write_policy: "eligible_for_restore",
+      ui_badge: "native-standalone",
+    };
+    const eligible = {
+      file_id: "agents/allowed.md", size_bytes: 12, fs_type: "ext4", browse_allowed: true,
+      snapshot_allowed: true, ownership,
+    };
+    const excluded = { ...eligible, file_id: "agents/excluded.md", snapshot_allowed: false };
+    const windowsFile = { ...eligible, file_id: "agents/windows.md", fs_type: "9p" };
+    let releasePreview!: () => void;
+    const pendingPreview = new Promise<void>((resolve) => { releasePreview = resolve; });
+    let inspectedRoots = 0;
+    let restorePosts = 0;
+
+    await page.route("**/api/v1/search?*", (route) => route.fulfill({ json: {
+      hits: [{ kind: "config", scope: "personal", id: missingRootID, title: "Stale config link", match_type: "title" }],
+      scopes: ["personal"], total_matches: 1, truncated: false,
+    } }));
+    await page.route("**/api/v1/config-roots**", async (route) => {
+      const url = new URL(route.request().url());
+      const [, , , , id, endpoint] = url.pathname.split("/");
+      const root = id === brokenRoot.id ? brokenRoot : activeRoot;
+      const file = [eligible, excluded, windowsFile].find((entry) => entry.file_id === url.searchParams.get("file_id"));
+
+      if (url.pathname.endsWith("/config-roots")) {
+        await route.fulfill({ json: { config_roots: [activeRoot, brokenRoot] } });
+      } else if (endpoint === "diff" && file) {
+        await route.fulfill({ json: { ...file, root_id: id, has_diff: false, diff: "" } });
+      } else if (endpoint === "files" && file) {
+        await route.fulfill({ json: { file: { ...file, root_id: id, content: "Fixture rule" } } });
+      } else if (endpoint === "files") {
+        inspectedRoots += 1;
+        const broken = root.id === brokenRoot.id;
+        await route.fulfill({ json: {
+          root,
+          fs_type: broken ? "unknown" : "ext4",
+          root_ownership: broken ? { ...ownership, resolution_status: "dangling", drift_status: "detached", ui_badge: "drifted" } : ownership,
+          files: broken ? [] : [eligible, excluded, windowsFile],
+          warnings: [], files_total: broken ? 0 : 3, files_truncated: false,
+        } });
+      } else if (endpoint === "snapshots") {
+        await route.fulfill({ json: { snapshots: [] } });
+      } else if (endpoint === "restore-preview") {
+        restorePosts += 1;
+        await pendingPreview;
+        await route.fulfill({ json: {
+          restore_preview: {
+            preview_id: "rst_abcdefabcdefabcd", root_id: id, source_store: "native_repo_git",
+            registration_revision: 1, snapshot_commit_sha: "abcdef012345", has_diff: false,
+          },
+        } });
+      } else {
+        await route.continue();
+      }
+    });
+
+    try {
+      await page.goto(`http://localhost:${m3Port}/#search`);
+      const search = page.getByTestId("search-card");
+      await search.getByLabel("Search Workbench").fill("stale");
+      await search.getByRole("button", { name: "Search", exact: true }).click();
+      await search.getByRole("button", { name: "Stale config link" }).click();
+
+      const root = page.getByLabel("Config Root");
+      const files = page.getByTestId("config-studio-files");
+      const restoreTab = page.getByRole("tab", { name: "Restore preview" });
+      await expect(page.getByTestId("config-studio-error")).toHaveText("The linked config root is unavailable.");
+      await expect(root).toHaveValue("");
+      await expect(files).toHaveCount(0);
+      expect(inspectedRoots).toBe(0);
+
+      await root.selectOption(activeRoot.id);
+      await expect(root.locator("option:checked")).toHaveText("kiro-cli · WSL CLI · /fixture/active-config");
+      await expect(files.getByText("Standalone config").first()).toBeVisible();
+      for (const file of [excluded, windowsFile]) {
+        await files.locator(":scope > div").filter({ hasText: file.file_id }).getByRole("button", { name: "Inspect" }).click();
+        await expect(page.getByTestId("config-file-content")).toBeVisible();
+        await expect(restoreTab).toBeDisabled();
+      }
+
+      const inspectEligible = files.locator(":scope > div").filter({ hasText: eligible.file_id }).getByRole("button", { name: "Inspect" });
+      await inspectEligible.click();
+      await restoreTab.click();
+      await page.getByLabel("Restore source store").selectOption("native_repo_git");
+      await page.getByLabel("Commit SHA").fill("");
+      await expect(page.getByRole("button", { name: "Preview Restore" })).toBeEnabled();
+      const request = page.waitForRequest((request) => request.url().endsWith("/restore-preview"));
+      await page.getByRole("button", { name: "Preview Restore" }).click();
+      expect((await request).postDataJSON()).toMatchObject({ file_id: eligible.file_id, commit_sha: "" });
+      await root.selectOption(brokenRoot.id);
+      await expect(page.getByText(`agw config remove --id ${brokenRoot.id}`, { exact: true })).toBeVisible();
+      await root.selectOption(activeRoot.id);
+      await inspectEligible.click();
+      await restoreTab.click();
+      const response = page.waitForResponse((response) => response.url().endsWith("/restore-preview"));
+      releasePreview();
+      expect((await response).ok()).toBe(true);
+      await expect(page.getByTestId("config-restore-preview-result")).toHaveCount(0);
+      expect(restorePosts).toBe(1);
+    } finally {
+      releasePreview();
+    }
+  });
+
+  test("Slice 5D: usage hides stale windows and explains zero parsed events", async ({ page }) => {
+    let releaseStats!: () => void;
+    const pendingStats = new Promise<void>((resolve) => { releaseStats = resolve; });
+    await page.route("**/api/v1/stats?*", async (route) => {
+      if (new URL(route.request().url()).searchParams.get("days") !== "7") {
+        await route.continue();
+        return;
+      }
+      await pendingStats;
+      const emptyRoot = {
+        root_id: "usage_empty", scope: "personal", tool: "generic-jsonl", label: "Demo logs",
+        disabled: false, accessible: true, files_scanned: 0, files_skipped: 0, malformed_lines: 0,
+        requests: 0, truncated: false,
+      };
+      await route.fulfill({ json: {
+        days: 7, scopes: ["personal"], by_day: [], by_tool: [],
+        summary: {
+          root_count: 3, active_root_count: 2, sessions: 0, requests: 0, input_tokens: 0,
+          output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        },
+        roots: [
+          emptyRoot,
+          { ...emptyRoot, root_id: "usage_disabled", label: "Old logs", disabled: true },
+          { ...emptyRoot, root_id: "usage_unreadable", label: "Unavailable logs", accessible: false },
+        ],
+      } });
+    });
+    try {
+      await page.goto(`http://localhost:${m3Port}/#usage`);
+      const stats = page.getByTestId("usage-stats-card");
+      await expect(stats.getByRole("img", { name: "Tokens by tool chart" })).toBeVisible();
+      await expect(stats.getByText("Combined tokens", { exact: true }).first()).toBeVisible();
+      const request = page.waitForRequest((request) => request.url().includes("/stats?days=7"));
+      await stats.getByRole("button", { name: "7d", exact: true }).click();
+      await request;
+      await expect(stats.getByRole("img", { name: / chart$/ })).toHaveCount(0);
+      await expect(stats.getByText("321", { exact: true })).toHaveCount(0);
+      releaseStats();
+      await expect(stats.getByText("No usage events were parsed in the last 7 days.")).toBeVisible();
+      await expect(stats.getByText("Demo logs")).toBeVisible();
+      await expect(stats.getByText("No matching log files")).toBeVisible();
+      await expect(stats.getByText("Old logs")).toBeVisible();
+      await expect(stats.getByText("Disabled", { exact: true })).toBeVisible();
+      await expect(stats.getByText("Log root is inaccessible")).toBeVisible();
+    } finally {
+      releaseStats();
+    }
   });
 
 });
