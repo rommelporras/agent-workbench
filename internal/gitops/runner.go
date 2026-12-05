@@ -99,7 +99,7 @@ func (r *runner) runRaw(ctx context.Context, extraOverrides []string, subcommand
 	}
 	r.procsUsed++
 
-	fullArgs := make([]string, 0, 20+len(extraOverrides)+len(args))
+	fullArgs := make([]string, 0, 24+len(extraOverrides)+len(args))
 	fullArgs = append(fullArgs,
 		"--no-optional-locks",
 		"-c", "core.fsmonitor=false",
@@ -112,6 +112,8 @@ func (r *runner) runRaw(ctx context.Context, extraOverrides []string, subcommand
 		"-c", "filter.lfs.process=",
 		"-c", "filter.lfs.clean=",
 		"-c", "filter.lfs.smudge=",
+		"-c", "log.showSignature=false",
+		"-c", "gpg.program=/bin/false",
 	)
 	fullArgs = append(fullArgs, extraOverrides...)
 	fullArgs = append(fullArgs, subcommand)

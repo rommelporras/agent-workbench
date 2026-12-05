@@ -98,19 +98,29 @@ func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ..
 				sd.projects = projs
 			}
 
+			liveByID := make(map[string]struct{}, len(sd.projects))
+			for _, p := range sd.projects {
+				liveByID[p.ID] = struct{}{}
+			}
 			tasks, err := s.store.ListTasksInScopeLocked(scopeDir, projectFilter)
 			if err != nil {
 				return err
 			}
-			chks, err := s.handoffs.ListCheckpointsInScopeLocked(scopeDir, sc, projectFilter)
+			liveTasks := make([]project.TaskMapping, 0, len(tasks))
+			for _, tk := range tasks {
+				if _, ok := liveByID[tk.ProjectID]; ok {
+					liveTasks = append(liveTasks, tk)
+				}
+			}
+			chks, err := s.handoffs.ListCheckpointsInScopeLocked(scopeDir, sc, projectFilter, liveByID)
 			if err != nil {
 				return err
 			}
-			hofs, err := s.handoffs.ListHandoffsInScopeLocked(scopeDir, sc, projectFilter)
+			hofs, err := s.handoffs.ListHandoffsInScopeLocked(scopeDir, sc, projectFilter, liveByID)
 			if err != nil {
 				return err
 			}
-			sd.tasks = tasks
+			sd.tasks = liveTasks
 			sd.checkpoints = chks
 			sd.handoffs = hofs
 			return validateScopeClassifications(sd)

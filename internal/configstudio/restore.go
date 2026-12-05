@@ -296,37 +296,8 @@ func (rs *RestoreService) ExecuteRestore(input ExecuteRestoreInput, allowedScope
 		}
 	}
 
-	recheckParent, pErr := rs.openRegisteredParentNoFollow(cfgRoot, preview.FileID, isRegularRoot)
-	if pErr != nil {
-		return result, pErr
-	}
-	recheckParentInfo, statErr := recheckParent.Stat()
-	_ = recheckParent.Close()
-	if statErr != nil || !os.SameFile(origParentInfo, recheckParentInfo) {
-		return result, fmt.Errorf("%w: target parent directory moved or changed before rename", ErrRootDrift)
-	}
-
-	recheckF, recheckInfo, err := openLeafRegularNoFollow(parentFD, leafName)
-	if err != nil {
-		return result, fmt.Errorf("%w: target disappeared or became symlink before rename: %v", ErrRootDrift, err)
-	}
-	recheckDev, recheckIno, ok1 := statDevIno(recheckInfo)
-	origDev, origIno, ok2 := statDevIno(info)
-	if !ok1 || !ok2 || recheckDev != origDev || recheckIno != origIno || statNlink(recheckInfo) != 1 || recheckInfo.Mode() != info.Mode() {
-		_ = recheckF.Close()
-		return result, fmt.Errorf("%w: target inode, mode, or link count changed before rename", ErrConflict)
-	}
-	_, recheckSHA, err := readBoundedRegularFD(recheckF, recheckInfo, preview.FileID)
-	_ = recheckF.Close()
-	if err != nil {
-		return result, err
-	}
-	if recheckSHA != preview.ExpectedCurrentSHA256 {
-		return result, fmt.Errorf("%w: target modified concurrently before rename (%s != %s)", ErrConflict, recheckSHA, preview.ExpectedCurrentSHA256)
-	}
-
-	// Recheck live root registration and execute final atomic rename under scope read lock
-	// (canonical lock order: restores/.exec.lock -> <scope>/.lock).
+	// Recheck live root registration, target parent/inode/hash, and execute final atomic
+	// rename under scope read lock (canonical lock order: restores/.exec.lock -> <scope>/.lock).
 	renameErr := rs.store.WithScopeReadLock(preview.Scope, func(scopeDir *os.File, exists bool) error {
 		if !exists || scopeDir == nil {
 			return fmt.Errorf("%w: config root %s", ErrNotFound, preview.RootID)
@@ -338,6 +309,36 @@ func (rs *RestoreService) ExecuteRestore(input ExecuteRestoreInput, allowedScope
 		if liveRoot.RegistrationRevision != preview.RegistrationRevision {
 			return fmt.Errorf("%w: config root registration_revision changed (%d != %d)", ErrRootDrift, liveRoot.RegistrationRevision, preview.RegistrationRevision)
 		}
+
+		recheckParent, pErr := rs.openRegisteredParentNoFollow(cfgRoot, preview.FileID, isRegularRoot)
+		if pErr != nil {
+			return pErr
+		}
+		recheckParentInfo, statErr := recheckParent.Stat()
+		_ = recheckParent.Close()
+		if statErr != nil || !os.SameFile(origParentInfo, recheckParentInfo) {
+			return fmt.Errorf("%w: target parent directory moved or changed before rename", ErrRootDrift)
+		}
+
+		recheckF, recheckInfo, err := openLeafRegularNoFollow(parentFD, leafName)
+		if err != nil {
+			return fmt.Errorf("%w: target disappeared or became symlink before rename: %v", ErrRootDrift, err)
+		}
+		recheckDev, recheckIno, ok1 := statDevIno(recheckInfo)
+		origDev, origIno, ok2 := statDevIno(info)
+		if !ok1 || !ok2 || recheckDev != origDev || recheckIno != origIno || statNlink(recheckInfo) != 1 || recheckInfo.Mode() != info.Mode() {
+			_ = recheckF.Close()
+			return fmt.Errorf("%w: target inode, mode, or link count changed before rename", ErrConflict)
+		}
+		_, recheckSHA, err := readBoundedRegularFD(recheckF, recheckInfo, preview.FileID)
+		_ = recheckF.Close()
+		if err != nil {
+			return err
+		}
+		if recheckSHA != preview.ExpectedCurrentSHA256 {
+			return fmt.Errorf("%w: target modified concurrently before rename (%s != %s)", ErrConflict, recheckSHA, preview.ExpectedCurrentSHA256)
+		}
+
 		if err := syscall.Renameat(parentFD, tmpName, parentFD, leafName); err != nil {
 			return fmt.Errorf("atomic rename: %w", err)
 		}

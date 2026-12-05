@@ -39,8 +39,7 @@ func discoverSpecDocsAt(rootFD int) ([]SpecDocSummary, bool) {
 		return nil, true
 	}
 	if len(names) > maxSpecDirEntries {
-		names = names[:maxSpecDirEntries]
-		incomplete = true
+		return nil, true
 	}
 	sort.Strings(names)
 
@@ -77,11 +76,9 @@ func discoverSpecDocsAt(rootFD int) ([]SpecDocSummary, bool) {
 				subNames, rerr := specsFile.Readdirnames(maxSpecDirEntries + 1)
 				if rerr != nil && !errors.Is(rerr, io.EOF) {
 					incomplete = true
+				} else if len(subNames) > maxSpecDirEntries {
+					incomplete = true
 				} else {
-					if len(subNames) > maxSpecDirEntries {
-						subNames = subNames[:maxSpecDirEntries]
-						incomplete = true
-					}
 					sort.Strings(subNames)
 					var subCount int
 					for _, sub := range subNames {
@@ -110,8 +107,8 @@ func discoverSpecDocsAt(rootFD int) ([]SpecDocSummary, bool) {
 							continue
 						}
 						if len(leafNames) > maxSpecDirEntries {
-							leafNames = leafNames[:maxSpecDirEntries]
 							incomplete = true
+							continue
 						}
 						sort.Strings(leafNames)
 						for _, leaf := range leafNames {
@@ -180,15 +177,9 @@ func readSpecDocSummaryAt(dirFD int, name, relPath string) (SpecDocSummary, bool
 	}
 	truncated := len(raw) > specDocPrefixBytes
 	if truncated {
+		nextByte := raw[specDocPrefixBytes]
 		raw = raw[:specDocPrefixBytes]
-		// Trim at most 3 trailing incomplete UTF-8 continuation bytes at the prefix boundary.
-		for trim := 0; trim < utf8.UTFMax-1 && len(raw) > 0 && !utf8.Valid(raw); trim++ {
-			r, _ := utf8.DecodeLastRune(raw)
-			if r != utf8.RuneError {
-				break
-			}
-			raw = raw[:len(raw)-1]
-		}
+		raw = trimSplitUTF8Tail(raw, nextByte)
 	}
 	if !utf8.Valid(raw) {
 		return SpecDocSummary{}, false
@@ -230,6 +221,47 @@ func readSpecDocSummaryAt(dirFD int, name, relPath string) (SpecDocSummary, bool
 		Title:      title,
 		StatusHint: statusHint,
 	}, true
+}
+
+func trimSplitUTF8Tail(prefix []byte, nextByte byte) []byte {
+	if nextByte&0xC0 != 0x80 || len(prefix) == 0 {
+		return prefix
+	}
+	maxTrim := utf8.UTFMax - 1
+	if len(prefix) < maxTrim {
+		maxTrim = len(prefix)
+	}
+	for trim := 1; trim <= maxTrim; trim++ {
+		lead := prefix[len(prefix)-trim]
+		if lead&0xC0 == 0x80 {
+			continue
+		}
+		var runeLen int
+		switch {
+		case lead >= 0xC2 && lead <= 0xDF:
+			runeLen = 2
+		case lead >= 0xE0 && lead <= 0xEF:
+			runeLen = 3
+		case lead >= 0xF0 && lead <= 0xF4:
+			runeLen = 4
+		default:
+			return prefix
+		}
+		if trim >= runeLen {
+			return prefix
+		}
+		var probe [utf8.UTFMax]byte
+		copy(probe[:], prefix[len(prefix)-trim:])
+		probe[trim] = nextByte
+		for i := trim + 1; i < runeLen; i++ {
+			probe[i] = 0x80
+		}
+		if utf8.Valid(probe[:runeLen]) && utf8.RuneCount(probe[:runeLen]) == 1 {
+			return prefix[:len(prefix)-trim]
+		}
+		return prefix
+	}
+	return prefix
 }
 
 func extractSpecStatusHint(line string) (string, bool) {

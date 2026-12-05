@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/agent-workbench/agent-workbench/internal/gitops"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
@@ -226,6 +227,105 @@ func TestSpecDocsDiscoveryBoundsSymlinksAndUTF8(t *testing.T) {
 	if len(symRes.Projects[0].SpecDocs) != 0 {
 		t.Fatalf("symlinked docs/ ancestor must be skipped, got %+v", symRes.Projects[0].SpecDocs)
 	}
+
+	// Over-cap docs/ (>256 entries) is skipped and marked incomplete.
+	cappedDocsRepo := filepath.Join(tmp, "capped-docs-repo")
+	initTestRepo(t, cappedDocsRepo)
+	if err := os.MkdirAll(filepath.Join(cappedDocsRepo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 260; i++ {
+		name := fmt.Sprintf("f-%03d-spec.md", i)
+		if err := os.WriteFile(filepath.Join(cappedDocsRepo, "docs", name), []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cappedProj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "capped-docs",
+		RepoPath:      cappedDocsRepo,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cappedRes, err := bSvc.Build(context.Background(), QueryOptions{ProjectID: cappedProj.ID, IncludeSpecDocs: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cappedRes.Projects[0].SpecDocsIncomplete || len(cappedRes.Projects[0].SpecDocs) != 0 {
+		t.Fatalf("expected over-cap docs/ to be skipped and marked incomplete, got %+v", cappedRes.Projects[0])
+	}
+
+	// Over-cap docs/specs/<sub>/ (>256 entries) is skipped and marked incomplete while sibling docs/clean-spec.md remains.
+	cappedSubRepo := filepath.Join(tmp, "capped-sub-repo")
+	initTestRepo(t, cappedSubRepo)
+	if err := os.MkdirAll(filepath.Join(cappedSubRepo, "docs", "specs", "overcap"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cappedSubRepo, "docs", "clean-spec.md"), []byte("# Clean\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 260; i++ {
+		name := fmt.Sprintf("item-%03d.md", i)
+		if err := os.WriteFile(filepath.Join(cappedSubRepo, "docs", "specs", "overcap", name), []byte("# Item\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cappedSubProj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "capped-sub",
+		RepoPath:      cappedSubRepo,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cappedSubRes, err := bSvc.Build(context.Background(), QueryOptions{ProjectID: cappedSubProj.ID, IncludeSpecDocs: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cappedSubRes.Projects[0].SpecDocsIncomplete || len(cappedSubRes.Projects[0].SpecDocs) != 1 || cappedSubRes.Projects[0].SpecDocs[0].RelPath != "docs/clean-spec.md" {
+		t.Fatalf("expected over-cap subdir skipped with incomplete=true and clean-spec kept, got %+v", cappedSubRes.Projects[0])
+	}
+
+	// Exact UTF-8 lookahead at 4096-byte boundary:
+	// - Valid 3-byte rune split across boundary is accepted.
+	// - Invalid 0xFF at byte 4095 is rejected.
+	// - Broken lead 0xE2 at byte 4095 followed by 'a' at byte 4096 is rejected.
+	utf8Repo := filepath.Join(tmp, "utf8-boundary-repo")
+	initTestRepo(t, utf8Repo)
+	if err := os.MkdirAll(filepath.Join(utf8Repo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validSplit := append([]byte("# Valid Split\n"+strings.Repeat("a", 4095-len("# Valid Split\n"))), 0xE2, 0x82, 0xAC)
+	if err := os.WriteFile(filepath.Join(utf8Repo, "docs", "valid-split-spec.md"), validSplit, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	invalidFF := append([]byte("# Invalid FF\n"+strings.Repeat("a", 4095-len("# Invalid FF\n"))), 0xFF, 'a')
+	if err := os.WriteFile(filepath.Join(utf8Repo, "docs", "invalid-ff-spec.md"), invalidFF, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	brokenLead := append([]byte("# Broken Lead\n"+strings.Repeat("a", 4095-len("# Broken Lead\n"))), 0xE2, 'a')
+	if err := os.WriteFile(filepath.Join(utf8Repo, "docs", "broken-lead-spec.md"), brokenLead, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	utf8Proj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "utf8-boundary",
+		RepoPath:      utf8Repo,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	utf8Res, err := bSvc.Build(context.Background(), QueryOptions{ProjectID: utf8Proj.ID, IncludeSpecDocs: true}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(utf8Res.Projects[0].SpecDocs) != 1 || utf8Res.Projects[0].SpecDocs[0].RelPath != "docs/valid-split-spec.md" {
+		t.Fatalf("expected only valid-split-spec.md to pass UTF-8 lookahead, got %+v", utf8Res.Projects[0].SpecDocs)
+	}
 }
 
 func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing.T) {
@@ -267,13 +367,25 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 		t.Fatal(err)
 	}
 
+	// Second project in work scope to verify one shared deadline across projects and scopes.
+	workRepo := filepath.Join(tmp, "work-repo")
+	initTestRepo(t, workRepo)
+	if _, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopeWork,
+		Name:          "work-git-demo",
+		RepoPath:      workRepo,
+		AllowedAgents: []string{"codex-cli"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// 1. Ordinary Build performs zero Git calls.
 	gitCalls := 0
 	bSvc.gitInspect = func(ctx context.Context, dir string, opts gitops.BoardGitOptions) (gitops.BoardGitResult, error) {
 		gitCalls++
 		return gitops.InspectBoardGit(ctx, dir, opts)
 	}
-	plain, err := bSvc.Build(context.Background(), QueryOptions{IncludeSpecDocs: true}, project.ScopePersonal)
+	plain, err := bSvc.Build(context.Background(), QueryOptions{IncludeSpecDocs: true}, project.ScopePersonal, project.ScopeWork)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,11 +393,29 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 		t.Fatalf("expected 0 git calls on ordinary Build, got calls=%d", gitCalls)
 	}
 
-	// 2. git=1 alone returns branch, sha, subject, dirty_count=3 (docs/, TODO.md, README.md), no drift.
-	gitOnly, err := bSvc.Build(context.Background(), QueryOptions{Git: true, IncludeSpecDocs: true}, project.ScopePersonal)
-	if err != nil {
-		t.Fatal(err)
+	captureDeadlines := func(opts QueryOptions) (Board, []time.Time) {
+		t.Helper()
+		var deadlines []time.Time
+		bSvc.gitInspect = func(ctx context.Context, dir string, gopts gitops.BoardGitOptions) (gitops.BoardGitResult, error) {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				t.Fatalf("expected deadline on gitInspect for opts=%+v", opts)
+			}
+			deadlines = append(deadlines, dl)
+			return gitops.InspectBoardGit(ctx, dir, gopts)
+		}
+		res, berr := bSvc.Build(context.Background(), opts, project.ScopePersonal, project.ScopeWork)
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		if len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) {
+			t.Fatalf("expected 2 calls sharing one exact deadline for opts=%+v, got %v", opts, deadlines)
+		}
+		return res, deadlines
 	}
+
+	// 2. git=1 alone returns branch, sha, subject, dirty_count=3, no drift, with shared deadline.
+	gitOnly, _ := captureDeadlines(QueryOptions{Git: true, IncludeSpecDocs: true})
 	gs := gitOnly.Projects[0].GitSummary
 	if gs == nil || gs.Status != "complete" || gs.HeadState != "branch" || gs.Branch != "main" || gs.HeadShortSHA == "" || gs.DirtyCount == nil || *gs.DirtyCount != 3 {
 		t.Fatalf("unexpected git=1 summary: %+v", gs)
@@ -294,29 +424,16 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 		t.Fatalf("expected empty drift_status when Drift=false, got %q", gitOnly.Projects[0].DriftStatus)
 	}
 
-	// 3. drift=1 alone returns drift without git_summary.
-	driftOnly, err := bSvc.Build(context.Background(), QueryOptions{Drift: true}, project.ScopePersonal)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 3. drift=1 alone returns drift without git_summary, with shared deadline.
+	driftOnly, _ := captureDeadlines(QueryOptions{Drift: true})
 	if driftOnly.Projects[0].DriftStatus != "complete" || driftOnly.Projects[0].GitSummary != nil {
 		t.Fatalf("unexpected drift=1 result: drift=%q summary=%+v", driftOnly.Projects[0].DriftStatus, driftOnly.Projects[0].GitSummary)
 	}
 
-	// 4. git=1 + drift=1 shares ONE Git inspection call per project and ONE context deadline.
-	gitCalls = 0
-	var hasDeadline bool
-	bSvc.gitInspect = func(ctx context.Context, dir string, opts gitops.BoardGitOptions) (gitops.BoardGitResult, error) {
-		gitCalls++
-		_, hasDeadline = ctx.Deadline()
-		return gitops.InspectBoardGit(ctx, dir, opts)
-	}
-	both, err := bSvc.Build(context.Background(), QueryOptions{Git: true, Drift: true}, project.ScopePersonal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gitCalls != 1 || !hasDeadline || both.Projects[0].GitSummary == nil || both.Projects[0].DriftStatus != "complete" {
-		t.Fatalf("expected 1 shared git call with deadline, got calls=%d deadline=%v", gitCalls, hasDeadline)
+	// 4. git=1 + drift=1 shares ONE Git inspection call per project and ONE context deadline across scopes.
+	both, _ := captureDeadlines(QueryOptions{Git: true, Drift: true})
+	if both.Projects[0].GitSummary == nil || both.Projects[0].DriftStatus != "complete" {
+		t.Fatalf("unexpected combined git+drift result: %+v", both.Projects[0])
 	}
 
 	// 5. Detached HEAD and unborn HEAD states.
@@ -367,7 +484,11 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 		}
 		done <- res.Projects[0]
 	}()
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for blocked git inspection to start")
+	}
 	if _, err := store.RebindProject(project.RebindProjectInput{
 		ID:               proj.ID,
 		NewRepoPath:      reboundRepo,
@@ -376,7 +497,12 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 		t.Fatal(err)
 	}
 	close(release)
-	pb := <-done
+	var pb ProjectBoard
+	select {
+	case pb = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Build to finish")
+	}
 	if pb.RepoWarning != "project_rebound" || len(pb.SpecDocs) != 0 || pb.GitSummary == nil || pb.GitSummary.Status != "incomplete" || pb.GitSummary.HeadState != "" {
 		t.Fatalf("expected rebound project to discard spec_docs and git_summary, got %+v", pb)
 	}

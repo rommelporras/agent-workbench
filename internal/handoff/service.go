@@ -351,7 +351,15 @@ func (s *Service) GetCheckpoint(id string, allowedScopes ...project.Scope) (Chec
 			if !exists || scopeDir == nil {
 				return nil
 			}
-			chks, err := readAllCheckpointsInScope(scopeDir, sc, "")
+			liveProjs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
+			if err != nil {
+				return err
+			}
+			liveByID := make(map[string]struct{}, len(liveProjs))
+			for _, p := range liveProjs {
+				liveByID[p.ID] = struct{}{}
+			}
+			chks, err := readAllCheckpointsInScope(scopeDir, sc, "", liveByID)
 			if err != nil {
 				return err
 			}
@@ -389,7 +397,20 @@ func (s *Service) ListCheckpoints(projectID string, allowedScopes ...project.Sco
 			if !exists || scopeDir == nil {
 				return nil
 			}
-			chks, err := readAllCheckpointsInScope(scopeDir, sc, projectID)
+			liveProjs, err := s.store.ListProjectsInScopeLocked(scopeDir, sc)
+			if err != nil {
+				return err
+			}
+			liveByID := make(map[string]struct{}, len(liveProjs))
+			for _, p := range liveProjs {
+				liveByID[p.ID] = struct{}{}
+			}
+			if projectID != "" {
+				if _, ok := liveByID[projectID]; !ok {
+					return nil
+				}
+			}
+			chks, err := readAllCheckpointsInScope(scopeDir, sc, projectID, liveByID)
 			if err != nil {
 				return err
 			}
@@ -521,15 +542,16 @@ func (s *Service) ListHandoffs(projectID string, allowedScopes ...project.Scope)
 			for _, p := range liveProjs {
 				liveByID[p.ID] = struct{}{}
 			}
-			hofs, err := readAllHandoffsInScope(scopeDir, sc, projectID)
+			if projectID != "" {
+				if _, ok := liveByID[projectID]; !ok {
+					return nil
+				}
+			}
+			hofs, err := readAllHandoffsInScope(scopeDir, sc, projectID, liveByID)
 			if err != nil {
 				return err
 			}
-			for _, h := range hofs {
-				if _, ok := liveByID[h.ProjectID]; ok {
-					out = append(out, h)
-				}
-			}
+			out = append(out, hofs...)
 			return nil
 		})
 		if err != nil {
@@ -546,11 +568,12 @@ func (s *Service) ListHandoffs(projectID string, allowedScopes ...project.Scope)
 }
 
 // ListCheckpointsInScopeLocked reads checkpoints in scopeDir for callers already holding the scope lock.
-func (s *Service) ListCheckpointsInScopeLocked(scopeDir *os.File, scope project.Scope, projectID string) ([]Checkpoint, error) {
+// When allowedProjectIDs is non-nil, only project directories present in that set are opened.
+func (s *Service) ListCheckpointsInScopeLocked(scopeDir *os.File, scope project.Scope, projectID string, allowedProjectIDs map[string]struct{}) ([]Checkpoint, error) {
 	if projectID != "" && !project.IsValidProjectID(projectID) {
 		return nil, fmt.Errorf("%w: invalid project_id %q", ErrInvalidInput, projectID)
 	}
-	chks, err := readAllCheckpointsInScope(scopeDir, scope, projectID)
+	chks, err := readAllCheckpointsInScope(scopeDir, scope, projectID, allowedProjectIDs)
 	if err != nil {
 		return nil, mapProjectErr(err)
 	}
@@ -558,11 +581,12 @@ func (s *Service) ListCheckpointsInScopeLocked(scopeDir *os.File, scope project.
 }
 
 // ListHandoffsInScopeLocked reads handoffs in scopeDir for callers already holding the scope lock.
-func (s *Service) ListHandoffsInScopeLocked(scopeDir *os.File, scope project.Scope, projectID string) ([]Handoff, error) {
+// When allowedProjectIDs is non-nil, only project directories present in that set are opened.
+func (s *Service) ListHandoffsInScopeLocked(scopeDir *os.File, scope project.Scope, projectID string, allowedProjectIDs map[string]struct{}) ([]Handoff, error) {
 	if projectID != "" && !project.IsValidProjectID(projectID) {
 		return nil, fmt.Errorf("%w: invalid project_id %q", ErrInvalidInput, projectID)
 	}
-	hofs, err := readAllHandoffsInScope(scopeDir, scope, projectID)
+	hofs, err := readAllHandoffsInScope(scopeDir, scope, projectID, allowedProjectIDs)
 	if err != nil {
 		return nil, mapProjectErr(err)
 	}
@@ -984,7 +1008,7 @@ func historicalTaskFloor(dir *os.File, proj project.Project, taskID string) (str
 	return floor, nil
 }
 
-func readAllCheckpointsInScope(scopeDir *os.File, scope project.Scope, filterProjectID string) ([]Checkpoint, error) {
+func readAllCheckpointsInScope(scopeDir *os.File, scope project.Scope, filterProjectID string, allowedProjectIDs map[string]struct{}) ([]Checkpoint, error) {
 	topDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), checkpointsDirName)
 	if err != nil || !exists {
 		return nil, err
@@ -997,6 +1021,11 @@ func readAllCheckpointsInScope(scopeDir *os.File, scope project.Scope, filterPro
 	}
 	var out []Checkpoint
 	for _, pName := range projNames {
+		if allowedProjectIDs != nil {
+			if _, ok := allowedProjectIDs[pName]; !ok {
+				continue
+			}
+		}
 		pDir, pExists, err := project.OpenDirAtReadOnly(int(topDir.Fd()), pName)
 		if err != nil || !pExists {
 			if err != nil {
@@ -1048,7 +1077,7 @@ func readAllCheckpointsInScope(scopeDir *os.File, scope project.Scope, filterPro
 	return out, nil
 }
 
-func readAllHandoffsInScope(scopeDir *os.File, scope project.Scope, filterProjectID string) ([]Handoff, error) {
+func readAllHandoffsInScope(scopeDir *os.File, scope project.Scope, filterProjectID string, allowedProjectIDs map[string]struct{}) ([]Handoff, error) {
 	topDir, exists, err := project.OpenDirAtReadOnly(int(scopeDir.Fd()), handoffsDirName)
 	if err != nil || !exists {
 		return nil, err
@@ -1061,6 +1090,11 @@ func readAllHandoffsInScope(scopeDir *os.File, scope project.Scope, filterProjec
 	}
 	var out []Handoff
 	for _, pName := range projNames {
+		if allowedProjectIDs != nil {
+			if _, ok := allowedProjectIDs[pName]; !ok {
+				continue
+			}
+		}
 		pDir, pExists, err := project.OpenDirAtReadOnly(int(topDir.Fd()), pName)
 		if err != nil || !pExists {
 			if err != nil {

@@ -934,9 +934,19 @@ func (s *Store) RemoveConfigRoot(id string) (RemoveConfigRootResult, error) {
 		updatedRoots = append(updatedRoots, cfgStore.ConfigRoots[:cfgIdx]...)
 		updatedRoots = append(updatedRoots, cfgStore.ConfigRoots[cfgIdx+1:]...)
 		cfgStore.ConfigRoots = updatedRoots
-		return s.writeJSONFn(regDir, configRootsFileName, cfgStore)
+		if err := s.writeJSONFn(regDir, configRootsFileName, cfgStore); err != nil {
+			if projectsChanged && !errors.Is(err, ErrDurabilityUncertain) {
+				return fmt.Errorf("%w: pruned %d project link(s) from %s, but removing config root %s failed (root remains registered; retry is safe): %w",
+					ErrPartialCompletion, len(res.PrunedProjectIDs), projectsFileName, id, err)
+			}
+			return err
+		}
+		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrPartialCompletion) {
+			return res, err
+		}
 		return RemoveConfigRootResult{}, err
 	}
 	return res, nil

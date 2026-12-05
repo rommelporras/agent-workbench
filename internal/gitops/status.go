@@ -81,7 +81,7 @@ func InspectBoardGit(ctx context.Context, dir string, opts BoardGitOptions) (Boa
 				} else {
 					res.Summary.HeadShortSHA = headOID
 				}
-				subjOut, _, logErr := r.run(ctx, "log", "-1", "--format=%s", "HEAD")
+				subjOut, _, logErr := r.run(ctx, "log", "-1", "--no-show-signature", "--format=%s", headOID, "--")
 				if logErr != nil {
 					headComplete = false
 				} else {

@@ -59,7 +59,10 @@ func TestRemovedProjectBlocksMutationsAndExcludesActiveHandoffs(t *testing.T) {
 		t.Fatalf("expected retained handoff file on disk: %v", err)
 	}
 
-	// Active listing excludes removed project's handoffs.
+	// Active listing excludes removed project's handoffs even if retained files are malformed.
+	if err := os.WriteFile(hofPath, []byte("{malformed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	list, err := svc.ListHandoffs("", project.ScopePersonal)
 	if err != nil {
 		t.Fatal(err)
@@ -91,5 +94,79 @@ func TestRemovedProjectBlocksMutationsAndExcludesActiveHandoffs(t *testing.T) {
 		TargetAgent: "agy-cli",
 	}, project.ScopePersonal); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on RecoverHandoff for removed project, got %v", err)
+	}
+}
+
+func TestMalformedRemovedProjectCheckpointDoesNotBreakLiveSibling(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := project.NewStore(filepath.Join(tmp, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removedRepo := initTestGitRepo(t, filepath.Join(tmp, "removed"))
+	liveRepo := initTestGitRepo(t, filepath.Join(tmp, "live"))
+	removedProj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "removed-proj",
+		RepoPath:      removedRepo,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveProj, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "live-proj",
+		RepoPath:      liveRepo,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	removedChk, err := svc.CreateCheckpoint(ctx, CreateCheckpointInput{
+		ProjectID: removedProj.ID,
+		TaskRef:   "REM-1",
+	}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveChk, err := svc.CreateCheckpoint(ctx, CreateCheckpointInput{
+		ProjectID: liveProj.ID,
+		TaskRef:   "LIVE-1",
+	}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.RemoveProject(removedProj.ID); err != nil {
+		t.Fatal(err)
+	}
+	removedChkPath := filepath.Join(store.StateDir(), string(project.ScopePersonal), "checkpoints", removedProj.ID, removedChk.TaskID, removedChk.ID+".json")
+	if err := os.WriteFile(removedChkPath, []byte("{malformed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := svc.GetCheckpoint(liveChk.ID, project.ScopePersonal); err != nil || got.ID != liveChk.ID {
+		t.Fatalf("GetCheckpoint for live sibling failed: %+v (%v)", got, err)
+	}
+	if _, err := svc.GetCheckpoint(removedChk.ID, project.ScopePersonal); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for removed project's checkpoint, got %v", err)
+	}
+	list, err := svc.ListCheckpoints("", project.ScopePersonal)
+	if err != nil || len(list) != 1 || list[0].ID != liveChk.ID {
+		t.Fatalf("ListCheckpoints should return only live project checkpoint, got %+v (%v)", list, err)
+	}
+	if _, err := svc.UpdateCheckpointNotes(UpdateNotesInput{
+		CheckpointID:          liveChk.ID,
+		ExpectedNotesRevision: 0,
+		AdvisoryNotes:         AdvisoryNotes{Objective: "still works"},
+	}, project.ScopePersonal); err != nil {
+		t.Fatalf("UpdateCheckpointNotes for live sibling failed: %v", err)
 	}
 }

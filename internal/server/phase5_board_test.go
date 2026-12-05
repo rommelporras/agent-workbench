@@ -64,13 +64,14 @@ func TestHTTPBoardGitSummaryMalformedRejectedAndRemovedHandoffsExcluded(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := hSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+	hof, err := hSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
 		ProjectID:          proj.ID,
 		TaskRef:            "SRV-1",
 		SourceCheckpointID: chk.ID,
 		SourceAgent:        "codex-cli",
 		TargetAgent:        "agy-cli",
-	}, project.ScopePersonal); err != nil {
+	}, project.ScopePersonal)
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -140,6 +141,9 @@ func TestHTTPBoardGitSummaryMalformedRejectedAndRemovedHandoffsExcluded(t *testi
 	// ?git=1 returns branch, short sha, subject, and dirty_count=0.
 	gitResp := doGET("/api/v1/board?git=1")
 	defer gitResp.Body.Close()
+	if gitResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/board?git=1 status = %d, want 200", gitResp.StatusCode)
+	}
 	var gitPayload struct {
 		Projects []struct {
 			GitSummary *struct {
@@ -159,12 +163,24 @@ func TestHTTPBoardGitSummaryMalformedRejectedAndRemovedHandoffsExcluded(t *testi
 		t.Fatalf("unexpected ?git=1 payload: %+v", gs)
 	}
 
-	// Remove project and confirm /api/v1/handoffs excludes its handoffs.
+	// Remove project and confirm /api/v1/handoffs and /api/v1/board return 200 and exclude it,
+	// even when retained checkpoint/handoff JSON files under the removed project are malformed.
 	if _, err := store.RemoveProject(proj.ID); err != nil {
+		t.Fatal(err)
+	}
+	hofDir := filepath.Join(store.StateDir(), string(project.ScopePersonal), "handoffs", proj.ID, hof.TaskID)
+	if err := os.WriteFile(filepath.Join(hofDir, hof.ID+".json"), []byte("{malformed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chkDir := filepath.Join(store.StateDir(), string(project.ScopePersonal), "checkpoints", proj.ID, hof.TaskID)
+	if err := os.WriteFile(filepath.Join(chkDir, chk.ID+".json"), []byte("{malformed"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	hofResp := doGET("/api/v1/handoffs")
 	defer hofResp.Body.Close()
+	if hofResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/handoffs status = %d, want 200", hofResp.StatusCode)
+	}
 	var hofPayload struct {
 		Handoffs []json.RawMessage `json:"handoffs"`
 	}
@@ -173,6 +189,11 @@ func TestHTTPBoardGitSummaryMalformedRejectedAndRemovedHandoffsExcluded(t *testi
 	}
 	if len(hofPayload.Handoffs) != 0 {
 		t.Fatalf("expected 0 handoffs after project removal, got %d", len(hofPayload.Handoffs))
+	}
+	boardAfterRemoveResp := doGET("/api/v1/board")
+	defer boardAfterRemoveResp.Body.Close()
+	if boardAfterRemoveResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/board after removal status = %d, want 200", boardAfterRemoveResp.StatusCode)
 	}
 }
 
