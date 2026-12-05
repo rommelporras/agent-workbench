@@ -482,7 +482,19 @@ export interface ProjectBoard {
   repo_accessible: boolean;
   repo_warning?: string;
   tracked_tasks: BoardTrackedTask[];
-  checklist_docs: BoardChecklistDoc[];
+  checklist_docs?: BoardChecklistDoc[];
+  spec_docs?: { rel_path: string; title: string; status_hint?: string }[];
+  spec_docs_incomplete?: boolean;
+  git_summary?: BoardGitSummary;
+}
+
+export interface BoardGitSummary {
+  head_state?: "branch" | "detached" | "unborn";
+  branch?: string;
+  head_short_sha?: string;
+  last_commit_subject?: string;
+  dirty_count?: number;
+  status: "complete" | "incomplete";
 }
 
 export interface BoardResponse {
@@ -492,10 +504,14 @@ export interface BoardResponse {
   projects: ProjectBoard[];
 }
 
-export async function fetchBoard(scope?: string, drift = false, signal?: AbortSignal): Promise<BoardResponse> {
+export async function fetchBoard({ drift, git, signal }: {
+  drift?: boolean;
+  git?: boolean;
+  signal?: AbortSignal;
+}): Promise<BoardResponse> {
   const params = new URLSearchParams();
-  if (scope) params.set("scope", scope);
   if (drift) params.set("drift", "1");
+  if (git) params.set("git", "1");
   const qs = params.size ? `?${params}` : "";
   const res = await fetch(`/api/v1/board${qs}`, {
     method: "GET",
@@ -503,7 +519,11 @@ export async function fetchBoard(scope?: string, drift = false, signal?: AbortSi
     cache: "no-store",
     signal,
   });
-  return readJSON<BoardResponse>(res, "Task board fetch");
+  const board = await readJSON<BoardResponse>(res, "Task board fetch");
+  if (!Array.isArray(board?.projects) || !Array.isArray(board.scopes) || !board.summary) {
+    throw new Error("The task board response is incomplete.");
+  }
+  return board;
 }
 
 export interface StatsSummary {

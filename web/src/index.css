@@ -80,6 +80,10 @@ nav [aria-current=page] { box-shadow: inset 3px 0 var(--focus-ring); }
 .metrics dt { color: var(--text-muted); font-size: .8rem; }
 .metrics dd { font: 600 1.5rem var(--font-mono); margin-top: .5rem; }
 .jump-link { color: var(--focus-ring); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.project-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: .75rem; }
+.project-card { min-width: 0; display: grid; align-content: start; gap: .6rem; padding: 1rem; border: 1px solid var(--border-subtle); border-radius: .75rem; background: var(--surface-card); }
+.diagnostics { border: 1px solid var(--border-subtle); border-radius: .75rem; padding: .75rem; }
+.diagnostics:not([open]) > summary { margin-bottom: 0; }
 dialog { margin: auto; max-width: min(34rem, 92vw); max-height: 80vh; width: 100%; padding: 1.5rem; border-radius: 1rem; border: 1px solid var(--border-strong); background: var(--surface-card); color: var(--text-primary); }
 dialog::backdrop { background: rgb(6 12 19 / .75); }
 dialog h2, summary { font-weight: 600; margin-bottom: .75rem; }

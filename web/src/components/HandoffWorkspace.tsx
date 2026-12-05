@@ -57,9 +57,11 @@ export function HandoffWorkspace({
   error,
   onRefresh,
   initialSelection,
+  initialProject,
 }: {
   scopeContext?: string;
   initialSelection: string;
+  initialProject: string;
   handoffs: HandoffSummary[];
   error: string | null;
   onRefresh: () => Promise<void>;
@@ -147,9 +149,11 @@ export function HandoffWorkspace({
       .then((records) => {
         if (!controller.signal.aborted && mountedRef.current && scopeContextRef.current === snapContext) {
           setProjects(records);
-          setProjectID((prev) =>
-            prev && records.some((item) => item.id === prev) ? prev : (records[0]?.id ?? ""),
-          );
+          setProjectID((prev) => {
+            const requestedProject = prev || initialProject;
+            if (records.some((item) => item.id === requestedProject)) return requestedProject;
+            return initialProject ? "" : records[0]?.id ?? "";
+          });
           setReadError("");
         }
       })
@@ -164,7 +168,7 @@ export function HandoffWorkspace({
         }
       });
     return () => controller.abort();
-  }, [scopeContext]);
+  }, [scopeContext, initialProject]);
 
   useEffect(() => {
     if (!projectID) {
@@ -913,6 +917,7 @@ export function HandoffWorkspace({
                               value={projectID}
                               onChange={(event) => handleProjectChange(event.target.value)}
                             >
+                              <option value="" disabled>Select a project</option>
                               {projects.map((item) => (
                                 <option key={item.id} value={item.id}>
                                   {item.name} · {item.scope}

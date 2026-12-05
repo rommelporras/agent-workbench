@@ -289,9 +289,11 @@ export default function App() {
               <h1 className="text-xl font-semibold tracking-tight">
                 {hasEnabledReads ? NAV_ITEMS.find(item => item.id === activeView)?.label : "Local Control Plane — Milestone 0"}
               </h1>
-              <p className="text-sm text-zinc-400 mt-0.5">
-                Foreground WSL2 baseline with browser-isolation &amp; single-port authority checks.
-              </p>
+              {!hasEnabledReads && (
+                <p className="text-sm text-zinc-400 mt-0.5">
+                  Foreground WSL2 baseline with browser-isolation &amp; single-port authority checks.
+                </p>
+              )}
             </div>
             <Button variant="secondary" onClick={() => void loadHealth()} disabled={loadingHealth}>
               <RefreshCw className={`h-4 w-4 ${loadingHealth ? "animate-spin" : ""}`} />
@@ -301,8 +303,16 @@ export default function App() {
 
           {activeView === "overview" && (
             <>
-              {hasEnabledReads && <OverviewSummary handoffs={handoffs} onHandoff={id => navigate("handoffs", "", "", "", id)} scopes={enabledScopes.length} onProject={id => navigate("board", id)} />}
-              <details open className="diagnostics">
+              {hasEnabledReads && (
+                <OverviewSummary
+                  handoffs={handoffs}
+                  onHandoff={id => navigate("handoffs", "", "", "", id)}
+                  scopes={enabledScopes.length}
+                  onProject={id => navigate("board", id)}
+                  onStartHandoff={id => navigate("handoffs", id)}
+                />
+              )}
+              <details open={!hasEnabledReads} className={hasEnabledReads ? "diagnostics" : undefined}>
                 <summary hidden={!hasEnabledReads}>Loopback diagnostics</summary>
               <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
                 {/* Live Backend Status */}
@@ -439,7 +449,17 @@ export default function App() {
           {hasEnabledReads && activeView === "search" && <SearchCard onHit={openHit} enabledScopes={enabledScopes} />}
           {hasEnabledReads && activeView === "board" && <TaskBoardCard key={JSON.stringify(jump)} initialProject={jump.project} initialQuery={jump.query} onConfigRoot={id => navigate("config", "", id)} />}
           {hasEnabledReads && activeView === "usage" && <UsageStatsCard scopes={enabledScopes} />}
-          {hasEnabledReads && activeView === "handoffs" && <HandoffWorkspace key={`${context}:${jump.handoff}`} scopeContext={context} initialSelection={jump.handoff} handoffs={handoffs} error={handoffsError} onRefresh={loadHealth} />}
+          {hasEnabledReads && activeView === "handoffs" && (
+            <HandoffWorkspace
+              key={`${jump.project}:${jump.handoff}`}
+              scopeContext={context}
+              initialProject={jump.project}
+              initialSelection={jump.handoff}
+              handoffs={handoffs}
+              error={handoffsError}
+              onRefresh={loadHealth}
+            />
+          )}
           {hasEnabledReads && activeView === "config" && <ConfigStudioCard key={jump.root} initialRoot={jump.root} />}
         </div>
       </main>

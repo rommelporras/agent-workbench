@@ -1,6 +1,6 @@
 # Phase 5 Specification — Product UX Refactor, Live Repo Visibility & Registry Cleanup
 
-> **Status:** Slices 5A and 5B are complete and signed off on `feature/phase-4-control-plane`. Next is Slice 5C (Overview + Task Board).
+> **Status:** Slices 5A–5C are complete on `feature/phase-4-control-plane`. Next is Slice 5D (Config Studio + Usage Stats).
 > **Scope:** Bounded Go + CLI additions (`agw project remove`, `agw config remove`, read-only `spec_docs` discovery, opt-in `board?git=1` summary) paired with a cohesive frontend UX overhaul (`Overview`, `Task Board`, resumable 3-step `HandoffWorkspace`, `Config Studio`, `Usage Stats`) and `docs/user-guide.md`.
 
 ---
@@ -142,6 +142,6 @@ Replace the confusing 2-tab form with a guided **"Switch Agent / Create Handoff"
 
 - **Slice 5A (Backend + CLI):** Complete & signed off (`2b37711`, `4713354`, `3e1014e`)
 - **Slice 5B (Handoff Wizard):** Complete and signed off. TypeScript, privacy checks, and all 29 compiled browser tests passed.
-- **Slice 5C (Overview + Task Board):** Pending (next)
-- **Slice 5D (Config Studio + Usage + Unified UI):** Pending
+- **Slice 5C (Overview + Task Board):** Complete. TypeScript, privacy checks, and all 31 compiled browser tests passed.
+- **Slice 5D (Config Studio + Usage + Unified UI):** Pending (next)
 - **Slice 5E (User Guide + Dogfooding + Final Sign-Off):** Pending

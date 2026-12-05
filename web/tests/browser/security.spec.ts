@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { findLowContrastText } from "./textContrast";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -821,11 +822,11 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       { tag: "BUTTON", textContains: "Light theme" },
       { tag: "BUTTON", textContains: "Command palette" },
       { tag: "BUTTON", textContains: "Refresh Status" },
-      { tag: "BUTTON", textContains: "m3-demo" },
+      { tag: "BUTTON", textContains: "Refresh Git status" },
+      { tag: "BUTTON", textContains: "Start Handoff" },
+      { tag: "BUTTON", textContains: "Open Board" },
       { tag: "BUTTON", textContains: "Handoff · PROJ-99" },
       { tag: "SUMMARY", textContains: "Loopback diagnostics" },
-      { tag: "INPUT", ariaLabel: "Smoke payload message" },
-      { tag: "BUTTON", textContains: "Run Smoke" },
     ];
     for (const target of focusTargets) {
       await page.keyboard.press("Tab");
@@ -1044,22 +1045,21 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     });
     page.on("pageerror", (err) => errors.push(`pageerror:${err.message}`));
 
-    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
-    const nav = page.locator('nav[aria-label="Primary"]');
-    const styleEvents: string[] = [];
-    await page.exposeFunction("recordStyleIssue", (issue: string) => styleEvents.push(issue));
-    await page.evaluate(() => {
-      const record = (window as unknown as { recordStyleIssue: (issue: string) => void }).recordStyleIssue;
-      document.addEventListener("securitypolicyviolation", event => record(event.effectiveDirective));
+    await page.addInitScript(() => {
+      const issues: string[] = [];
+      (window as unknown as { styleIssues: string[] }).styleIssues = issues;
+      document.addEventListener("securitypolicyviolation", event => issues.push(event.effectiveDirective));
       new MutationObserver(records => {
         for (const change of records) {
           if (change.type === "attributes" || [...change.addedNodes].some(node =>
             node instanceof Element && (node.matches("style,[style]") || node.querySelector("style,[style]")))) {
-            record("Inline style mutation");
+            issues.push("Inline style mutation");
           }
         }
       }).observe(document, { attributes: true, attributeFilter: ["style"], childList: true, subtree: true });
     });
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    const nav = page.locator('nav[aria-label="Primary"]');
 
     const views: Array<{ label: string; hash: string; marker: string }> = [
       { label: "Search", hash: "#search", marker: '[data-testid="search-card"]' },
@@ -1067,7 +1067,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       { label: "Usage Stats", hash: "#usage", marker: '[data-testid="usage-stats-card"]' },
       { label: "Handoffs & Checkpoints", hash: "#handoffs", marker: '[data-testid="safe-markdown-preview"]' },
       { label: "Config Studio", hash: "#config", marker: '[data-testid="config-studio-files"]' },
-      { label: "Overview", hash: "#overview", marker: '[data-testid="smoke-count"]' },
+      { label: "Overview", hash: "#overview", marker: '[data-testid="overview-projects"]' },
     ];
 
     for (const theme of ["dark", "light"]) {
@@ -1092,13 +1092,23 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
           await page.setViewportSize(vp);
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
           expect(overflow, `horizontal overflow in ${view.label} at ${vp.width}`).toBe(false);
+          if (view.hash === "#overview" || view.hash === "#board") {
+            const region = view.hash === "#overview" ? "overview-projects" : "task-board-card";
+            const refresh = page.getByRole("button", { name: "Refresh Git status" });
+            await expect(refresh).toBeEnabled();
+            await refresh.focus();
+            await page.keyboard.press("Tab");
+            await expect(page.locator(`[data-testid="${region}"] :focus-visible`)).toHaveCount(1);
+            const contrastFailures = await findLowContrastText(page, `[data-testid="${region}"] :is(button,p,h2,h3,h4,dt,dd)`);
+            expect(contrastFailures, `text contrast in ${view.label} (${theme}) at ${vp.width}`).toEqual([]);
+          }
         }
         await expect(page.locator("[style], style")).toHaveCount(0);
         await page.setViewportSize({ width: 1440, height: 900 });
       }
 
     }
-    expect(styleEvents).toEqual([]);
+    expect(await page.evaluate(() => (window as unknown as { styleIssues: string[] }).styleIssues)).toEqual([]);
     expect(errors).toEqual([]);
     await context.close();
   });
@@ -2424,6 +2434,142 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       task_ref: "CAPTURE-TASK-A",
       source_checkpoint_id: capturedID,
     })]);
+  });
+
+  test("Slice 5C: project cards preselect workflows and Git refresh stays explicit and scoped", async ({ page }) => {
+    const alternateRepo = path.join(tmpRoot, "overview-alternate-repo");
+    execFileSync("git", ["clone", "--quiet", path.join(tmpRoot, "repo"), alternateRepo], { env: m3Env });
+    const alternateProject = JSON.parse(execFileSync(
+      m3Bin,
+      ["project", "add", "--scope", "personal", "--name", "overview-alternate", "--path", alternateRepo, "--agent", "codex-cli", "--json"],
+      { env: m3Env, encoding: "utf8" },
+    )) as { id: string };
+    let gitRequests = 0;
+    let removeScopes = false;
+    let releaseGit!: () => void;
+    const pendingGit = new Promise<void>((resolve) => { releaseGit = resolve; });
+    await page.route("**/api/v1/health", async (route) => {
+      if (removeScopes) {
+        await route.fulfill({ json: { status: "ok", instance_id: "scope-lost", enabled_read_scopes: [], smoke_count: 0 } });
+      } else {
+        await route.continue();
+      }
+    });
+    await page.route("**/api/v1/board*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("git") === "1") {
+        gitRequests += 1;
+        if (gitRequests === 2) await pendingGit;
+      }
+      await route.continue();
+    });
+
+    try {
+      await page.goto(`http://localhost:${m3Port}/#overview`, { waitUntil: "networkidle" });
+      const card = page.getByRole("article").filter({ has: page.getByRole("heading", { name: "m3-demo" }) });
+      const refreshGit = page.getByRole("button", { name: "Refresh Git status" });
+      await expect(card.getByRole("progressbar", { name: "Checklist completion" })).toBeVisible();
+      await expect(card.getByText(/spec documents/)).toBeVisible();
+      await expect(page.getByRole("button", { name: "Run Smoke" })).toBeHidden();
+      expect(gitRequests).toBe(0);
+      await refreshGit.click();
+      await expect(card.getByText(/changed paths?/)).toBeVisible();
+      expect(gitRequests).toBe(1);
+
+      await page.getByRole("link", { name: "Handoffs & Checkpoints" }).click();
+      const wizard = page.getByTestId("handoff-wizard");
+      const handoffProject = wizard.getByRole("combobox", { name: /^Project/ });
+      await expect(handoffProject).not.toHaveValue("");
+      const defaultProjectID = await handoffProject.inputValue();
+      await page.getByRole("link", { name: "Overview" }).click();
+      const chosenCard = defaultProjectID === alternateProject.id
+        ? card
+        : page.getByRole("article").filter({ has: page.getByRole("heading", { name: "overview-alternate" }) });
+
+      await chosenCard.getByRole("button", { name: "Open Board" }).click();
+      const projectID = await page.getByLabel("Board project").inputValue();
+      expect(projectID).toMatch(/^proj_/);
+      expect(projectID).not.toBe(defaultProjectID);
+      await page.getByRole("link", { name: "Overview" }).click();
+      await chosenCard.getByRole("button", { name: "Start Handoff" }).click();
+      await expect(handoffProject).toHaveValue(projectID);
+      await page.getByRole("link", { name: "Overview" }).click();
+      await expect(card).toBeVisible();
+      expect(gitRequests).toBe(1);
+
+      await refreshGit.click();
+      await expect.poll(() => gitRequests).toBe(2);
+      removeScopes = true;
+      await page.getByRole("button", { name: "Refresh Status" }).click();
+      await expect(page.getByTestId("m0-unlock-hint")).toBeVisible();
+      releaseGit();
+      await expect(card).toHaveCount(0);
+    } finally {
+      releaseGit();
+    }
+  });
+
+  test("Slice 5C: starter depends on the unfiltered checklist response and metadata stays inert", async ({ page }) => {
+    let includeEmptyProject = true;
+    await page.route("**/api/v1/board*", async (route) => {
+      const checklist = {
+        rel_path: "TODO.md", status: "ok", open_count: 1, done_count: 0, total_count: 1, truncated: false,
+        items: [{ line: 2, done: false, text: "An open item" }],
+      };
+      const fixture = (id: string, name: string, overrides: Record<string, unknown>) => ({
+        project_id: "proj_abcdefabcdefabc" + id,
+        name,
+        scope: "personal",
+        default_classification: "personal",
+        allowed_agents: ["codex-cli"],
+        registration_revision: 1,
+        repo_accessible: true,
+        tracked_tasks: [],
+        checklist_docs: [checklist],
+        ...overrides,
+      });
+      await route.fulfill({ json: {
+        scopes: ["personal"],
+        summary: { project_count: 5, tracked_task_count: 0, checklist_open: 1, checklist_done: 0 },
+        projects: [
+        fixture("a", "Empty repo", {
+          checklist_docs: [],
+          spec_docs: [{ rel_path: "docs/spec.md", title: "<script>inert spec</script>", status_hint: "Draft" }],
+          spec_docs_incomplete: true,
+          git_summary: { status: "incomplete" },
+        }),
+        fixture("b", "Existing checklist", {}),
+        fixture("c", "Rebound repo", { repo_accessible: false, repo_warning: "project_rebound", checklist_docs: [] }),
+        fixture("d", "Missing checklist metadata", { checklist_docs: undefined }),
+        fixture("e", "Skipped checklist", {
+          checklist_docs: [{ ...checklist, status: "skipped", items: [], reason: "symlink" }],
+        }),
+      ].filter((item) => includeEmptyProject || item.name !== "Empty repo") } });
+    });
+    await page.goto(`http://localhost:${m3Port}/#board`);
+    const board = page.getByTestId("task-board-card");
+    const empty = board.getByTestId("board-project-proj_abcdefabcdefabca");
+    await expect(empty.getByRole("button", { name: "Copy TODO.md starter" })).toBeVisible();
+    await expect(empty.getByText("<script>inert spec</script>")).toBeVisible();
+    await expect(empty.getByText("Spec document discovery incomplete")).toBeVisible();
+    await expect(empty.getByText("Git scan incomplete")).toBeVisible();
+    await expect(empty.getByText(/changed paths?/)).toHaveCount(0);
+    await expect(board.getByText("Repository registration changed. Refresh the board.")).toBeVisible();
+    await expect(board.getByText("Checklist availability could not be verified.")).toBeVisible();
+    await expect(board.getByText("skipped: symlink")).toBeVisible();
+    await board.getByRole("button", { name: "Done", exact: true }).click();
+    const existing = board.getByTestId("board-project-proj_abcdefabcdefabcb");
+    await expect(existing.getByText("Some checklist items are hidden by the current filters.")).toBeVisible();
+    await expect(board.getByRole("button", { name: "Copy TODO.md starter" })).toHaveCount(1);
+    await expect(page.locator("[style], style")).toHaveCount(0);
+    const projectFilter = board.getByLabel("Board project");
+    await projectFilter.selectOption({ label: "Empty repo" });
+    includeEmptyProject = false;
+    await board.getByRole("button", { name: "Refresh Board" }).click();
+    await expect(board.getByText("Selected project unavailable.")).toBeVisible();
+    await board.getByRole("button", { name: "Show all projects" }).click();
+    await expect(projectFilter).toHaveValue("");
+    await expect(existing).toBeVisible();
   });
 
 });
