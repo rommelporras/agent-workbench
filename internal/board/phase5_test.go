@@ -393,7 +393,7 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 		t.Fatalf("expected 0 git calls on ordinary Build, got calls=%d", gitCalls)
 	}
 
-	captureDeadlines := func(opts QueryOptions) (Board, []time.Time) {
+	captureDeadlines := func(opts QueryOptions) Board {
 		t.Helper()
 		var deadlines []time.Time
 		bSvc.gitInspect = func(ctx context.Context, dir string, gopts gitops.BoardGitOptions) (gitops.BoardGitResult, error) {
@@ -404,18 +404,24 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 			deadlines = append(deadlines, dl)
 			return gitops.InspectBoardGit(ctx, dir, gopts)
 		}
+		startedAt := time.Now()
 		res, berr := bSvc.Build(context.Background(), opts, project.ScopePersonal, project.ScopeWork)
+		finishedAt := time.Now()
 		if berr != nil {
 			t.Fatal(berr)
 		}
 		if len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) {
 			t.Fatalf("expected 2 calls sharing one exact deadline for opts=%+v, got %v", opts, deadlines)
 		}
-		return res, deadlines
+		const gitBudget = 5 * time.Second
+		if deadlines[0].Before(startedAt.Add(gitBudget)) || deadlines[0].After(finishedAt.Add(gitBudget)) {
+			t.Fatalf("expected a five-second Git budget for opts=%+v, got %v from Build start", opts, deadlines[0].Sub(startedAt))
+		}
+		return res
 	}
 
 	// 2. git=1 alone returns branch, sha, subject, dirty_count=3, no drift, with shared deadline.
-	gitOnly, _ := captureDeadlines(QueryOptions{Git: true, IncludeSpecDocs: true})
+	gitOnly := captureDeadlines(QueryOptions{Git: true, IncludeSpecDocs: true})
 	gs := gitOnly.Projects[0].GitSummary
 	if gs == nil || gs.Status != "complete" || gs.HeadState != "branch" || gs.Branch != "main" || gs.HeadShortSHA == "" || gs.DirtyCount == nil || *gs.DirtyCount != 3 {
 		t.Fatalf("unexpected git=1 summary: %+v", gs)
@@ -425,13 +431,13 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 	}
 
 	// 3. drift=1 alone returns drift without git_summary, with shared deadline.
-	driftOnly, _ := captureDeadlines(QueryOptions{Drift: true})
+	driftOnly := captureDeadlines(QueryOptions{Drift: true})
 	if driftOnly.Projects[0].DriftStatus != "complete" || driftOnly.Projects[0].GitSummary != nil {
 		t.Fatalf("unexpected drift=1 result: drift=%q summary=%+v", driftOnly.Projects[0].DriftStatus, driftOnly.Projects[0].GitSummary)
 	}
 
 	// 4. git=1 + drift=1 shares ONE Git inspection call per project and ONE context deadline across scopes.
-	both, _ := captureDeadlines(QueryOptions{Git: true, Drift: true})
+	both := captureDeadlines(QueryOptions{Git: true, Drift: true})
 	if both.Projects[0].GitSummary == nil || both.Projects[0].DriftStatus != "complete" {
 		t.Fatalf("unexpected combined git+drift result: %+v", both.Projects[0])
 	}
@@ -466,7 +472,8 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 	reboundRepo := filepath.Join(tmp, "rebound")
 	initTestRepo(t, reboundRepo)
 	started := make(chan struct{})
-	release := make(chan struct{})
+	release := make(chan struct{}, 1)
+	defer close(release)
 	bSvc.gitInspect = func(ctx context.Context, dir string, opts gitops.BoardGitOptions) (gitops.BoardGitResult, error) {
 		close(started)
 		<-release
@@ -475,34 +482,48 @@ func TestBoardGitSummaryModesDeadlineConcurrentWriterAndRebindDiscard(t *testing
 			Summary: &gitops.BoardGitSummary{HeadState: "branch", Branch: "stale", DirtyCount: &dirty, Status: "complete"},
 		}, nil
 	}
-	done := make(chan ProjectBoard, 1)
+	type buildResult struct {
+		board Board
+		err   error
+	}
+	buildDone := make(chan buildResult, 1)
 	go func() {
-		res, berr := bSvc.Build(context.Background(), QueryOptions{ProjectID: proj.ID, Git: true, IncludeSpecDocs: true}, project.ScopePersonal)
-		if berr != nil {
-			t.Errorf("Build: %v", berr)
-			return
-		}
-		done <- res.Projects[0]
+		result, err := bSvc.Build(context.Background(), QueryOptions{ProjectID: proj.ID, Git: true, IncludeSpecDocs: true}, project.ScopePersonal)
+		buildDone <- buildResult{board: result, err: err}
 	}()
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for blocked git inspection to start")
 	}
-	if _, err := store.RebindProject(project.RebindProjectInput{
-		ID:               proj.ID,
-		NewRepoPath:      reboundRepo,
-		ExpectedRevision: proj.RegistrationRevision,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	close(release)
-	var pb ProjectBoard
+	writerDone := make(chan error, 1)
+	go func() {
+		_, err := store.RebindProject(project.RebindProjectInput{
+			ID:               proj.ID,
+			NewRepoPath:      reboundRepo,
+			ExpectedRevision: proj.RegistrationRevision,
+		})
+		writerDone <- err
+	}()
 	select {
-	case pb = <-done:
+	case err := <-writerDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rebind did not complete while Git inspection was blocked")
+	}
+	release <- struct{}{}
+	var finishedBuild buildResult
+	select {
+	case finishedBuild = <-buildDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for Build to finish")
 	}
+	if finishedBuild.err != nil || len(finishedBuild.board.Projects) != 1 {
+		t.Fatalf("expected one rebound project, got %+v (%v)", finishedBuild.board.Projects, finishedBuild.err)
+	}
+	pb := finishedBuild.board.Projects[0]
 	if pb.RepoWarning != "project_rebound" || len(pb.SpecDocs) != 0 || pb.GitSummary == nil || pb.GitSummary.Status != "incomplete" || pb.GitSummary.HeadState != "" {
 		t.Fatalf("expected rebound project to discard spec_docs and git_summary, got %+v", pb)
 	}

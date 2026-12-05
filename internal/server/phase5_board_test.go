@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/agent-workbench/agent-workbench/internal/board"
 	"github.com/agent-workbench/agent-workbench/internal/handoff"
 	"github.com/agent-workbench/agent-workbench/internal/project"
 	"github.com/agent-workbench/agent-workbench/internal/security"
@@ -23,6 +24,15 @@ func runGitCmd(t *testing.T, dir string, args ...string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
+}
+
+func servePhase5Read(handler http.Handler, auth security.Authority, path string) *http.Response {
+	req := httptest.NewRequest(http.MethodGet, auth.CanonicalOrigin+path, nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set(security.RequestHeader, security.RequestHeaderValue)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	return response.Result()
 }
 
 func TestHTTPBoardGitSummaryMalformedRejectedAndRemovedHandoffsExcluded(t *testing.T) {
@@ -86,22 +96,8 @@ func TestHTTPBoardGitSummaryMalformedRejectedAndRemovedHandoffsExcluded(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
 	doGET := func(path string) *http.Response {
-		req, rerr := http.NewRequest(http.MethodGet, ts.URL+path, nil)
-		if rerr != nil {
-			t.Fatal(rerr)
-		}
-		req.Host = "localhost:47821"
-		req.Header.Set("Sec-Fetch-Site", "same-origin")
-		req.Header.Set(security.RequestHeader, security.RequestHeaderValue)
-		resp, rerr := ts.Client().Do(req)
-		if rerr != nil {
-			t.Fatal(rerr)
-		}
-		return resp
+		return servePhase5Read(srv.Handler(), auth, path)
 	}
 
 	// Malformed git param returns 400.
@@ -163,8 +159,36 @@ func TestHTTPBoardGitSummaryMalformedRejectedAndRemovedHandoffsExcluded(t *testi
 		t.Fatalf("unexpected ?git=1 payload: %+v", gs)
 	}
 
-	// Remove project and confirm /api/v1/handoffs and /api/v1/board return 200 and exclude it,
-	// even when retained checkpoint/handoff JSON files under the removed project are malformed.
+	liveRepo := filepath.Join(tmp, "live-repo")
+	initBoardTestRepo(t, liveRepo)
+	liveProject, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "Live Project",
+		RepoPath:      liveRepo,
+		AllowedAgents: []string{"codex-cli", "agy-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveCheckpoint, err := hSvc.CreateCheckpoint(context.Background(), handoff.CreateCheckpointInput{
+		ProjectID: liveProject.ID,
+		TaskRef:   "LIVE-1",
+	}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveHandoff, err := hSvc.GenerateHandoffPreview(context.Background(), handoff.HandoffPreviewInput{
+		ProjectID:          liveProject.ID,
+		TaskRef:            liveCheckpoint.TaskRef,
+		SourceCheckpointID: liveCheckpoint.ID,
+		SourceAgent:        "codex-cli",
+		TargetAgent:        "agy-cli",
+	}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Retain malformed artifacts from the removed project while exercising live artifact readers.
 	if _, err := store.RemoveProject(proj.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -182,18 +206,30 @@ func TestHTTPBoardGitSummaryMalformedRejectedAndRemovedHandoffsExcluded(t *testi
 		t.Fatalf("GET /api/v1/handoffs status = %d, want 200", hofResp.StatusCode)
 	}
 	var hofPayload struct {
-		Handoffs []json.RawMessage `json:"handoffs"`
+		Handoffs []handoff.Handoff `json:"handoffs"`
 	}
 	if err := json.NewDecoder(hofResp.Body).Decode(&hofPayload); err != nil {
 		t.Fatal(err)
 	}
-	if len(hofPayload.Handoffs) != 0 {
-		t.Fatalf("expected 0 handoffs after project removal, got %d", len(hofPayload.Handoffs))
+	if len(hofPayload.Handoffs) != 1 || hofPayload.Handoffs[0].ID != liveHandoff.ID {
+		t.Fatalf("expected only the live project's handoff, got %+v", hofPayload.Handoffs)
 	}
 	boardAfterRemoveResp := doGET("/api/v1/board")
 	defer boardAfterRemoveResp.Body.Close()
 	if boardAfterRemoveResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/board after removal status = %d, want 200", boardAfterRemoveResp.StatusCode)
+	}
+	var remainingBoard board.Board
+	if err := json.NewDecoder(boardAfterRemoveResp.Body).Decode(&remainingBoard); err != nil {
+		t.Fatal(err)
+	}
+	if len(remainingBoard.Projects) != 1 || remainingBoard.Projects[0].ProjectID != liveProject.ID {
+		t.Fatalf("expected only the live project on the board, got %+v", remainingBoard.Projects)
+	}
+	liveTasks := remainingBoard.Projects[0].TrackedTasks
+	if len(liveTasks) != 1 || liveTasks[0].LatestCheckpoint == nil || liveTasks[0].LatestCheckpoint.ID != liveCheckpoint.ID ||
+		liveTasks[0].LatestHandoff == nil || liveTasks[0].LatestHandoff.ID != liveHandoff.ID {
+		t.Fatalf("expected the live project's checkpoint and handoff, got %+v", liveTasks)
 	}
 }
 
@@ -248,9 +284,6 @@ func TestHTTPBoardZeroGitSubprocessOnOrdinaryDeniedAndMalformed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
 	for _, tc := range []struct {
 		path   string
 		status int
@@ -259,17 +292,7 @@ func TestHTTPBoardZeroGitSubprocessOnOrdinaryDeniedAndMalformed(t *testing.T) {
 		{"/api/v1/board?git=2", http.StatusBadRequest},
 		{"/api/v1/board?scope=work&git=1", http.StatusForbidden},
 	} {
-		req, rerr := http.NewRequest(http.MethodGet, ts.URL+tc.path, nil)
-		if rerr != nil {
-			t.Fatal(rerr)
-		}
-		req.Host = "localhost:47821"
-		req.Header.Set("Sec-Fetch-Site", "same-origin")
-		req.Header.Set(security.RequestHeader, security.RequestHeaderValue)
-		resp, rerr := ts.Client().Do(req)
-		if rerr != nil {
-			t.Fatal(rerr)
-		}
+		resp := servePhase5Read(srv.Handler(), auth, tc.path)
 		_ = resp.Body.Close()
 		if resp.StatusCode != tc.status {
 			t.Fatalf("%s: got %d, want %d", tc.path, resp.StatusCode, tc.status)

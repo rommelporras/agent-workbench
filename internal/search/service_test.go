@@ -481,6 +481,63 @@ func TestSearch_WarmAndColdCacheRejectInsecureCheckpointMode(t *testing.T) {
 	}
 }
 
+func TestSearch_IgnoresRetainedCheckpointForRemovedProject(t *testing.T) {
+	store, handoffs, searchService, stateDir, removedProject, _ := setupSearchFixture(t)
+	ctx := context.Background()
+	checkpoints, err := handoffs.ListCheckpoints(removedProject.ID, project.ScopePersonal)
+	if err != nil || len(checkpoints) != 1 {
+		t.Fatalf("expected one checkpoint for the project to remove, got %d (%v)", len(checkpoints), err)
+	}
+	archivedCheckpoint := checkpoints[0]
+	liveRepo := filepath.Join(t.TempDir(), "live-repo")
+	initTestRepo(t, liveRepo)
+	liveProject, err := store.AddProject(project.AddProjectInput{
+		Scope:         project.ScopePersonal,
+		Name:          "Live Project",
+		RepoPath:      liveRepo,
+		AllowedAgents: []string{"codex-cli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveCheckpoint, err := handoffs.CreateCheckpoint(ctx, handoff.CreateCheckpointInput{
+		ProjectID: liveProject.ID,
+		TaskRef:   "LIVE-RECORD",
+	}, project.ScopePersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := searchService.Search(ctx, QueryOptions{Query: liveCheckpoint.TaskRef}, project.ScopePersonal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoveProject(removedProject.ID); err != nil {
+		t.Fatal(err)
+	}
+	archivedPath := filepath.Join(stateDir, string(project.ScopePersonal), "checkpoints", removedProject.ID, archivedCheckpoint.TaskID, archivedCheckpoint.ID+".json")
+	if err := os.Chmod(archivedPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name       string
+		isReadOnly bool
+		isRebuild  bool
+	}{
+		{name: "read-only stale cache", isReadOnly: true},
+		{name: "rebuild", isRebuild: true},
+		{name: "read-only warm cache", isReadOnly: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resp, err := searchService.Search(ctx, QueryOptions{
+				Query: liveCheckpoint.TaskRef, Kind: KindTask, ReadOnly: test.isReadOnly, Rebuild: test.isRebuild,
+			}, project.ScopePersonal)
+			if err != nil || len(resp.Hits) != 1 || resp.Hits[0].ID != liveCheckpoint.TaskID {
+				t.Fatalf("expected only the live task, got %+v (%v)", resp.Hits, err)
+			}
+		})
+	}
+}
+
 func TestSearch_DiscardsMixedScopeCorruptCache(t *testing.T) {
 	_, _, svc, stateDir, _, wProj := setupSearchFixture(t)
 	ctx := context.Background()

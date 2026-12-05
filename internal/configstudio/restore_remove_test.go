@@ -122,16 +122,19 @@ func TestExecuteRestoreDetectsConcurrentEditWhileWaitingForScopeLock(t *testing.
 		t.Fatal(err)
 	}
 
+	scopeReadLockRequested := make(chan struct{})
 	writerDone := make(chan error, 1)
 	rs.beforeRenameHook = func() error {
 		locked := make(chan struct{})
 		go func() {
 			writerDone <- store.WithScopeWriteLock(project.ScopePersonal, func(_ *os.File) error {
 				close(locked)
-				// Hold the scope write lock briefly so ExecuteRestore blocks on WithScopeReadLock,
-				// then edit the target file before releasing.
-				time.Sleep(40 * time.Millisecond)
-				return os.WriteFile(targetFile, []byte("concurrent-edit\n"), 0o600)
+				select {
+				case <-scopeReadLockRequested:
+					return os.WriteFile(targetFile, []byte("concurrent-edit\n"), 0o600)
+				case <-time.After(5 * time.Second):
+					return errors.New("restore did not reach the final scope read lock")
+				}
 			})
 		}()
 		select {
@@ -140,6 +143,10 @@ func TestExecuteRestoreDetectsConcurrentEditWhileWaitingForScopeLock(t *testing.
 		case <-time.After(5 * time.Second):
 			return errors.New("timed out waiting for scope write lock")
 		}
+	}
+	rs.lockScopeForRename = func(scope project.Scope, rename func(*os.File, bool) error) error {
+		close(scopeReadLockRequested)
+		return store.WithScopeReadLock(scope, rename)
 	}
 
 	res, err := rs.ExecuteRestore(ExecuteRestoreInput{

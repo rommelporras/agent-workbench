@@ -20,12 +20,13 @@ import (
 
 // RestoreService implements Milestone 7 single-file conservative restore preview and CLI execution.
 type RestoreService struct {
-	store            *project.Store
-	cs               *Service
-	snaps            SnapshotStore
-	nowFn            func() time.Time
-	beforeRenameHook func() error
-	afterRenameHook  func() error
+	store              *project.Store
+	cs                 *Service
+	snaps              SnapshotStore
+	nowFn              func() time.Time
+	lockScopeForRename func(project.Scope, func(*os.File, bool) error) error
+	beforeRenameHook   func() error
+	afterRenameHook    func() error
 }
 
 // NewRestoreService constructs a RestoreService backed by store, configstudio cs, and SnapshotStore snaps.
@@ -34,10 +35,11 @@ func NewRestoreService(store *project.Store, cs *Service, snaps SnapshotStore) (
 		return nil, fmt.Errorf("%w: store, configstudio service, and snapshot store are required", ErrInvalidInput)
 	}
 	return &RestoreService{
-		store: store,
-		cs:    cs,
-		snaps: snaps,
-		nowFn: func() time.Time { return time.Now().UTC() },
+		store:              store,
+		cs:                 cs,
+		snaps:              snaps,
+		nowFn:              func() time.Time { return time.Now().UTC() },
+		lockScopeForRename: store.WithScopeReadLock,
 	}, nil
 }
 
@@ -298,7 +300,7 @@ func (rs *RestoreService) ExecuteRestore(input ExecuteRestoreInput, allowedScope
 
 	// Recheck live root registration, target parent/inode/hash, and execute final atomic
 	// rename under scope read lock (canonical lock order: restores/.exec.lock -> <scope>/.lock).
-	renameErr := rs.store.WithScopeReadLock(preview.Scope, func(scopeDir *os.File, exists bool) error {
+	renameErr := rs.lockScopeForRename(preview.Scope, func(scopeDir *os.File, exists bool) error {
 		if !exists || scopeDir == nil {
 			return fmt.Errorf("%w: config root %s", ErrNotFound, preview.RootID)
 		}

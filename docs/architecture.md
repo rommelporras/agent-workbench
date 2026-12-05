@@ -202,6 +202,7 @@ Listener bind (`127.0.0.1:<port>`), exact `Host` (`localhost:<port>`), and canon
 
 ### 5.3 CLI-Only Registration, Removal & Resource-ID API
 - Project and configuration-root registration and removal are **CLI-only** (`agw project add/rebind/remove`, `agw config add/remove`). The HTTP API exposes **no** registration `POST` or removal `DELETE` endpoints; registry removal keeps historical handoffs, checkpoints, exports, and snapshots on disk while excluding removed registrations from active views.
+- The search cache digest only reads task and checkpoint state for registered projects. Retained artifacts from removed projects stay outside search reads and cache validation.
 - HTTP endpoints **never** accept raw filesystem paths; clients pass registered `project_id` / `root_id` and validated relative `file_id` values resolved server-side.
 
 ### 5.4 Fail-Closed Path Confinement
