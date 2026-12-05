@@ -1,6 +1,6 @@
 # Phase 5 Specification — Product UX Refactor, Live Repo Visibility & Registry Cleanup
 
-> **Status:** Revised after Codex `$spec-plan-critic` review (baseline `60f5fc2`) — Ready for approval and Slice 5A implementation.
+> **Status:** Slice 5A (Backend + CLI) complete and signed off at `3e1014e` on `codex/phase-4-control-plane` — Next: Slice 5B (Resumable 3-Step Handoff Wizard).
 > **Scope:** Bounded Go + CLI additions (`agw project remove`, `agw config remove`, read-only `spec_docs` discovery, opt-in `board?git=1` summary) paired with a cohesive frontend UX overhaul (`Overview`, `Task Board`, resumable 3-step `HandoffWorkspace`, `Config Studio`, `Usage Stats`) and `docs/user-guide.md`.
 
 ---
@@ -135,3 +135,13 @@ Replace the confusing 2-tab form with a guided **"Switch Agent / Create Handoff"
 - **Tier 1:** Config removal prunes `Project.ConfigRootIDs` durably before deleting the root and enforces a retry `regDir.Sync()` durability barrier; retained history stays on disk and inactive (including `/api/v1/handoffs`) while all mutation commit points require live registered IDs (`RestoreService` preserving `.exec.lock` -> `<scope>/.lock`); `board.Service.Build` discards `spec_docs` and `git_summary` on registration mismatch.
 - **Tier 2:** Bounded `spec_docs` enumeration (`256` entries / `16` child dirs / `20` docs / `4,096+1` bytes / UTF-8 boundary, `spec_docs_incomplete`) for HTTP/CLI board only; single 5s deadline whenever `git=1`, `drift=1`, or both are enabled, out-of-lock Git inspection + read-lock recheck, optional `head_state` when incomplete, and zero-Git proof on ordinary/denied/malformed board requests; resumable wizard pinning checkpoint ID and reconciling ambiguous/redaction failures; unfiltered `TODO.md` starter gate; TDD test-first ordering + per-slice browser/doc gates in `5A–5D`.
 - **Tier 3–4:** Kept additions in `internal/board/spec_docs.go`, `internal/gitops`, and existing UI primitives; gated `TODO.md` starter on all 4 checklist paths absent; accepted `> **Status:**` syntax; Overview Git summary triggered only on explicit user action.
+
+---
+
+## 6. Slice Progress
+
+- **Slice 5A (Backend + CLI):** Complete & signed off (`2b37711`, `4713354`, `3e1014e`)
+- **Slice 5B (Handoff Wizard):** Pending (next)
+- **Slice 5C (Overview + Task Board):** Pending
+- **Slice 5D (Config Studio + Usage + Unified UI):** Pending
+- **Slice 5E (User Guide + Dogfooding + Final Sign-Off):** Pending
