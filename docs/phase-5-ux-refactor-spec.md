@@ -1,6 +1,6 @@
 # Phase 5 Specification — Product UX Refactor, Live Repo Visibility & Registry Cleanup
 
-> **Status:** Slice 5A (Backend + CLI) complete and signed off at `3e1014e` on `codex/phase-4-control-plane` — Next: Slice 5B (Resumable 3-Step Handoff Wizard).
+> **Status:** Slice 5A (Backend + CLI) complete and signed off at `3e1014e` on `feature/phase-4-control-plane`. Next is Slice 5B (Resumable 3-Step Handoff Wizard).
 > **Scope:** Bounded Go + CLI additions (`agw project remove`, `agw config remove`, read-only `spec_docs` discovery, opt-in `board?git=1` summary) paired with a cohesive frontend UX overhaul (`Overview`, `Task Board`, resumable 3-step `HandoffWorkspace`, `Config Studio`, `Usage Stats`) and `docs/user-guide.md`.
 
 ---
