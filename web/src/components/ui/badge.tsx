@@ -4,9 +4,9 @@ import { cn } from "../../lib/utils";
 type Variant = "default" | "secondary" | "outline" | "success";
 
 const variantClasses: Record<Variant, string> = {
-  default: "bg-zinc-100 text-zinc-900 border-transparent",
-  secondary: "bg-zinc-800 text-zinc-200 border-zinc-700",
-  outline: "text-zinc-300 border-zinc-700 bg-transparent",
+  default: "bg-[var(--text-primary)] text-[color:var(--surface-canvas)] border-transparent",
+  secondary: "bg-[var(--surface-elevated)] text-[color:var(--text-secondary)] border-[var(--border-subtle)]",
+  outline: "text-[color:var(--text-secondary)] border-[var(--border-subtle)] bg-transparent",
   success: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
 };
 

@@ -139,20 +139,70 @@ async function readJSON<T>(res: Response, label: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function fetchProjects(): Promise<ProjectSummary[]> {
+export async function fetchProjects(): Promise<ProjectDetail[]> {
   const res = await fetch("/api/v1/projects", { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" });
-  const data = await readJSON<{ projects?: ProjectSummary[] }>(res, "Projects fetch");
+  const data = await readJSON<{ projects?: ProjectDetail[] }>(res, "Projects fetch");
   return data.projects ?? [];
 }
 
-export async function fetchProjectCheckpoints(projectID: string): Promise<CheckpointSummary[]> {
-  const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
-    method: "GET",
-    headers: { "X-AGW-Request": "1" },
-    cache: "no-store",
+export interface ProjectDetail extends ProjectSummary {
+  scope: string;
+  repo_path: string;
+  git_common_dir: string;
+  default_classification: string;
+  policy_revision: number;
+  registration_revision: number;
+  allowed_agents: string[];
+  config_root_ids: string[] | null;
+}
+
+export async function fetchProjectDetail(projectID: string, signal?: AbortSignal) {
+  const response = await fetch(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
+    headers: { "X-AGW-Request": "1" }, cache: "no-store", signal,
   });
-  const data = await readJSON<{ checkpoints?: CheckpointSummary[] }>(res, "Checkpoints fetch");
-  return data.checkpoints ?? [];
+  return readJSON<{ project: ProjectDetail; checkpoints: CheckpointSummary[] }>(response, "Project detail");
+}
+
+export async function fetchProjectCheckpoints(projectID: string) {
+  return (await fetchProjectDetail(projectID)).checkpoints ?? [];
+}
+
+export interface HandoffInput {
+  project_id: string;
+  task_ref: string;
+  source_agent: string;
+  target_agent: string;
+  mode?: string;
+  classification?: string;
+}
+
+export interface RedactionReport {
+  id: string;
+  handoff_id: string;
+  scan_outcome: string;
+  blocked_by_policy: boolean;
+  block_reasons: string[] | null;
+  findings: { rule_id: string; severity: string; location: string; redacted_preview: string }[] | null;
+}
+
+async function postWorkflow<T>(path: string, payload: object) {
+  const response = await fetch(`/api/v1/${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-AGW-Request": "1" },
+    body: JSON.stringify(payload), cache: "no-store",
+  });
+  return readJSON<T>(response, path);
+}
+
+export function createCheckpoint(projectID: string, taskRef: string) {
+  return postWorkflow<{ checkpoint: CheckpointSummary }>("checkpoints", { project_id: projectID, task_ref: taskRef });
+}
+
+export function previewHandoff(input: HandoffInput & { source_checkpoint_id?: string }) {
+  return postWorkflow<{ handoff: HandoffSummary; redaction_report: RedactionReport }>("handoffs/preview", input);
+}
+
+export function recoverHandoff(input: HandoffInput) {
+  return postWorkflow<{ handoff: HandoffSummary }>("handoffs/recover", input);
 }
 
 export async function updateCheckpointNotes(

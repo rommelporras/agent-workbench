@@ -1,3 +1,6 @@
+import { PanelTabs } from "./ui/PanelTabs";
+import { DiffViewer } from "./DiffViewer";
+import { CopyCommandButton } from "./ui/CopyCommandButton";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SlidersHorizontal } from "lucide-react";
 import { Badge } from "./ui/badge";
@@ -18,7 +21,8 @@ import {
   type RestorePreview,
 } from "../lib/api";
 
-export function ConfigStudioCard() {
+export function ConfigStudioCard({ initialRoot }: { initialRoot: string }) {
+  const [panel, setPanel] = useState("File content");
   const [roots, setRoots] = useState<ConfigRootSummary[]>([]);
   const [selectedRootID, setSelectedRootID] = useState<string>("");
   const [inspection, setInspection] = useState<ConfigRootInspection | null>(null);
@@ -43,9 +47,10 @@ export function ConfigStudioCard() {
       const list = await fetchConfigRoots();
       if (seq !== rootSeqRef.current) return;
       setRoots(list);
-      setError(null);
+      const linkedRoot = initialRoot && list.find(root => root.id === initialRoot);
+      setError(initialRoot && !linkedRoot ? "The linked config root is unavailable." : null);
       if (list.length > 0) {
-        const firstID = list[0].id;
+        const firstID = linkedRoot ? linkedRoot.id : list[0].id;
         setSelectedRootID(firstID);
         const [insp, snaps] = await Promise.all([
           fetchConfigRootFiles(firstID),
@@ -62,7 +67,7 @@ export function ConfigStudioCard() {
       setSnapshots([]);
       setError(err instanceof Error ? err.message : "Failed to load config roots");
     }
-  }, []);
+  }, [initialRoot]);
 
   useEffect(() => {
     void loadRoots();
@@ -121,6 +126,7 @@ export function ConfigStudioCard() {
     if (!selectedRootID) return;
     const rSeq = rootSeqRef.current;
     const fSeq = ++fileSeqRef.current;
+    setPanel("File content");
     setSelectedFileID(fileID);
     setFileContent(null);
     setFileDiff(null);
@@ -194,7 +200,7 @@ export function ConfigStudioCard() {
             No config roots registered for enabled scopes yet. Register via `agw config add`.
           </div>
         ) : (
-          <>
+          <div className="studio-grid"><div className="space-y-3 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor="config-root-select" className="text-xs text-zinc-400">
                 Config Root
@@ -272,27 +278,21 @@ export function ConfigStudioCard() {
               </div>
             )}
 
+            </div><div className="space-y-4 min-w-0">
             {selectedFileID && fileContent !== null && (
               <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
                 <div className="text-xs font-mono text-emerald-300">{selectedFileID}</div>
-                <pre
+                <PanelTabs label="File views" panelID="config-panel" choices={["File content", "Unified diff", "Restore preview"]}
+                  selected={panel} onSelect={setPanel} disabled={fileDiff?.ownership.write_policy === "eligible_for_restore" && fileDiff.fs_type === "ext4" ? undefined : "Restore preview"} />
+                <div id="config-panel" role="tabpanel" aria-labelledby={`config-panel-tab-${["File content","Unified diff","Restore preview"].indexOf(panel)}`}>
+                <pre hidden={panel !== "File content"}
                   data-testid="config-file-content"
                   className="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300"
                 >
                   <code>{fileContent}</code>
                 </pre>
-                {fileDiff && fileDiff.has_diff && (
-                  <pre
-                    data-testid="config-file-diff"
-                    className="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-amber-300"
-                  >
-                    <code>{fileDiff.diff}</code>
-                  </pre>
-                )}
-                {fileDiff && !fileDiff.has_diff && fileDiff.note && (
-                  <div className="text-[11px] text-zinc-400">{fileDiff.note}</div>
-                )}
-                {fileDiff && fileDiff.ownership.write_policy === "eligible_for_restore" && fileDiff.fs_type === "ext4" && (
+                {panel === "Unified diff" && (fileDiff?.has_diff ? <DiffViewer diff={fileDiff.diff} /> : <p>{fileDiff?.note || "No changes."}</p>)}
+                {panel === "Restore preview" && fileDiff?.ownership.write_policy === "eligible_for_restore" && fileDiff.fs_type === "ext4" && (
                   <div className="space-y-2 border-t border-zinc-800 pt-2" data-testid="config-restore-preview-panel">
                     <div className="text-xs font-medium text-zinc-200">Restore Preview (CLI Execution Only)</div>
                     <form onSubmit={(e) => void handleCreateRestorePreview(e)} className="flex flex-wrap items-center gap-2">
@@ -300,7 +300,7 @@ export function ConfigStudioCard() {
                         Restore source store
                       </label>
                       <select
-                        id="restore-source-select"
+                        id="restore-source-select" disabled={creatingRestorePreview}
                         value={restoreSourceStore}
                         onChange={(e) => {
                           setRestoreSourceStore(e.target.value);
@@ -317,9 +317,9 @@ export function ConfigStudioCard() {
                             Snapshot ID
                           </label>
                           <select
-                            id="restore-snapshot-select"
+                            id="restore-snapshot-select" disabled={creatingRestorePreview}
                             value={restoreSnapshotID}
-                            onChange={(e) => setRestoreSnapshotID(e.target.value)}
+                            onChange={(e) => { setRestoreSnapshotID(e.target.value); setRestorePreview(null); }}
                             className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                           >
                             {snapshots.length === 0 ? (
@@ -339,10 +339,10 @@ export function ConfigStudioCard() {
                             Commit SHA
                           </label>
                           <input
-                            id="restore-commit-input"
+                            id="restore-commit-input" disabled={creatingRestorePreview}
                             type="text"
                             value={restoreCommitSHA}
-                            onChange={(e) => setRestoreCommitSHA(e.target.value)}
+                            onChange={(e) => { setRestoreCommitSHA(e.target.value); setRestorePreview(null); }}
                             placeholder="HEAD"
                             className="w-32 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                           />
@@ -373,18 +373,14 @@ export function ConfigStudioCard() {
                         <div className="font-mono text-zinc-400 break-all">
                           current: {restorePreview.expected_current_sha256} · replacement: {restorePreview.replacement_sha256} · expires: {restorePreview.expires_at}
                         </div>
-                        <div className="text-zinc-400 break-all">
-                          CLI: <code>agw config restore --execute --preview-id {restorePreview.preview_id} --confirm-agent-stopped</code>
-                        </div>
-                        {restorePreview.has_diff && (
-                          <pre className="overflow-x-auto rounded border border-zinc-800 p-2 font-mono text-[11px] text-amber-300">
-                            <code>{restorePreview.diff}</code>
-                          </pre>
-                        )}
+                        {/^rst_[a-f0-9]{16}$/.test(restorePreview.preview_id) &&
+                          <CopyCommandButton command={`agw config restore --execute --preview-id ${restorePreview.preview_id} --confirm-agent-stopped`} />}
+                        {restorePreview.has_diff && <DiffViewer diff={restorePreview.diff} />}
                       </div>
                     )}
                   </div>
                 )}
+                </div>
               </div>
             )}
 
@@ -454,7 +450,7 @@ export function ConfigStudioCard() {
                 </div>
               )}
             </div>
-          </>
+          </div></div>
         )}
       </CardContent>
     </Card>

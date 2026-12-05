@@ -24,6 +24,10 @@ make build
 
 Private scope HTTP reads remain **disabled by default** (`--enable-personal-reads` / `--enable-work-reads` are explicit opt-in flags acknowledging loopback caller disclosure). High-impact registration, final handoff export (`agw handoff export`), and single-file config restore (`agw config restore`) execute via CLI by default.
 
+## Browser workspace
+
+The dark-first workspace includes a persistent light theme. In opt-in mode, use Ctrl+K or Cmd+K to find views and scoped records. The board shows project details and optional Git drift. Usage charts summarize local token counts. Handoffs & Checkpoints supports capture, preview, recovery, and revision-checked notes. Config Studio shows file content, diffs, snapshots, and restore previews. Export approval and restore execution use the CLI.
+
 ## CLI Commands
 
 | Command | Purpose |
@@ -66,4 +70,5 @@ make test-browser # Real-browser Playwright security & accessibility suite (comp
 - [Phase 2C Offline Usage & Quota Analytics Spec](docs/phase-2c-analytics-spec.md)
 - [Phase 2D Read-Only Local MCP Spec](docs/phase-2d-mcp-spec.md)
 - [Phase 3 Search & GC Spec](docs/phase-3-spec.md)
+- [Phase 4 UI and Workflow Specification](docs/phase-4-ui-ux-spec.md)
 - [Setup & Opt-In Boot Guide](docs/setup.md)

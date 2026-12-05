@@ -106,7 +106,7 @@ function LinesField(props: { id: string; label: string; value: string[]; onChang
   );
 }
 
-export function CheckpointNotesCard() {
+export function CheckpointNotesCard({ additionalCheckpoints }: { additionalCheckpoints: CheckpointSummary[] }) {
   const [checkpoints, setCheckpoints] = useState<CheckpointSummary[]>([]);
   const [selectedID, setSelectedID] = useState<string>("");
   const [notes, setNotes] = useState<AdvisoryNotesPayload>(emptyNotes());
@@ -144,6 +144,14 @@ export function CheckpointNotesCard() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    setCheckpoints(previous => {
+      const knownIDs = new Set(previous.map(checkpoint => checkpoint.id));
+      const additions = additionalCheckpoints.filter(checkpoint => !knownIDs.has(checkpoint.id));
+      return additions.length ? [...previous, ...additions] : previous;
+    });
+  }, [additionalCheckpoints, loading]);
 
   function selectCheckpoint(id: string) {
     const c = checkpoints.find((x) => x.id === id);
@@ -219,6 +227,7 @@ export function CheckpointNotesCard() {
                   value={selectedID}
                   onChange={(e) => selectCheckpoint(e.target.value)}
                 >
+                  {!selectedID && <option value="">Select checkpoint</option>}
                   {checkpoints.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.id} · {c.task_ref}

@@ -302,3 +302,9 @@ agent-workbench/
 ├── README.md
 └── .gitignore
 ```
+
+### Embedded control plane
+
+The embedded React shell defaults to dark mode. Its external entry module restores the local theme preference before rendering. Vite packages the Latin Inter and JetBrains Mono fonts under `/assets/`. Native dialogs and disclosures, external CSS, and SVG presentation attributes support the existing shell CSP.
+
+Health determines which private views may mount. Enabled scopes expose board and usage summaries, metadata search, project detail, checkpoint capture and revision-checked notes, handoff preview and recovery, and Config Studio. The redaction report applies to the returned handoff. CLI commands prepare the operator for final export or single-file restore. The browser renders repository-derived strings as escaped text.

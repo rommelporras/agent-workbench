@@ -1,9 +1,10 @@
+import { ClassificationBadge, ScopeBadge } from "./ui/PolicyBadge";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
-import { fetchSearch, type SearchKind, type SearchResponse } from "../lib/api";
+import { fetchSearch, type SearchHit, type SearchKind, type SearchResponse } from "../lib/api";
 
 const KIND_FILTERS: { value: SearchKind; label: string }[] = [
   { value: "", label: "All" },
@@ -13,7 +14,7 @@ const KIND_FILTERS: { value: SearchKind; label: string }[] = [
   { value: "config", label: "Configs" },
 ];
 
-export function SearchCard({ enabledScopes }: { enabledScopes: string[] }) {
+export function SearchCard({ enabledScopes, onHit }: { enabledScopes: string[]; onHit: (hit: SearchHit) => void }) {
   const [query, setQuery] = useState<string>("");
   const [submittedQuery, setSubmittedQuery] = useState<string>("");
   const [kind, setKind] = useState<SearchKind>("");
@@ -21,6 +22,18 @@ export function SearchCard({ enabledScopes }: { enabledScopes: string[] }) {
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SearchResponse | null>(null);
+
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const focusSearch = (event: KeyboardEvent) => {
+      if (event.key === "/" && !document.querySelector("dialog[open]") && !(event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable]"))) {
+        event.preventDefault();
+        input.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", focusSearch);
+    return () => window.removeEventListener("keydown", focusSearch);
+  }, []);
 
   const reqSeqRef = useRef<number>(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -117,7 +130,7 @@ export function SearchCard({ enabledScopes }: { enabledScopes: string[] }) {
       </CardHeader>
       <CardContent className="space-y-4">
         <form onSubmit={handleSubmit} className="flex flex-col gap-2 sm:flex-row">
-          <input
+          <input ref={input}
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -192,18 +205,14 @@ export function SearchCard({ enabledScopes }: { enabledScopes: string[] }) {
                 className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-1"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-sm font-medium text-zinc-100 break-words">{hit.title}</span>
+                  <button className="jump-link" onClick={() => onHit(hit)}>{hit.title}</button>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                    <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                      {hit.scope}
-                    </Badge>
+                    <ScopeBadge scope={hit.scope} />
                     <Badge variant="outline" className="border-zinc-700 text-zinc-300">
                       {hit.kind}
                     </Badge>
                     {hit.classification && (
-                      <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                        {hit.classification}
-                      </Badge>
+                      <ClassificationBadge classification={hit.classification} />
                     )}
                     <Badge variant="outline" className="border-sky-500/40 bg-sky-500/10 text-sky-300">
                       {hit.match_type} · {hit.score}

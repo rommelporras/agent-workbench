@@ -1,3 +1,6 @@
+import { MetricStrip } from "./ui/MetricStrip";
+import { ClassificationBadge, ScopeBadge } from "./ui/PolicyBadge";
+import { ProjectDetailDialog } from "./ProjectDetailDialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckSquare, FolderGit2, RefreshCw, Square } from "lucide-react";
 import { Badge } from "./ui/badge";
@@ -7,14 +10,16 @@ import { fetchBoard, type BoardResponse } from "../lib/api";
 
 type ChecklistFilter = "all" | "open" | "done";
 
-export function TaskBoardCard() {
+export function TaskBoardCard({ initialProject, initialQuery, onConfigRoot }: { initialProject: string; initialQuery: string; onConfigRoot: (id: string) => void }) {
   const [board, setBoard] = useState<BoardResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [query, setQuery] = useState<string>("");
+  const [query, setQuery] = useState(initialQuery);
+  const [detailID, setDetailID] = useState("");
+  const [driftOnly, setDriftOnly] = useState(false);
   const [drift, setDrift] = useState(false);
   const [scope, setScope] = useState("");
-  const [projectID, setProjectID] = useState("");
+  const [projectID, setProjectID] = useState(initialProject);
   const [classification, setClassification] = useState("");
   const [checklistFilter, setChecklistFilter] = useState<ChecklistFilter>("all");
   const reqSeqRef = useRef<number>(0);
@@ -79,6 +84,7 @@ export function TaskBoardCard() {
         const checklistDocs = (defaultMatches ? proj.checklist_docs : [])
           .map((doc) => {
             const items = doc.items.filter((item) => {
+              if (driftOnly && !item.changed_paths?.length) return false;
               if (checklistFilter === "open" && item.done) return false;
               if (checklistFilter === "done" && !item.done) return false;
               if (projMatches) return true;
@@ -92,17 +98,18 @@ export function TaskBoardCard() {
           .filter((doc) => !hasActiveFilter || doc.items.length > 0 || doc.status !== "ok");
 
         const hasMatchingDoc = checklistDocs.some((d) => d.items.length > 0 || (projMatches && d.status !== "ok"));
+        if (driftOnly && !checklistDocs.some(doc => doc.items.length)) return null;
         if (!(projMatches && defaultMatches) && trackedTasks.length === 0 && !hasMatchingDoc) {
           return null;
         }
         return {
           ...proj,
-          tracked_tasks: trackedTasks,
+          tracked_tasks: driftOnly ? [] : trackedTasks,
           checklist_docs: checklistDocs,
         };
       })
       .filter((p): p is NonNullable<typeof p> => p !== null);
-  }, [board, checklistFilter, normalizedQuery, scope, projectID, classification]);
+  }, [board, checklistFilter, normalizedQuery, scope, projectID, classification, driftOnly]);
 
   return (
     <Card data-testid="task-board-card">
@@ -113,28 +120,16 @@ export function TaskBoardCard() {
             Multi-Repo Task Board
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2">
-            {board && (
-              <>
-                <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                  {board.summary.project_count} projects
-                </Badge>
-                <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                  {board.summary.tracked_task_count} tracked
-                </Badge>
-                <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                  {board.summary.checklist_open} open / {board.summary.checklist_done} done
-                </Badge>
-              </>
-            )}
             <label className="flex items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 checked={drift}
-                onChange={(event) => setDrift(event.target.checked)}
+                onChange={(event) => { setDrift(event.target.checked); setDriftOnly(false); }}
                 className="rounded border border-zinc-700 bg-zinc-950 text-emerald-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950"
               />
               Compare Git changes
             </label>
+            {drift && <label><input type="checkbox" checked={driftOnly} onChange={event => setDriftOnly(event.target.checked)} /> Drift only</label>}
             <Button variant="secondary" className="px-2.5 py-1 text-xs" onClick={() => void loadBoard()} disabled={loading}>
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               Refresh Board
@@ -147,6 +142,8 @@ export function TaskBoardCard() {
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {board && <MetricStrip metrics={{ Projects: board.summary.project_count, "Tracked tasks": board.summary.tracked_task_count,
+          "Open items": board.summary.checklist_open, "Completed items": board.summary.checklist_done }} />}
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <input
             type="search"
@@ -207,23 +204,19 @@ export function TaskBoardCard() {
 
         <div className="space-y-4">
           {filteredProjects.map((proj) => (
-            <section
+            <details open
               key={proj.project_id}
               data-testid={`board-project-${proj.project_id}`}
               className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-4 space-y-3"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <summary className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
                   <h3 className="text-sm font-semibold text-zinc-100 break-words">{proj.name}</h3>
                   <div className="text-xs font-mono text-zinc-400 break-all">{proj.project_id}</div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                    {proj.scope}
-                  </Badge>
-                  <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                    {proj.default_classification}
-                  </Badge>
+                  <ScopeBadge scope={proj.scope} />
+                  <ClassificationBadge classification={proj.default_classification} />
                   {drift && proj.drift_status && (
                     <Badge variant="outline">
                       {proj.drift_status === "incomplete" ? "Git scan incomplete" : "Git scan complete"}
@@ -235,8 +228,9 @@ export function TaskBoardCard() {
                     </Badge>
                   )}
                 </div>
-              </div>
+              </summary>
 
+              <Button variant="outline" onClick={() => setDetailID(proj.project_id)}>Project details</Button>
               {proj.tracked_tasks.length > 0 && (
                 <div className="space-y-2">
                   <div className="text-xs font-medium uppercase tracking-wide text-zinc-400">Tracked Tasks</div>
@@ -251,9 +245,7 @@ export function TaskBoardCard() {
                             {task.external_ref}
                           </span>
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                              {task.classification}
-                            </Badge>
+                            <ClassificationBadge classification={task.classification} />
                             <Badge variant="outline" className="border-zinc-700 text-zinc-400">
                               {task.checkpoint_count} chk · {task.handoff_count} hof
                             </Badge>
@@ -290,7 +282,7 @@ export function TaskBoardCard() {
                           <span className="font-mono text-zinc-200">{doc.rel_path}</span>
                           {doc.status === "ok" ? (
                             <span className="text-zinc-400">
-                              {doc.open_count} open · {doc.done_count} done
+                              <progress aria-label={doc.rel_path + " completion"} max={Math.max(1, doc.total_count)} value={doc.done_count} /> {doc.open_count} open · {doc.done_count} done
                               {doc.truncated ? ` (showing ${doc.items.length} of ${doc.total_count})` : ""}
                             </span>
                           ) : (
@@ -339,9 +331,10 @@ export function TaskBoardCard() {
                   </div>
                 </div>
               )}
-            </section>
+            </details>
           ))}
         </div>
+        {detailID && <ProjectDetailDialog id={detailID} onConfigRoot={onConfigRoot} onClose={() => setDetailID("")} />}
       </CardContent>
     </Card>
   );

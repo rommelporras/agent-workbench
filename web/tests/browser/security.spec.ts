@@ -28,9 +28,9 @@ function getFreePort(): Promise<number> {
 }
 
 async function waitForHealthz(port: number, proc: ChildProcess, logChunks: string[]): Promise<void> {
-  const deadline = Date.now() + 10_000;
+  const deadline = performance.now() + 10_000;
   let lastProbe = "none";
-  while (Date.now() < deadline) {
+  while (performance.now() < deadline) {
     if (proc.exitCode !== null) {
       throw new Error(`agw exited early (${proc.exitCode}): ${logChunks.join("")}`);
     }
@@ -130,6 +130,23 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
     }
   });
 
+  test("persists the theme and loads local font assets", async ({ page }) => {
+    const fonts: string[] = [];
+    page.on("response", response => {
+      if (response.request().resourceType() === "font") {
+        expect(response.headers()["content-type"]).toContain("woff2");
+        fonts.push(response.url());
+      }
+    });
+    await page.goto(`http://localhost:${agwPort}/`);
+    await page.getByRole("button", { name: "Light theme" }).click();
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Dark theme" })).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    expect(new Set(fonts).size).toBeGreaterThanOrEqual(2);
+    expect(fonts.every(url => url.startsWith(`http://localhost:${agwPort}/assets/`))).toBe(true);
+  });
+
   test("same-origin works, framing, cross-port, and cross-site calls are denied with untouched state", async ({ browser }) => {
     const context = await browser.newContext();
     const page = await context.newPage();
@@ -142,6 +159,7 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
     const privateApiPrefixes = [
       "/api/v1/projects",
       "/api/v1/board",
+      "/api/v1/checkpoints",
       "/api/v1/search",
       "/api/v1/stats",
       "/api/v1/handoffs",
@@ -165,6 +183,8 @@ test.describe("Milestone 0 browser isolation against compiled embedded SPA", () 
     expect(rootResp?.headers()["x-frame-options"]).toBe("DENY");
 
     await expect(page.locator("h1")).toHaveText("Local Control Plane — Milestone 0");
+    await page.keyboard.press("Control+k");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
     const m0Hint = page.getByTestId("m0-unlock-hint");
     await expect(m0Hint).toBeVisible();
     await expect(m0Hint).toContainText("--enable-personal-reads");
@@ -363,9 +383,21 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     const binPath = path.resolve(currentDir, "../../../bin/agw");
     const cliEnv = { ...process.env, AGW_STATE_DIR: stateDir };
 
+    const cfgDir = path.join(tmpRoot, "cfg-root");
+    fs.mkdirSync(path.join(cfgDir, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, "agents", "rule.md"), "# Config\n<script>window.__cfgxss=1</script>\n", "utf8");
+    fs.chmodSync(path.join(cfgDir, "agents", "rule.md"), 0o644);
+    fs.writeFileSync(path.join(cfgDir, ".env"), "SECRET=abc\n", "utf8");
+    fs.chmodSync(path.join(cfgDir, ".env"), 0o600);
+    const configRoot = JSON.parse(execFileSync(
+      binPath,
+      ["config", "add", "--scope", "personal", "--tool", "kiro-cli", "--path", cfgDir, "--include-glob", "**", "--json"],
+      { env: cliEnv, encoding: "utf8" },
+    )) as { id: string };
+
     const projRaw = execFileSync(
       binPath,
-      ["project", "add", "--scope", "personal", "--name", "m3-demo", "--path", repoDir, "--agent", "codex-cli", "--agent", "claude-code", "--json"],
+      ["project", "add", "--scope", "personal", "--name", "m3-demo", "--path", repoDir, "--agent", "codex-cli", "--agent", "claude-code", "--config-root", configRoot.id, "--json"],
       { env: cliEnv, encoding: "utf8" },
     );
     const proj = JSON.parse(projRaw) as { id: string };
@@ -389,18 +421,6 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     execFileSync(
       binPath,
       ["handoff", "preview", "--project", proj.id, "--task", "PROJ-99", "--source-agent", "codex-cli", "--target-agent", "claude-code", "--mode", "quick", "--json"],
-      { env: cliEnv, encoding: "utf8" },
-    );
-
-    const cfgDir = path.join(tmpRoot, "cfg-root");
-    fs.mkdirSync(path.join(cfgDir, "agents"), { recursive: true });
-    fs.writeFileSync(path.join(cfgDir, "agents", "rule.md"), "# Config\n<script>window.__cfgxss=1</script>\n", "utf8");
-    fs.chmodSync(path.join(cfgDir, "agents", "rule.md"), 0o644);
-    fs.writeFileSync(path.join(cfgDir, ".env"), "SECRET=abc\n", "utf8");
-    fs.chmodSync(path.join(cfgDir, ".env"), 0o600);
-    execFileSync(
-      binPath,
-      ["config", "add", "--scope", "personal", "--tool", "kiro-cli", "--path", cfgDir, "--include-glob", "**", "--json"],
       { env: cliEnv, encoding: "utf8" },
     );
 
@@ -480,6 +500,19 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     }
   });
 
+  test("palette opens by keyboard and jumps to a view", async ({ page }) => {
+    await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
+    await page.keyboard.press("Control+k");
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    await expect(palette).toBeVisible();
+    await expect(page.locator("[style], style")).toHaveCount(0);
+    await palette.getByLabel("Find a view or search records").fill("PROJ-99");
+    await expect(palette.getByRole("button", { name: /PROJ-99/ })).toBeVisible();
+    await palette.getByLabel("Find a view or search records").fill("");
+    await palette.getByRole("button", { name: "Usage Stats" }).click();
+    await expect(page.getByTestId("usage-stats-card")).toBeVisible();
+  });
+
   test("renders opt-in M3 UI, inert hash/heading/XSS Markdown, with zero overflow at desktop and split viewports", async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
@@ -494,7 +527,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
 
-    await expect(page.locator("h1")).toHaveText("Local Control Plane — Phase 3 (v0.3)");
+    await expect(page.locator("h1")).toHaveText("Overview");
     await expect(page.getByText("Opt-In HTTP Scope (personal)")).toBeVisible();
     await expect(page.locator("aside")).toContainText("v0.3");
     await expect(page.getByTestId("m0-unlock-hint")).toHaveCount(0);
@@ -592,6 +625,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
     await page.locator('nav[aria-label="Primary"]').getByRole("link", { name: "Handoffs & Checkpoints" }).click();
+    await page.getByRole("tab", { name: "Checkpoints & notes" }).click();
     await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("1");
 
     // 1. Successful edit: 1 -> 2, persisted across reload.
@@ -629,6 +663,7 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await expect(page.getByTestId("notes-save-status")).toContainText("notes_revision 2");
     await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("2");
     await page.reload({ waitUntil: "networkidle" });
+    await page.getByRole("tab", { name: "Checkpoints & notes" }).click();
     await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("2");
     await expect(page.getByLabel("Objective", { exact: true })).toHaveValue("Edited via SPA form");
 
@@ -689,6 +724,8 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     const snapXSS = await page.evaluate(() => (window as { __snapxss?: unknown }).__snapxss);
     expect(snapXSS).toBeUndefined();
 
+    await page.getByRole("tab", { name: "Unified diff", exact: true }).click();
+    await page.getByRole("tab", { name: "Restore preview", exact: true }).click();
     const restorePanel = page.getByTestId("config-restore-preview-panel");
     await expect(restorePanel).toBeVisible();
     await page.getByRole("button", { name: "Preview Restore" }).click();
@@ -765,7 +802,12 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       { tag: "A", textContains: "Usage Stats" },
       { tag: "A", textContains: "Handoffs & Checkpoints" },
       { tag: "A", textContains: "Config Studio" },
+      { tag: "BUTTON", textContains: "Light theme" },
+      { tag: "BUTTON", textContains: "Command palette" },
       { tag: "BUTTON", textContains: "Refresh Status" },
+      { tag: "BUTTON", textContains: "m3-demo" },
+      { tag: "BUTTON", textContains: "Handoff · PROJ-99" },
+      { tag: "SUMMARY", textContains: "Loopback diagnostics" },
       { tag: "INPUT", ariaLabel: "Smoke payload message" },
       { tag: "BUTTON", textContains: "Run Smoke" },
     ];
@@ -829,6 +871,17 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
     await expect(boardCard).not.toContainText("secret-work-board-item");
     await expect(boardCard).not.toContainText("hidden-work-secret-proj");
 
+    await boardCard.getByRole("button", { name: "Project details" }).first().click();
+    const drawer = page.getByRole("dialog", { name: "Project details" });
+    await expect(drawer).toContainText("Registration revision");
+    await expect(drawer).toContainText("codex-cli");
+    await expect(drawer.locator("[style], style")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+    await boardCard.getByRole("button", { name: "Project details" }).first().click();
+    await drawer.getByRole("button", { name: /^cfg_/ }).click();
+    await expect(page.getByTestId("config-studio-files")).toContainText("agents/rule.md");
+    await page.getByRole("link", { name: "Task Board" }).click();
     const compare = boardCard.getByRole("checkbox", { name: "Compare Git changes" });
     await expect(compare).not.toBeChecked();
     await expect(boardCard).not.toContainText("Changed in Git:");
@@ -886,16 +939,21 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     const statsCard = page.getByTestId("usage-stats-card");
     await expect(statsCard).toBeVisible();
-    await expect(statsCard).toContainText("1/1 roots active");
-    await expect(statsCard).toContainText("321 in / 123 out");
+    await expect(statsCard.locator("dl > div").filter({ hasText: "Active roots" })).toContainText("1/1");
+    await expect(statsCard.locator("dl > div").filter({ hasText: "Input tokens" })).toContainText("321");
+    await expect(statsCard.locator("dl > div").filter({ hasText: "Output tokens" })).toContainText("123");
     await expect(statsCard).toContainText("claude-code");
     await expect(statsCard).not.toContainText("hidden-work-model");
     await expect(statsCard).not.toContainText("hidden-work-usage");
     await expect(statsCard).not.toContainText("SECRET_PROMPT_LEAK");
 
+    await expect(statsCard.getByRole("img", { name: "Tokens by tool" })).toBeVisible();
+    await expect(statsCard.getByRole("img", { name: "Daily tokens (UTC)" })).toBeVisible();
+    await statsCard.getByLabel("Usage scope").selectOption("personal");
     await statsCard.getByRole("button", { name: "7d", exact: true }).click();
     await expect(statsCard.getByRole("button", { name: "7d", exact: true })).toHaveAttribute("aria-pressed", "true");
-    await expect(statsCard).toContainText("321 in / 123 out");
+    await expect(statsCard.locator("dl > div").filter({ hasText: "Input tokens" })).toContainText("321");
+    await expect(statsCard.locator("dl > div").filter({ hasText: "Output tokens" })).toContainText("123");
 
     for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
       await page.setViewportSize(vp);
@@ -953,6 +1011,10 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
       expect(overflow, `horizontal overflow at ${vp.width}`).toBe(false);
     }
 
+    await results.getByRole("button", { name: /Ship task board/ }).click();
+    await expect(page.getByLabel("Board project")).not.toHaveValue("");
+    await expect(page.getByLabel("Filter task board")).not.toHaveValue("");
+    await expect(page.getByTestId("task-board-card")).toContainText("Ship task board");
     expect(errors).toEqual([]);
     await context.close();
   });
@@ -968,41 +1030,118 @@ test.describe("Milestone 3 opt-in handoff preview and inert Markdown rendering",
 
     await page.goto(`http://localhost:${m3Port}/`, { waitUntil: "networkidle" });
     const nav = page.locator('nav[aria-label="Primary"]');
+    const styleEvents: string[] = [];
+    await page.exposeFunction("recordStyleIssue", (issue: string) => styleEvents.push(issue));
+    await page.evaluate(() => {
+      const record = (window as unknown as { recordStyleIssue: (issue: string) => void }).recordStyleIssue;
+      document.addEventListener("securitypolicyviolation", event => record(event.effectiveDirective));
+      new MutationObserver(records => {
+        for (const change of records) {
+          if (change.type === "attributes" || [...change.addedNodes].some(node =>
+            node instanceof Element && (node.matches("style,[style]") || node.querySelector("style,[style]")))) {
+            record("Inline style mutation");
+          }
+        }
+      }).observe(document.documentElement, { attributes: true, attributeFilter: ["style"], childList: true, subtree: true });
+    });
 
     const views: Array<{ label: string; hash: string; marker: string }> = [
       { label: "Search", hash: "#search", marker: '[data-testid="search-card"]' },
       { label: "Task Board", hash: "#board", marker: '[data-testid="task-board-card"]' },
       { label: "Usage Stats", hash: "#usage", marker: '[data-testid="usage-stats-card"]' },
-      { label: "Handoffs & Checkpoints", hash: "#handoffs", marker: '[data-testid="checkpoint-notes-revision"]' },
+      { label: "Handoffs & Checkpoints", hash: "#handoffs", marker: '[data-testid="safe-markdown-preview"]' },
       { label: "Config Studio", hash: "#config", marker: '[data-testid="config-studio-files"]' },
       { label: "Overview", hash: "#overview", marker: '[data-testid="smoke-count"]' },
     ];
 
-    for (const view of views) {
-      await nav.getByRole("link", { name: view.label }).click();
-      await expect(nav.locator('a[aria-current="page"]')).toHaveCount(1);
-      await expect(nav.locator('a[aria-current="page"]')).toContainText(view.label);
-      expect(new URL(page.url()).hash).toBe(view.hash);
-      await expect(page.locator(view.marker)).toBeVisible();
+    for (const theme of ["dark", "light"]) {
+      if (theme === "light") await page.getByRole("button", { name: "Light theme" }).click();
+      for (const view of views) {
+        await nav.getByRole("link", { name: view.label }).click();
+        await expect(nav.locator('a[aria-current="page"]')).toHaveCount(1);
+        await expect(nav.locator('a[aria-current="page"]')).toContainText(view.label);
+        expect(new URL(page.url()).hash).toBe(view.hash);
+        await expect(page.locator(view.marker)).toBeVisible();
 
-      const headings = await page.evaluate(() =>
-        Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((el) => Number(el.tagName.slice(1))),
-      );
-      expect(headings[0]).toBe(1);
-      expect(headings.filter((l) => l === 1).length).toBe(1);
-      for (let i = 1; i < headings.length; i++) {
-        expect(headings[i] - headings[i - 1], `heading level skip in ${view.label}`).toBeLessThanOrEqual(1);
+        const headings = await page.evaluate(() =>
+          Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((el) => Number(el.tagName.slice(1))),
+        );
+        expect(headings[0]).toBe(1);
+        expect(headings.filter((l) => l === 1).length).toBe(1);
+        for (let i = 1; i < headings.length; i++) {
+          expect(headings[i] - headings[i - 1], `heading level skip in ${view.label}`).toBeLessThanOrEqual(1);
+        }
+
+        for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
+          await page.setViewportSize(vp);
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+          expect(overflow, `horizontal overflow in ${view.label} at ${vp.width}`).toBe(false);
+        }
+        await expect(page.locator("[style], style")).toHaveCount(0);
+        await page.setViewportSize({ width: 1440, height: 900 });
       }
 
-      for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 900 }]) {
-        await page.setViewportSize(vp);
-        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
-        expect(overflow, `horizontal overflow in ${view.label} at ${vp.width}`).toBe(false);
-      }
-      await page.setViewportSize({ width: 1440, height: 900 });
     }
-
+    expect(styleEvents).toEqual([]);
     expect(errors).toEqual([]);
     await context.close();
   });
+  test("refresh drops records from a previous scope while the new list is pending", async ({ page }) => {
+    let narrowed = false;
+    let releaseList!: () => void;
+    const pendingList = new Promise<void>(resolve => { releaseList = resolve; });
+    await page.route("**/api/v1/health", async route => {
+      await route.fulfill({ json: { status: "ok", instance_id: "fixture", smoke_count: 0,
+        enabled_read_scopes: narrowed ? ["personal"] : ["personal", "work"] } });
+
+    });
+    await page.route("**/api/v1/handoffs", async route => {
+      if (narrowed) {
+        await pendingList;
+        await route.fulfill({ json: { handoffs: [] } });
+      } else {
+        await route.fulfill({ json: { handoffs: [{ id: "fixture", task_ref: "SCOPE", scope: "work",
+          classification: "internal", handoff_kind: "normal", markdown_preview: "Prior scope record" }] } });
+      }
+    });
+    await page.goto(`http://localhost:${m3Port}/#handoffs`);
+    await expect(page.getByTestId("safe-markdown-preview")).toHaveText("Prior scope record");
+    narrowed = true;
+    try {
+      await page.getByRole("button", { name: "Refresh Status" }).click();
+      await expect(page.getByText("Opt-In HTTP Scope (personal)", { exact: true })).toBeVisible();
+      await expect(page.getByText("Prior scope record")).toHaveCount(0);
+    } finally { releaseList(); }
+  });
+
+  test("creates a checkpoint, previews its handoff, and recovers a task", async ({ page }) => {
+    await page.goto(`http://localhost:${m3Port}/#handoffs`);
+    await page.getByRole("tab", { name: "Checkpoints & notes" }).click();
+    const objective = page.getByLabel("Objective", { exact: true });
+    await objective.fill("Unsaved checkpoint draft");
+    await page.getByRole("tab", { name: "Handoff previews", exact: true }).click();
+    await page.getByRole("tab", { name: "Checkpoints & notes" }).click();
+    await expect(objective).toHaveValue("Unsaved checkpoint draft");
+    await page.getByLabel("Task reference").fill("UI-CAPTURE");
+    await page.getByRole("button", { name: "Create checkpoint", exact: true }).click();
+    await expect(page.getByRole("status").filter({ hasText: "Created checkpoint" })).toBeVisible();
+    await expect(objective).toHaveValue("Unsaved checkpoint draft");
+    const checkpoint = page.getByLabel("Checkpoint", { exact: true });
+    const createdID = await checkpoint.locator("option").filter({ hasText: "UI-CAPTURE" }).getAttribute("value");
+    expect(createdID).toBeTruthy();
+    await checkpoint.selectOption(createdID!);
+    await objective.fill("Notes for the new checkpoint");
+    await page.getByRole("button", { name: "Save notes" }).click();
+    await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("1");
+    await objective.fill("Revised notes for the new checkpoint");
+    await page.getByRole("button", { name: "Save notes" }).click();
+    await expect(page.getByTestId("checkpoint-notes-revision")).toHaveText("2");
+    await page.getByRole("tab", { name: "Handoff previews", exact: true }).click();
+    await page.getByRole("button", { name: "Generate handoff preview" }).click();
+    await expect(page.getByLabel("Redaction report")).toContainText("passed");
+    await page.getByRole("button", { name: "Recover handoff" }).click();
+    await expect(page.getByRole("status").filter({ hasText: "Recovered handoff" })).toBeVisible();
+    await expect(page.getByLabel("Redaction report")).toHaveCount(0);
+  });
+
 });
