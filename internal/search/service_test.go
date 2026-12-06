@@ -150,9 +150,9 @@ func TestSearch_RankingAndScopeIsolation(t *testing.T) {
 	}
 
 	// Cross-scope isolation: personal query must not return work checklist items.
-	resp, err = svc.Search(ctx, QueryOptions{Query: "work isolation"}, project.ScopePersonal)
+	resp, err = svc.Search(ctx, QueryOptions{Query: "audit work isolation"}, project.ScopePersonal)
 	if err != nil {
-		t.Fatalf("Search(work isolation, personal): %v", err)
+		t.Fatalf("Search(audit work isolation, personal): %v", err)
 	}
 	if len(resp.Hits) != 0 {
 		t.Fatalf("expected 0 hits in personal scope for work-only item, got %+v", resp.Hits)
