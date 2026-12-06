@@ -4,9 +4,9 @@ import { cn } from "../../lib/utils";
 type Variant = "default" | "secondary" | "outline";
 
 const variantClasses: Record<Variant, string> = {
-  default: "bg-zinc-100 text-zinc-950 hover:bg-zinc-200",
-  secondary: "bg-zinc-800 text-zinc-100 hover:bg-zinc-700 border border-zinc-700",
-  outline: "border border-zinc-700 bg-transparent text-zinc-200 hover:bg-zinc-800",
+  default: "bg-[var(--text-primary)] text-[color:var(--surface-canvas)] hover:bg-[var(--text-secondary)]",
+  secondary: "bg-[var(--surface-elevated)] text-[color:var(--text-primary)] hover:border-[var(--focus-ring)] border border-[var(--border-strong)]",
+  outline: "border border-[var(--border-strong)] bg-transparent text-[color:var(--text-secondary)] hover:bg-[var(--surface-elevated)]",
 };
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {

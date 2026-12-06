@@ -15,6 +15,12 @@ const (
 	MaxItemTextBytes = 512
 	// MaxSectionBytes caps normalized Markdown heading text length.
 	MaxSectionBytes = 256
+	// MaxSpecDocs caps discovered spec/plan Markdown summaries per project.
+	MaxSpecDocs = 20
+	// MaxSpecTitleBytes caps normalized spec title length.
+	MaxSpecTitleBytes = 256
+	// MaxSpecStatusBytes caps normalized spec status hint length.
+	MaxSpecStatusBytes = 160
 
 	DocStatusOK          = "ok"
 	DocStatusTooLarge    = "too_large"
@@ -32,8 +38,27 @@ var AllowlistedMarkdownDocs = []string{
 
 // QueryOptions filters a read-only multi-repo task board query.
 type QueryOptions struct {
-	ProjectID string
-	Drift     bool
+	ProjectID       string
+	Drift           bool
+	Git             bool
+	IncludeSpecDocs bool
+}
+
+// SpecDocSummary summarizes a discovered repository spec/plan Markdown file.
+type SpecDocSummary struct {
+	RelPath    string `json:"rel_path"`
+	Title      string `json:"title"`
+	StatusHint string `json:"status_hint,omitempty"`
+}
+
+// GitSummary holds bounded opt-in live Git status for a ProjectBoard.
+type GitSummary struct {
+	HeadState         string `json:"head_state,omitempty"`
+	Branch            string `json:"branch,omitempty"`
+	HeadShortSHA      string `json:"head_short_sha,omitempty"`
+	LastCommitSubject string `json:"last_commit_subject,omitempty"`
+	DirtyCount        *int   `json:"dirty_count,omitempty"`
+	Status            string `json:"status"`
 }
 
 // BoardSummary holds aggregate counts across all projects in a Board snapshot.
@@ -57,17 +82,20 @@ type Board struct {
 
 // ProjectBoard groups one registered project's tracked tasks and allowlisted Markdown checklists.
 type ProjectBoard struct {
-	ProjectID             string         `json:"project_id"`
-	Name                  string         `json:"name"`
-	Scope                 project.Scope  `json:"scope"`
-	DefaultClassification string         `json:"default_classification"`
-	AllowedAgents         []string       `json:"allowed_agents"`
-	RegistrationRevision  int            `json:"registration_revision"`
-	DriftStatus           string         `json:"drift_status,omitempty"`
-	RepoAccessible        bool           `json:"repo_accessible"`
-	RepoWarning           string         `json:"repo_warning,omitempty"`
-	TrackedTasks          []TrackedTask  `json:"tracked_tasks"`
-	ChecklistDocs         []ChecklistDoc `json:"checklist_docs"`
+	ProjectID             string           `json:"project_id"`
+	Name                  string           `json:"name"`
+	Scope                 project.Scope    `json:"scope"`
+	DefaultClassification string           `json:"default_classification"`
+	AllowedAgents         []string         `json:"allowed_agents"`
+	RegistrationRevision  int              `json:"registration_revision"`
+	DriftStatus           string           `json:"drift_status,omitempty"`
+	RepoAccessible        bool             `json:"repo_accessible"`
+	RepoWarning           string           `json:"repo_warning,omitempty"`
+	TrackedTasks          []TrackedTask    `json:"tracked_tasks"`
+	ChecklistDocs         []ChecklistDoc   `json:"checklist_docs"`
+	SpecDocs              []SpecDocSummary `json:"spec_docs,omitempty"`
+	SpecDocsIncomplete    bool             `json:"spec_docs_incomplete,omitempty"`
+	GitSummary            *GitSummary      `json:"git_summary,omitempty"`
 }
 
 // TrackedTask joins a registered task mapping with its latest checkpoint and handoff metadata.

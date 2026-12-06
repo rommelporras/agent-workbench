@@ -53,6 +53,8 @@ var (
 	ErrInsecurePermissions = errors.New("insecure state directory or file permissions")
 	// ErrDurabilityUncertain indicates an atomic rename succeeded but parent directory fsync failed.
 	ErrDurabilityUncertain = errors.New("rename completed but directory sync failed")
+	// ErrPartialCompletion indicates an earlier durable step committed before a later step failed.
+	ErrPartialCompletion = errors.New("partial completion")
 )
 
 var allowedAgents = []string{

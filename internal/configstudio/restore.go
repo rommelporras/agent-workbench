@@ -20,12 +20,13 @@ import (
 
 // RestoreService implements Milestone 7 single-file conservative restore preview and CLI execution.
 type RestoreService struct {
-	store            *project.Store
-	cs               *Service
-	snaps            SnapshotStore
-	nowFn            func() time.Time
-	beforeRenameHook func() error
-	afterRenameHook  func() error
+	store              *project.Store
+	cs                 *Service
+	snaps              SnapshotStore
+	nowFn              func() time.Time
+	lockScopeForRename func(project.Scope, func(*os.File, bool) error) error
+	beforeRenameHook   func() error
+	afterRenameHook    func() error
 }
 
 // NewRestoreService constructs a RestoreService backed by store, configstudio cs, and SnapshotStore snaps.
@@ -34,10 +35,11 @@ func NewRestoreService(store *project.Store, cs *Service, snaps SnapshotStore) (
 		return nil, fmt.Errorf("%w: store, configstudio service, and snapshot store are required", ErrInvalidInput)
 	}
 	return &RestoreService{
-		store: store,
-		cs:    cs,
-		snaps: snaps,
-		nowFn: func() time.Time { return time.Now().UTC() },
+		store:              store,
+		cs:                 cs,
+		snaps:              snaps,
+		nowFn:              func() time.Time { return time.Now().UTC() },
+		lockScopeForRename: store.WithScopeReadLock,
 	}, nil
 }
 
@@ -140,6 +142,13 @@ func (rs *RestoreService) CreateRestorePreview(input CreateRestorePreviewInput, 
 	}
 
 	if err := rs.store.WithScopeWriteLock(cfgRoot.Scope, func(scopeDir *os.File) error {
+		liveRoot, err := rs.store.GetConfigRootInScopeLocked(scopeDir, cfgRoot.Scope, cfgRoot.ID)
+		if err != nil {
+			return mapProjectErr(err)
+		}
+		if liveRoot.RegistrationRevision != cfgRoot.RegistrationRevision {
+			return fmt.Errorf("%w: config root registration_revision changed (%d != %d)", ErrRootDrift, liveRoot.RegistrationRevision, cfgRoot.RegistrationRevision)
+		}
 		restoresDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "restores")
 		if err != nil {
 			return err
@@ -289,37 +298,56 @@ func (rs *RestoreService) ExecuteRestore(input ExecuteRestoreInput, allowedScope
 		}
 	}
 
-	recheckParent, pErr := rs.openRegisteredParentNoFollow(cfgRoot, preview.FileID, isRegularRoot)
-	if pErr != nil {
-		return result, pErr
-	}
-	recheckParentInfo, statErr := recheckParent.Stat()
-	_ = recheckParent.Close()
-	if statErr != nil || !os.SameFile(origParentInfo, recheckParentInfo) {
-		return result, fmt.Errorf("%w: target parent directory moved or changed before rename", ErrRootDrift)
-	}
+	// Recheck live root registration, target parent/inode/hash, and execute final atomic
+	// rename under scope read lock (canonical lock order: restores/.exec.lock -> <scope>/.lock).
+	renameErr := rs.lockScopeForRename(preview.Scope, func(scopeDir *os.File, exists bool) error {
+		if !exists || scopeDir == nil {
+			return fmt.Errorf("%w: config root %s", ErrNotFound, preview.RootID)
+		}
+		liveRoot, err := rs.store.GetConfigRootInScopeLocked(scopeDir, preview.Scope, preview.RootID)
+		if err != nil {
+			return mapProjectErr(err)
+		}
+		if liveRoot.RegistrationRevision != preview.RegistrationRevision {
+			return fmt.Errorf("%w: config root registration_revision changed (%d != %d)", ErrRootDrift, liveRoot.RegistrationRevision, preview.RegistrationRevision)
+		}
 
-	recheckF, recheckInfo, err := openLeafRegularNoFollow(parentFD, leafName)
-	if err != nil {
-		return result, fmt.Errorf("%w: target disappeared or became symlink before rename: %v", ErrRootDrift, err)
-	}
-	recheckDev, recheckIno, ok1 := statDevIno(recheckInfo)
-	origDev, origIno, ok2 := statDevIno(info)
-	if !ok1 || !ok2 || recheckDev != origDev || recheckIno != origIno || statNlink(recheckInfo) != 1 || recheckInfo.Mode() != info.Mode() {
+		recheckParent, pErr := rs.openRegisteredParentNoFollow(cfgRoot, preview.FileID, isRegularRoot)
+		if pErr != nil {
+			return pErr
+		}
+		recheckParentInfo, statErr := recheckParent.Stat()
+		_ = recheckParent.Close()
+		if statErr != nil || !os.SameFile(origParentInfo, recheckParentInfo) {
+			return fmt.Errorf("%w: target parent directory moved or changed before rename", ErrRootDrift)
+		}
+
+		recheckF, recheckInfo, err := openLeafRegularNoFollow(parentFD, leafName)
+		if err != nil {
+			return fmt.Errorf("%w: target disappeared or became symlink before rename: %v", ErrRootDrift, err)
+		}
+		recheckDev, recheckIno, ok1 := statDevIno(recheckInfo)
+		origDev, origIno, ok2 := statDevIno(info)
+		if !ok1 || !ok2 || recheckDev != origDev || recheckIno != origIno || statNlink(recheckInfo) != 1 || recheckInfo.Mode() != info.Mode() {
+			_ = recheckF.Close()
+			return fmt.Errorf("%w: target inode, mode, or link count changed before rename", ErrConflict)
+		}
+		_, recheckSHA, err := readBoundedRegularFD(recheckF, recheckInfo, preview.FileID)
 		_ = recheckF.Close()
-		return result, fmt.Errorf("%w: target inode, mode, or link count changed before rename", ErrConflict)
-	}
-	_, recheckSHA, err := readBoundedRegularFD(recheckF, recheckInfo, preview.FileID)
-	_ = recheckF.Close()
-	if err != nil {
-		return result, err
-	}
-	if recheckSHA != preview.ExpectedCurrentSHA256 {
-		return result, fmt.Errorf("%w: target modified concurrently before rename (%s != %s)", ErrConflict, recheckSHA, preview.ExpectedCurrentSHA256)
-	}
+		if err != nil {
+			return err
+		}
+		if recheckSHA != preview.ExpectedCurrentSHA256 {
+			return fmt.Errorf("%w: target modified concurrently before rename (%s != %s)", ErrConflict, recheckSHA, preview.ExpectedCurrentSHA256)
+		}
 
-	if err := syscall.Renameat(parentFD, tmpName, parentFD, leafName); err != nil {
-		return result, fmt.Errorf("atomic rename: %w", err)
+		if err := syscall.Renameat(parentFD, tmpName, parentFD, leafName); err != nil {
+			return fmt.Errorf("atomic rename: %w", err)
+		}
+		return nil
+	})
+	if renameErr != nil {
+		return result, renameErr
 	}
 	cleanupTmp = false
 	result.Renamed = true

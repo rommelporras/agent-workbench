@@ -44,4 +44,5 @@
     make test-security test-browser
   ```
 - **Privacy scan requirement (`scripts/privacy-scan.sh`):** Tracked files must never contain private-key headers, `AKIA`/`ASIA` access keys, or contiguous 12-digit numbers (outside `package-lock.json` integrity hashes). Construct any synthetic test fixtures by concatenation (e.g. `"123456" + "789012"`).
+- **Feature branch naming:** Use `feature/<name>` with a short, descriptive name.
 - **Doc sync & git hygiene:** Update `docs/architecture.md` alongside layout/security changes; keep `docs/phase-1.2-validator-spec.md` approved before Phase 1.2 coding; commit verified changes locally on branch without force-pushing or adding AI attribution.

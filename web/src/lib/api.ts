@@ -17,18 +17,16 @@ export interface SmokeResponse {
   side_effect: string;
 }
 
-export async function fetchHealth(): Promise<HealthResponse> {
+export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   const res = await fetch("/api/v1/health", {
     method: "GET",
     headers: {
       "X-AGW-Request": "1",
     },
     cache: "no-store",
+    signal,
   });
-  if (!res.ok) {
-    throw new Error(`Health check failed (${res.status})`);
-  }
-  return (await res.json()) as HealthResponse;
+  return readJSON<HealthResponse>(res, "Health check");
 }
 
 export interface HandoffSummary {
@@ -38,6 +36,8 @@ export interface HandoffSummary {
   project_id: string;
   task_id: string;
   task_ref: string;
+  source_checkpoint_id?: string;
+  live_checkpoint_id?: string;
   scope: string;
   classification: string;
   source_agent: string;
@@ -49,22 +49,20 @@ export interface HandoffSummary {
   capture_warnings: string[];
 }
 
-export async function fetchHandoffs(): Promise<HandoffSummary[]> {
+export async function fetchHandoffs(signal?: AbortSignal): Promise<HandoffSummary[]> {
   const res = await fetch("/api/v1/handoffs", {
     method: "GET",
     headers: {
       "X-AGW-Request": "1",
     },
     cache: "no-store",
+    signal,
   });
-  if (!res.ok) {
-    throw new Error(`Handoffs fetch failed (${res.status})`);
-  }
-  const data = (await res.json()) as { handoffs?: HandoffSummary[] };
+  const data = await readJSON<{ handoffs?: HandoffSummary[] }>(res, "Handoffs fetch");
   return data.handoffs ?? [];
 }
 
-export async function runSmoke(message: string): Promise<SmokeResponse> {
+export async function runSmoke(message: string, signal?: AbortSignal): Promise<SmokeResponse> {
   const res = await fetch("/api/v1/smoke", {
     method: "POST",
     headers: {
@@ -73,11 +71,9 @@ export async function runSmoke(message: string): Promise<SmokeResponse> {
     },
     body: JSON.stringify({ message }),
     cache: "no-store",
+    signal,
   });
-  if (!res.ok) {
-    throw new Error(`Smoke request failed (${res.status})`);
-  }
-  return (await res.json()) as SmokeResponse;
+  return readJSON<SmokeResponse>(res, "Smoke request");
 }
 
 export class ApiError extends Error {
@@ -117,6 +113,8 @@ export interface CheckpointSummary {
   project_id: string;
   task_ref: string;
   scope: string;
+  capture_started_at?: string;
+  capture_finished_at?: string;
   notes: { advisory_notes: AdvisoryNotesPayload; notes_revision: number } | null;
 }
 
@@ -139,32 +137,89 @@ async function readJSON<T>(res: Response, label: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function fetchProjects(): Promise<ProjectSummary[]> {
-  const res = await fetch("/api/v1/projects", { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" });
-  const data = await readJSON<{ projects?: ProjectSummary[] }>(res, "Projects fetch");
-  return data.projects ?? [];
-}
-
-export async function fetchProjectCheckpoints(projectID: string): Promise<CheckpointSummary[]> {
-  const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
+export async function fetchProjects(signal?: AbortSignal): Promise<ProjectDetail[]> {
+  const res = await fetch("/api/v1/projects", {
     method: "GET",
     headers: { "X-AGW-Request": "1" },
     cache: "no-store",
+    signal,
   });
-  const data = await readJSON<{ checkpoints?: CheckpointSummary[] }>(res, "Checkpoints fetch");
-  return data.checkpoints ?? [];
+  const data = await readJSON<{ projects?: ProjectDetail[] }>(res, "Projects fetch");
+  return data.projects ?? [];
+}
+
+export interface ProjectDetail extends ProjectSummary {
+  scope: string;
+  repo_path: string;
+  git_common_dir: string;
+  default_classification: string;
+  policy_revision: number;
+  registration_revision: number;
+  allowed_agents: string[];
+  config_root_ids: string[] | null;
+}
+
+export async function fetchProjectDetail(projectID: string, signal?: AbortSignal) {
+  const response = await fetch(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
+    headers: { "X-AGW-Request": "1" }, cache: "no-store", signal,
+  });
+  return readJSON<{ project: ProjectDetail; checkpoints: CheckpointSummary[] }>(response, "Project detail");
+}
+
+export async function fetchProjectCheckpoints(projectID: string, signal?: AbortSignal) {
+  return (await fetchProjectDetail(projectID, signal)).checkpoints ?? [];
+}
+
+export interface HandoffInput {
+  project_id: string;
+  task_ref: string;
+  source_agent: string;
+  target_agent: string;
+  mode?: string;
+  classification?: string;
+}
+
+export interface RedactionReport {
+  id: string;
+  handoff_id: string;
+  scan_outcome: string;
+  blocked_by_policy: boolean;
+  block_reasons: string[] | null;
+  findings: { rule_id: string; severity: string; location: string; redacted_preview: string }[] | null;
+}
+
+async function postWorkflow<T>(path: string, payload: object, signal?: AbortSignal) {
+  const response = await fetch(`/api/v1/${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-AGW-Request": "1" },
+    body: JSON.stringify(payload), cache: "no-store", signal,
+  });
+  return readJSON<T>(response, path);
+}
+
+export function createCheckpoint(projectID: string, taskRef: string, signal?: AbortSignal) {
+  return postWorkflow<{ checkpoint: CheckpointSummary }>("checkpoints", { project_id: projectID, task_ref: taskRef }, signal);
+}
+
+export function previewHandoff(input: HandoffInput & { source_checkpoint_id?: string }, signal?: AbortSignal) {
+  return postWorkflow<{ handoff: HandoffSummary; redaction_report: RedactionReport }>("handoffs/preview", input, signal);
+}
+
+export function recoverHandoff(input: HandoffInput, signal?: AbortSignal) {
+  return postWorkflow<{ handoff: HandoffSummary }>("handoffs/recover", input, signal);
 }
 
 export async function updateCheckpointNotes(
   checkpointID: string,
   expectedNotesRevision: number,
   advisoryNotes: AdvisoryNotesPayload,
+  signal?: AbortSignal,
 ): Promise<CheckpointSummary> {
   const res = await fetch(`/api/v1/checkpoints/${encodeURIComponent(checkpointID)}/notes`, {
     method: "PUT",
     headers: { "Content-Type": "application/json", "X-AGW-Request": "1" },
     body: JSON.stringify({ expected_notes_revision: expectedNotesRevision, advisory_notes: advisoryNotes }),
     cache: "no-store",
+    signal,
   });
   const data = await readJSON<{ checkpoint: CheckpointSummary }>(res, "Notes update");
   return data.checkpoint;
@@ -228,34 +283,48 @@ export interface ConfigFileDiff {
   note?: string;
 }
 
-export async function fetchConfigRoots(): Promise<ConfigRootSummary[]> {
-  const res = await fetch("/api/v1/config-roots", { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" });
+export async function fetchConfigRoots(signal?: AbortSignal): Promise<ConfigRootSummary[]> {
+  const res = await fetch("/api/v1/config-roots", {
+    method: "GET",
+    headers: { "X-AGW-Request": "1" },
+    cache: "no-store",
+    signal,
+  });
   const data = await readJSON<{ config_roots?: ConfigRootSummary[] }>(res, "Config roots fetch");
   return data.config_roots ?? [];
 }
 
-export async function fetchConfigRootFiles(rootID: string): Promise<ConfigRootInspection> {
+export async function fetchConfigRootFiles(rootID: string, signal?: AbortSignal): Promise<ConfigRootInspection> {
   const res = await fetch(`/api/v1/config-roots/${encodeURIComponent(rootID)}/files`, {
     method: "GET",
     headers: { "X-AGW-Request": "1" },
     cache: "no-store",
+    signal,
   });
   return readJSON<ConfigRootInspection>(res, "Config root inspection");
 }
 
-export async function fetchConfigRootFile(rootID: string, fileID: string): Promise<ConfigFileContent> {
+export async function fetchConfigRootFile(
+  rootID: string,
+  fileID: string,
+  signal?: AbortSignal,
+): Promise<ConfigFileContent> {
   const res = await fetch(
     `/api/v1/config-roots/${encodeURIComponent(rootID)}/files?file_id=${encodeURIComponent(fileID)}`,
-    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" },
+    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store", signal },
   );
   const data = await readJSON<{ file: ConfigFileContent }>(res, "Config file read");
   return data.file;
 }
 
-export async function fetchConfigRootDiff(rootID: string, fileID: string): Promise<ConfigFileDiff> {
+export async function fetchConfigRootDiff(
+  rootID: string,
+  fileID: string,
+  signal?: AbortSignal,
+): Promise<ConfigFileDiff> {
   const res = await fetch(
     `/api/v1/config-roots/${encodeURIComponent(rootID)}/diff?file_id=${encodeURIComponent(fileID)}`,
-    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store" },
+    { method: "GET", headers: { "X-AGW-Request": "1" }, cache: "no-store", signal },
   );
   return readJSON<ConfigFileDiff>(res, "Config diff read");
 }
@@ -282,11 +351,12 @@ export interface ConfigSnapshot {
   file_manifest: SnapshotFileEntry[];
 }
 
-export async function fetchConfigRootSnapshots(rootID: string): Promise<ConfigSnapshot[]> {
+export async function fetchConfigRootSnapshots(rootID: string, signal?: AbortSignal): Promise<ConfigSnapshot[]> {
   const res = await fetch(`/api/v1/config-roots/${encodeURIComponent(rootID)}/snapshots`, {
     method: "GET",
     headers: { "X-AGW-Request": "1" },
     cache: "no-store",
+    signal,
   });
   const data = await readJSON<{ snapshots?: ConfigSnapshot[] }>(res, "Snapshots fetch");
   return data.snapshots ?? [];
@@ -412,7 +482,19 @@ export interface ProjectBoard {
   repo_accessible: boolean;
   repo_warning?: string;
   tracked_tasks: BoardTrackedTask[];
-  checklist_docs: BoardChecklistDoc[];
+  checklist_docs?: BoardChecklistDoc[];
+  spec_docs?: { rel_path: string; title: string; status_hint?: string }[];
+  spec_docs_incomplete?: boolean;
+  git_summary?: BoardGitSummary;
+}
+
+export interface BoardGitSummary {
+  head_state?: "branch" | "detached" | "unborn";
+  branch?: string;
+  head_short_sha?: string;
+  last_commit_subject?: string;
+  dirty_count?: number;
+  status: "complete" | "incomplete";
 }
 
 export interface BoardResponse {
@@ -422,10 +504,14 @@ export interface BoardResponse {
   projects: ProjectBoard[];
 }
 
-export async function fetchBoard(scope?: string, drift = false, signal?: AbortSignal): Promise<BoardResponse> {
+export async function fetchBoard({ drift, git, signal }: {
+  drift?: boolean;
+  git?: boolean;
+  signal?: AbortSignal;
+}): Promise<BoardResponse> {
   const params = new URLSearchParams();
-  if (scope) params.set("scope", scope);
   if (drift) params.set("drift", "1");
+  if (git) params.set("git", "1");
   const qs = params.size ? `?${params}` : "";
   const res = await fetch(`/api/v1/board${qs}`, {
     method: "GET",
@@ -433,7 +519,11 @@ export async function fetchBoard(scope?: string, drift = false, signal?: AbortSi
     cache: "no-store",
     signal,
   });
-  return readJSON<BoardResponse>(res, "Task board fetch");
+  const board = await readJSON<BoardResponse>(res, "Task board fetch");
+  if (!Array.isArray(board?.projects) || !Array.isArray(board.scopes) || !board.summary) {
+    throw new Error("The task board response is incomplete.");
+  }
+  return board;
 }
 
 export interface StatsSummary {

@@ -24,18 +24,24 @@ make build
 
 Private scope HTTP reads remain **disabled by default** (`--enable-personal-reads` / `--enable-work-reads` are explicit opt-in flags acknowledging loopback caller disclosure). High-impact registration, final handoff export (`agw handoff export`), and single-file config restore (`agw config restore`) execute via CLI by default.
 
+## Browser workspace
+
+The dark-first workspace includes a persistent light theme. In opt-in mode, use Ctrl+K or Cmd+K to find views and scoped records. The board shows project details and optional Git drift. Usage charts summarize local token counts. Handoffs & Checkpoints supports capture, preview, recovery, and revision-checked notes. Config Studio shows file content, diffs, snapshots, and restore previews. Export approval and restore execution use the CLI.
+
+Follow the [user guide](docs/user-guide.md) to try the complete workflow with disposable repositories and state.
+
 ## CLI Commands
 
 | Command | Purpose |
 |---|---|
 | `agw serve` | Start foreground `127.0.0.1:<port>` server (`47821` default; opt-in `--enable-personal-reads`, `--enable-work-reads`) |
 | `agw doctor` | Verify Git runtime, state directory permissions (`0700`/`0600`), schema versions, and registered root health |
-| `agw project <list\|add\|rebind\|inspect>` | Manage and inspect registered Git repositories under dual-scope locking |
-| `agw config <list\|add\|inspect\|snapshot\|restore>` | Inspect native config roots, create allowlisted `configs.git` snapshots, and run CLI single-file restore |
+| `agw project <list\|add\|rebind\|inspect\|remove>` | Manage and inspect registered Git repositories under dual-scope locking |
+| `agw config <list\|add\|inspect\|snapshot\|restore\|remove>` | Inspect native config roots, create allowlisted `configs.git` snapshots, run CLI single-file restore, and remove stale registrations |
 | `agw checkpoint <create\|notes>` | Capture bounded repository fingerprints and update versioned checkpoint advisory notes |
 | `agw validator <add\|list\|disable\|run>` | Manage allowlisted CLI validators (`trusted_repo_cli`, SHA-256 pinned) and attach observed test results |
 | `agw handoff <preview\|recover\|export>` | Generate/recover private handoffs, run full-artifact redaction scans, and export via CLI |
-| `agw board [--scope personal\|work] [--project <id>] [--drift] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists) |
+| `agw board [--scope personal\|work] [--project <id>] [--drift] [--git] [--json]` | Inspect read-only multi-repo task board (tracked tasks, checkpoints, allowlisted Markdown checklists, repo spec summaries) |
 | `agw search [--scope personal\|work] [--kind ...] [--limit 25] [--rebuild] [--json] <query>` | Search safe project, task, checklist, and config-root metadata using disposable per-scope JSON caches |
 | `agw stats [<add-root\|list-roots\|disable-root>] [flags]` | Aggregate offline token/session usage from explicitly registered local log roots |
 | `agw mcp serve --scope <personal\|work>` | Run opt-in, single-scope-pinned, strictly read-only stdio MCP server |
@@ -66,4 +72,7 @@ make test-browser # Real-browser Playwright security & accessibility suite (comp
 - [Phase 2C Offline Usage & Quota Analytics Spec](docs/phase-2c-analytics-spec.md)
 - [Phase 2D Read-Only Local MCP Spec](docs/phase-2d-mcp-spec.md)
 - [Phase 3 Search & GC Spec](docs/phase-3-spec.md)
+- [Phase 4 UI and Workflow Specification](docs/phase-4-ui-ux-spec.md)
+- [Phase 5 Workspace Specification](docs/phase-5-ux-refactor-spec.md)
 - [Setup & Opt-In Boot Guide](docs/setup.md)
+- [User Guide](docs/user-guide.md)

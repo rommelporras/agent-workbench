@@ -200,8 +200,9 @@ Listener bind (`127.0.0.1:<port>`), exact `Host` (`localhost:<port>`), and canon
 - **Compiled bundle testing:** Vite dev server and proxies sit outside the supported security boundary; all Milestone 0 security tests run against the **compiled embedded SPA**.
 - **Logging boundary:** Persistent logs (`journald`/CLI) must **never** record handoff contents, raw request bodies, or sensitive file contents.
 
-### 5.3 CLI-Only Registration & Resource-ID API
-- Project and configuration-root registration are **CLI-only** in Phase 1 (`agw project add`, `agw project rebind`, `agw config add`). The HTTP API exposes **no** registration `POST` endpoints.
+### 5.3 CLI-Only Registration, Removal & Resource-ID API
+- Project and configuration-root registration and removal are **CLI-only** (`agw project add/rebind/remove`, `agw config add/remove`). The HTTP API exposes **no** registration `POST` or removal `DELETE` endpoints; registry removal keeps historical handoffs, checkpoints, exports, and snapshots on disk while excluding removed registrations from active views.
+- The search cache digest only reads task and checkpoint state for registered projects. Retained artifacts from removed projects stay outside search reads and cache validation.
 - HTTP endpoints **never** accept raw filesystem paths; clients pass registered `project_id` / `root_id` and validated relative `file_id` values resolved server-side.
 
 ### 5.4 Fail-Closed Path Confinement
@@ -302,3 +303,13 @@ agent-workbench/
 ├── README.md
 └── .gitignore
 ```
+
+### Embedded control plane
+
+The embedded React shell defaults to dark mode. Its external entry module restores the local theme preference before rendering. Vite packages the Latin Inter and JetBrains Mono fonts under `/assets/`. Native dialogs and disclosures, external CSS, and SVG presentation attributes support the existing shell CSP.
+
+Health determines which private views may mount. Enabled scopes expose board and usage summaries, metadata search, project detail, checkpoint capture and revision-checked notes, handoff preview and recovery, and Config Studio. The redaction report applies to the returned handoff. CLI commands prepare the operator for final export or single-file restore. The browser renders repository-derived strings as escaped text.
+
+Overview and Task Board read the same board response. Their ordinary requests leave Git inspection disabled. An explicit refresh adds `git=1`, and checklist drift is a separate `drift=1` option. The board endpoint can return bounded spec summaries and an incomplete flag. It rechecks the live registration before publishing repository metadata. The UI offers a checklist starter only from an accessible current registration with a verified empty, unfiltered checklist list.
+
+The handoff wizard pins a checkpoint when it captures one or edits its notes. After an uncertain write, the wizard keeps the current attempt gated until the user reconciles or dismisses it. Config Studio discards results from stale root and file selections. Usage results are keyed to the selected scope and lookback window.

@@ -592,7 +592,9 @@ func computeRegistryDigest(scopeDir *os.File, sc project.Scope, projs []project.
 
 	sortedProjs := append([]project.Project(nil), projs...)
 	sort.Slice(sortedProjs, func(i, j int) bool { return sortedProjs[i].ID < sortedProjs[j].ID })
+	liveProjectIDs := make(map[string]struct{}, len(sortedProjs))
 	for _, p := range sortedProjs {
+		liveProjectIDs[p.ID] = struct{}{}
 		_, _ = fmt.Fprintf(h, "p:%s:%d:%s\n", p.ID, p.RegistrationRevision, p.DefaultClassification)
 	}
 
@@ -605,6 +607,9 @@ func computeRegistryDigest(scopeDir *os.File, sc project.Scope, projs []project.
 	sortedTasks := append([]project.TaskMapping(nil), tasks...)
 	sort.Slice(sortedTasks, func(i, j int) bool { return sortedTasks[i].TaskID < sortedTasks[j].TaskID })
 	for _, t := range sortedTasks {
+		if _, isLive := liveProjectIDs[t.ProjectID]; !isLive {
+			continue
+		}
 		_, _ = fmt.Fprintf(h, "t:%s:%s:%s\n", t.TaskID, t.ProjectID, t.Classification)
 		if scopeDir == nil {
 			continue

@@ -1,19 +1,33 @@
+import { MetricStrip } from "./ui/MetricStrip";
+import { UsageChart } from "./UsageChart";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BarChart3, RefreshCw } from "lucide-react";
-import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
-import { fetchStats, type StatsResponse } from "../lib/api";
+import { fetchStats, type StatsResponse, type StatsRootSummary } from "../lib/api";
 
 const DAY_WINDOWS = [7, 30, 90] as const;
 
-export function UsageStatsCard() {
+function usageRootStatus(root: StatsRootSummary): string {
+  if (root.disabled) return "Disabled";
+  if (!root.accessible) return "Log root is inaccessible";
+  if (root.files_scanned === 0) return root.files_skipped ? "No readable log files" : "No matching log files";
+  return root.requests === 0 ? "No events matched this window" : `${root.requests.toLocaleString()} events parsed`;
+}
+
+export function UsageStatsCard({ scopes }: { scopes: string[] }) {
+  const [scope, setScope] = useState("");
   const [days, setDays] = useState<number>(30);
-  const [stats, setStats] = useState<StatsResponse | null>(null);
+  const [result, setResult] = useState<{ scope: string; days: number; data: StatsResponse } | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const reqSeqRef = useRef<number>(0);
   const abortRef = useRef<AbortController | null>(null);
+  const stats = result?.scope === scope && result.days === days ? result.data : null;
+  const rootsWithStatus = stats?.roots.filter((root) =>
+    root.disabled || !root.accessible || root.requests === 0 || root.files_skipped > 0 ||
+    root.malformed_lines > 0 || root.truncated,
+  ) ?? [];
 
   const loadStats = useCallback(async () => {
     abortRef.current?.abort();
@@ -23,20 +37,20 @@ export function UsageStatsCard() {
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchStats(undefined, days, controller.signal);
+      const data = await fetchStats(scope || undefined, days, controller.signal);
       if (seq !== reqSeqRef.current) return;
-      setStats(data);
+      setResult({ scope, days, data });
     } catch (err) {
       if (seq !== reqSeqRef.current) return;
       if (err instanceof DOMException && err.name === "AbortError") return;
-      setStats(null);
+      setResult(null);
       setError(err instanceof Error ? err.message : "Failed to load usage stats");
     } finally {
       if (seq === reqSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [days]);
+  }, [days, scope]);
 
   useEffect(() => {
     void loadStats();
@@ -51,10 +65,13 @@ export function UsageStatsCard() {
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <CardTitle className="flex items-center gap-2">
-            <BarChart3 className="h-4 w-4 text-emerald-400 shrink-0" />
+            <BarChart3 aria-hidden="true" className="h-4 w-4 text-emerald-400 shrink-0" />
             Offline Usage &amp; Quota Rollup
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2">
+            <select className="record-select" aria-label="Usage scope" value={scope} onChange={event => setScope(event.target.value)}>
+              <option value="">All enabled scopes</option>{scopes.map(item => <option key={item}>{item}</option>)}
+            </select>
             <div className="flex items-center gap-1" role="group" aria-label="Usage lookback window">
               {DAY_WINDOWS.map((w) => (
                 <Button
@@ -70,7 +87,7 @@ export function UsageStatsCard() {
               ))}
             </div>
             <Button variant="secondary" className="px-2.5 py-1 text-xs" onClick={() => void loadStats()} disabled={loading}>
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               Refresh Stats
             </Button>
           </div>
@@ -82,97 +99,60 @@ export function UsageStatsCard() {
 
       <CardContent className="space-y-4">
         {error && (
-          <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">
+          <div role="alert" className="alert-error">
             {error}
           </div>
         )}
+        {loading && <p role="status" className="text-sm text-zinc-400">Loading usage stats…</p>}
 
         {stats && (
           <>
-            <div className="flex flex-wrap gap-2">
-              <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                {stats.summary.active_root_count}/{stats.summary.root_count} roots active
-              </Badge>
-              <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                {stats.summary.sessions} sessions
-              </Badge>
-              <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                {stats.summary.requests} requests
-              </Badge>
-              <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                {stats.summary.input_tokens.toLocaleString()} in / {stats.summary.output_tokens.toLocaleString()} out
-              </Badge>
-              {(stats.summary.cache_read_tokens > 0 || stats.summary.cache_write_tokens > 0) && (
-                <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                  cache {stats.summary.cache_read_tokens.toLocaleString()} read / {stats.summary.cache_write_tokens.toLocaleString()} write
-                </Badge>
-              )}
-              {stats.summary.truncated && (
-                <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-amber-300">
-                  scan truncated
-                </Badge>
-              )}
-            </div>
-
+            <MetricStrip metrics={{
+              "Active roots": `${stats.summary.active_root_count}/${stats.summary.root_count}`,
+              Sessions: stats.summary.sessions, Requests: stats.summary.requests,
+              "Input tokens": stats.summary.input_tokens, "Output tokens": stats.summary.output_tokens,
+              "Cache read": stats.summary.cache_read_tokens, "Cache write": stats.summary.cache_write_tokens,
+              "Cache hit share¹": stats.summary.cache_read_tokens + stats.summary.cache_write_tokens
+                ? Math.round(100 * stats.summary.cache_read_tokens / (stats.summary.cache_read_tokens + stats.summary.cache_write_tokens)) + "%" : "—",
+            }} />
+            <p className="text-xs text-zinc-400">¹ Share of cache tokens read among cache reads and writes.</p>
+            {stats.summary.truncated && <p>Scan truncated</p>}
             {stats.roots.length === 0 ? (
               <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 text-xs text-zinc-400">
                 No usage roots registered for enabled scopes. Register via `agw stats add-root`.
               </div>
+            ) : stats.summary.requests === 0 ? (
+              <p className="alert-warning">No usage events were parsed in the last {stats.days} days.</p>
             ) : (
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
-                  <h3 className="text-xs font-medium uppercase tracking-wide text-zinc-400">By Tool</h3>
-                  {stats.by_tool.length === 0 ? (
-                    <div className="text-xs text-zinc-500">No usage events in the last {stats.days} days.</div>
-                  ) : (
-                    <ul className="space-y-1.5 text-xs">
-                      {stats.by_tool.map((t) => (
-                        <li key={t.tool} className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/70 pb-1.5 last:border-b-0 last:pb-0">
-                          <div>
-                            <span className="font-mono text-zinc-100">{t.tool}</span>
-                            {t.models.length > 0 && (
-                              <span className="ml-2 text-zinc-400">({t.models.join(", ")})</span>
-                            )}
-                          </div>
-                          <span className="font-mono text-zinc-300">
-                            {t.requests} req · {t.input_tokens.toLocaleString()} in / {t.output_tokens.toLocaleString()} out
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                  {stats.by_tool.length ? <UsageChart title="Tokens by tool" category="Tool" rows={stats.by_tool.map(item => ({
+                    label: item.tool, input: item.input_tokens, output: item.output_tokens, requests: item.requests, models: item.models,
+                  }))} /> : <p>No usage events in the last {stats.days} days.</p>}
                 </div>
-
                 <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
-                  <h3 className="text-xs font-medium uppercase tracking-wide text-zinc-400">Recent UTC Days</h3>
-                  {stats.by_day.length === 0 ? (
-                    <div className="text-xs text-zinc-500">No daily usage recorded.</div>
-                  ) : (
-                    <ul className="space-y-1.5 text-xs">
-                      {stats.by_day.slice(0, 10).map((d) => (
-                        <li key={d.date} className="flex items-center justify-between gap-2 border-b border-zinc-800/70 pb-1.5 last:border-b-0 last:pb-0">
-                          <span className="font-mono text-zinc-200">{d.date}</span>
-                          <span className="font-mono text-zinc-300">
-                            {d.requests} req · {d.input_tokens.toLocaleString()} in / {d.output_tokens.toLocaleString()} out
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                  {stats.by_day.length ? <UsageChart title="Daily tokens (UTC)" category="Date" rows={stats.by_day.slice(0, 10).reverse().map(item => ({
+                    label: item.date, input: item.input_tokens, output: item.output_tokens, requests: item.requests,
+                  }))} /> : <p>No daily usage recorded.</p>}
                 </div>
               </div>
             )}
 
-            {stats.roots.some((r) => !r.accessible || r.files_skipped > 0 || r.malformed_lines > 0) && (
-              <div className="flex flex-wrap gap-2 text-xs text-zinc-400">
-                {stats.roots
-                  .filter((r) => !r.accessible || r.files_skipped > 0 || r.malformed_lines > 0)
-                  .map((r) => (
-                    <Badge key={r.root_id} variant="outline" className="border-amber-500/40 bg-amber-500/10 text-amber-300">
-                      {r.label || r.tool}: {!r.accessible ? r.warning || "inaccessible" : `skipped=${r.files_skipped} malformed=${r.malformed_lines}`}
-                    </Badge>
+            {rootsWithStatus.length > 0 && (
+              <section aria-labelledby="usage-root-status" className="space-y-2">
+                <h3 id="usage-root-status" className="text-sm font-semibold">Log root status</h3>
+                <dl className="usage-roots">
+                  {rootsWithStatus.map((root) => (
+                    <div key={root.root_id}>
+                      <dt>{root.label || root.tool}</dt>
+                      <dd>{usageRootStatus(root)}</dd>
+                      {root.files_skipped > 0 && <dd>{root.files_skipped} files skipped</dd>}
+                      {root.malformed_lines > 0 && <dd>{root.malformed_lines} malformed lines</dd>}
+                      {root.truncated && <dd>Scan truncated</dd>}
+                    </div>
                   ))}
-              </div>
+                </dl>
+              </section>
             )}
           </>
         )}

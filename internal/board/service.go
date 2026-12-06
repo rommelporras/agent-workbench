@@ -16,9 +16,10 @@ import (
 
 // Service builds read-only multi-repo task board snapshots across permitted scopes.
 type Service struct {
-	store    *project.Store
-	handoffs *handoff.Service
-	now      func() time.Time
+	store      *project.Store
+	handoffs   *handoff.Service
+	now        func() time.Time
+	gitInspect gitBoardInspector
 }
 
 // NewService constructs a read-only Task Board service.
@@ -30,9 +31,10 @@ func NewService(store *project.Store, handoffs *handoff.Service) (*Service, erro
 		return nil, fmt.Errorf("%w: handoff service is required", project.ErrInvalidInput)
 	}
 	return &Service{
-		store:    store,
-		handoffs: handoffs,
-		now:      func() time.Time { return time.Now().UTC() },
+		store:      store,
+		handoffs:   handoffs,
+		now:        func() time.Time { return time.Now().UTC() },
+		gitInspect: gitops.InspectBoardGit,
 	}, nil
 }
 
@@ -50,7 +52,7 @@ func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ..
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if opts.Drift {
+	if opts.Drift || opts.Git {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, gitops.DefaultLimits().MaxElapsed)
 		defer cancel()
@@ -96,19 +98,29 @@ func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ..
 				sd.projects = projs
 			}
 
+			liveByID := make(map[string]struct{}, len(sd.projects))
+			for _, p := range sd.projects {
+				liveByID[p.ID] = struct{}{}
+			}
 			tasks, err := s.store.ListTasksInScopeLocked(scopeDir, projectFilter)
 			if err != nil {
 				return err
 			}
-			chks, err := s.handoffs.ListCheckpointsInScopeLocked(scopeDir, sc, projectFilter)
+			liveTasks := make([]project.TaskMapping, 0, len(tasks))
+			for _, tk := range tasks {
+				if _, ok := liveByID[tk.ProjectID]; ok {
+					liveTasks = append(liveTasks, tk)
+				}
+			}
+			chks, err := s.handoffs.ListCheckpointsInScopeLocked(scopeDir, sc, projectFilter, liveByID)
 			if err != nil {
 				return err
 			}
-			hofs, err := s.handoffs.ListHandoffsInScopeLocked(scopeDir, sc, projectFilter)
+			hofs, err := s.handoffs.ListHandoffsInScopeLocked(scopeDir, sc, projectFilter, liveByID)
 			if err != nil {
 				return err
 			}
-			sd.tasks = tasks
+			sd.tasks = liveTasks
 			sd.checkpoints = chks
 			sd.handoffs = hofs
 			return validateScopeClassifications(sd)
@@ -121,8 +133,8 @@ func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ..
 		}
 
 		// Perform repo filesystem and optional offline Git reads outside the scope lock
-		// so slow repos or drift scans cannot starve concurrent scope writers.
-		built := buildScopeProjects(ctx, sd, opts.Drift)
+		// so slow repos or drift/summary scans cannot starve concurrent scope writers.
+		built := buildScopeProjects(ctx, sd, opts, s.gitInspect)
 
 		// Re-verify project registrations under a brief read lock to fail closed on concurrent rebind/removal.
 		currentByID := make(map[string]project.Project, len(sd.projects))
@@ -152,8 +164,13 @@ func (s *Service) Build(ctx context.Context, opts QueryOptions, allowedScopes ..
 				pb.RepoAccessible = false
 				pb.RepoWarning = "project_rebound"
 				pb.ChecklistDocs = []ChecklistDoc{}
+				pb.SpecDocs = nil
+				pb.SpecDocsIncomplete = false
 				if opts.Drift {
 					pb.DriftStatus = "incomplete"
+				}
+				if opts.Git {
+					pb.GitSummary = &GitSummary{Status: "incomplete"}
 				}
 			}
 			out.appendProjectBoard(pb)
@@ -198,7 +215,7 @@ func validateScopeClassifications(sd scopeData) error {
 	return nil
 }
 
-func buildScopeProjects(ctx context.Context, sd scopeData, drift bool) []ProjectBoard {
+func buildScopeProjects(ctx context.Context, sd scopeData, opts QueryOptions, gitFn gitBoardInspector) []ProjectBoard {
 	tasksByProject := make(map[string][]project.TaskMapping)
 	for _, t := range sd.tasks {
 		tasksByProject[t.ProjectID] = append(tasksByProject[t.ProjectID], t)
@@ -215,7 +232,7 @@ func buildScopeProjects(ctx context.Context, sd scopeData, drift bool) []Project
 	}
 	built := make([]ProjectBoard, 0, len(sd.projects))
 	for _, p := range sd.projects {
-		built = append(built, buildProjectBoard(ctx, drift, p, tasksByProject[p.ID], chksByKey, hofsByKey))
+		built = append(built, buildProjectBoard(ctx, opts, gitFn, p, tasksByProject[p.ID], chksByKey, hofsByKey))
 	}
 	return built
 }
@@ -236,7 +253,7 @@ func (out *Board) appendProjectBoard(pb ProjectBoard) {
 }
 
 func buildProjectBoard(
-	ctx context.Context, drift bool,
+	ctx context.Context, opts QueryOptions, gitFn gitBoardInspector,
 	proj project.Project,
 	tasks []project.TaskMapping,
 	chksByKey map[string][]handoff.Checkpoint,
@@ -245,7 +262,7 @@ func buildProjectBoard(
 	allowed := make([]string, len(proj.AllowedAgents))
 	copy(allowed, proj.AllowedAgents)
 
-	accessible, warning, docs, driftStatus := inspectProjectMarkdownDocs(ctx, proj, drift)
+	insp := inspectProjectRepo(ctx, proj, opts, gitFn)
 
 	tracked := make([]TrackedTask, 0, len(tasks))
 	for _, t := range tasks {
@@ -294,11 +311,14 @@ func buildProjectBoard(
 		DefaultClassification: proj.DefaultClassification,
 		AllowedAgents:         allowed,
 		RegistrationRevision:  proj.RegistrationRevision,
-		DriftStatus:           driftStatus,
-		RepoAccessible:        accessible,
-		RepoWarning:           warning,
+		DriftStatus:           insp.driftStatus,
+		RepoAccessible:        insp.accessible,
+		RepoWarning:           insp.warning,
 		TrackedTasks:          tracked,
-		ChecklistDocs:         docs,
+		ChecklistDocs:         insp.docs,
+		SpecDocs:              insp.specDocs,
+		SpecDocsIncomplete:    insp.specDocsIncomplete,
+		GitSummary:            insp.gitSummary,
 	}
 }
 

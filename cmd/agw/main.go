@@ -90,12 +90,12 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Agent Workbench (agw) — v0.3 (Phase 1 + Phase 1.2 + Phase 2A–2D + Phase 3A–3B)")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agw serve [--port 47821] [--enable-personal-reads] [--enable-work-reads]")
-	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect> [flags]")
-	fmt.Fprintln(w, "  agw config <list|add|inspect|snapshot|restore> [flags]")
+	fmt.Fprintln(w, "  agw project <list|add|rebind|inspect|remove> [flags]")
+	fmt.Fprintln(w, "  agw config <list|add|inspect|snapshot|restore|remove> [flags]")
 	fmt.Fprintln(w, "  agw checkpoint <create|notes> [flags]")
 	fmt.Fprintln(w, "  agw validator <add|list|disable|run> [flags]")
 	fmt.Fprintln(w, "  agw handoff <preview|recover|export> [flags]")
-	fmt.Fprintln(w, "  agw board [--scope personal|work] [--project <id>] [--drift] [--json]")
+	fmt.Fprintln(w, "  agw board [--scope personal|work] [--project <id>] [--drift] [--git] [--json]")
 	fmt.Fprintln(w, "  agw search [--scope personal|work] [--kind project|task|checklist|config] [--limit 25] [--rebuild] [--json] <query>")
 	fmt.Fprintln(w, "  agw stats [<add-root|list-roots|disable-root>] [flags]")
 	fmt.Fprintln(w, "  agw mcp serve --scope <personal|work>")
@@ -221,7 +221,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 func runProject(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: agw project <list|add|rebind|inspect> [flags]")
+		fmt.Fprintln(stderr, "usage: agw project <list|add|rebind|inspect|remove> [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -233,6 +233,8 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 		return runProjectRebind(args[1:], stdout, stderr)
 	case "inspect":
 		return runProjectInspect(args[1:], stdout, stderr)
+	case "remove":
+		return runProjectRemove(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown project subcommand %q\n", args[0])
 		return 2
@@ -416,9 +418,39 @@ func runProjectInspect(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runProjectRemove(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("project remove", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	id := fs.String("id", "", "project id (proj_...)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	removed, err := store.RemoveProject(strings.TrimSpace(*id))
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(removed)
+		return 0
+	}
+	fmt.Fprintf(stdout, "removed %s (%s, %s)\n", removed.ID, removed.Scope, removed.RepoPath)
+	return 0
+}
+
 func runConfig(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: agw config <list|add|inspect|snapshot|restore> [flags]")
+		fmt.Fprintln(stderr, "usage: agw config <list|add|inspect|snapshot|restore|remove> [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -432,10 +464,42 @@ func runConfig(args []string, stdout, stderr io.Writer) int {
 		return runConfigSnapshot(args[1:], stdout, stderr)
 	case "restore":
 		return runConfigRestore(args[1:], stdout, stderr)
+	case "remove":
+		return runConfigRemove(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown config subcommand %q\n", args[0])
 		return 2
 	}
+}
+
+func runConfigRemove(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config remove", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	id := fs.String("id", "", "config root id (cfg_...)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	store, err := openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	res, err := store.RemoveConfigRoot(strings.TrimSpace(*id))
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(res)
+		return 0
+	}
+	fmt.Fprintf(stdout, "removed %s (%s, %s, pruned_projects=%d)\n", res.Root.ID, res.Root.Scope, res.Root.Tool, len(res.PrunedProjectIDs))
+	return 0
 }
 
 func runConfigList(args []string, stdout, stderr io.Writer) int {
@@ -1496,6 +1560,7 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 	scopeStr := fs.String("scope", "", "optional scope filter (personal|work)")
 	projID := fs.String("project", "", "optional project id filter (proj_...)")
 	drift := fs.Bool("drift", false, "compare checklist path references with Git status")
+	gitSummary := fs.Bool("git", false, "include bounded live Git branch/commit/dirty summary")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -1531,7 +1596,12 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	b, err := bSvc.Build(context.Background(), board.QueryOptions{ProjectID: strings.TrimSpace(*projID), Drift: *drift}, scopes...)
+	b, err := bSvc.Build(context.Background(), board.QueryOptions{
+		ProjectID:       strings.TrimSpace(*projID),
+		Drift:           *drift,
+		Git:             *gitSummary,
+		IncludeSpecDocs: true,
+	}, scopes...)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -1552,6 +1622,12 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "\n[%s] %s (%s, class=%s)%s\n", p.Scope, p.Name, p.ProjectID, p.DefaultClassification, warn)
 		if p.DriftStatus != "" {
 			fmt.Fprintf(stdout, "  drift scan: %s\n", p.DriftStatus)
+		}
+		if p.GitSummary != nil {
+			fmt.Fprintf(stdout, "  git: status=%s head=%s branch=%s sha=%s\n", p.GitSummary.Status, p.GitSummary.HeadState, p.GitSummary.Branch, p.GitSummary.HeadShortSHA)
+		}
+		for _, sd := range p.SpecDocs {
+			fmt.Fprintf(stdout, "  spec %s (%s)\n", sd.RelPath, sd.Title)
 		}
 		for _, t := range p.TrackedTasks {
 			chkInfo := "no-checkpoint"

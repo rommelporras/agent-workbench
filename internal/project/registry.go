@@ -26,8 +26,10 @@ const (
 
 // Store manages the split personal and work project registries on disk.
 type Store struct {
-	stateDir string
-	now      func() time.Time
+	stateDir    string
+	now         func() time.Time
+	writeJSONFn func(regDir *os.File, fileName string, v any) error
+	syncDirFn   func(regDir *os.File) error
 }
 
 // DefaultStateDir returns AGW_STATE_DIR if set, otherwise ~/.local/share/agent-workbench.
@@ -56,8 +58,10 @@ func NewStore(stateDir string) (*Store, error) {
 		return nil, fmt.Errorf("resolve state directory: %w", err)
 	}
 	return &Store{
-		stateDir: filepath.Clean(abs),
-		now:      func() time.Time { return time.Now().UTC() },
+		stateDir:    filepath.Clean(abs),
+		now:         func() time.Time { return time.Now().UTC() },
+		writeJSONFn: WriteJSONAtomicAt,
+		syncDirFn:   func(d *os.File) error { return d.Sync() },
 	}, nil
 }
 
@@ -705,6 +709,247 @@ func (s *Store) ResolveTaskID(scope Scope, projectID, externalRef string) (TaskM
 		return TaskMapping{}, err
 	}
 	return mapping, nil
+}
+
+// GetConfigRootInScopeLocked reads a config root from scopeDir's registry for callers
+// already holding the scope lock.
+func (s *Store) GetConfigRootInScopeLocked(scopeDir *os.File, scope Scope, rootID string) (ConfigRoot, error) {
+	if !IsValidConfigRootID(rootID) {
+		return ConfigRoot{}, fmt.Errorf("%w: invalid config root id %q", ErrInvalidInput, rootID)
+	}
+	regDir, exists, err := OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
+	if err != nil {
+		return ConfigRoot{}, err
+	}
+	if !exists {
+		return ConfigRoot{}, fmt.Errorf("%w: config root %s", ErrNotFound, rootID)
+	}
+	defer regDir.Close()
+	st, err := s.readConfigRootsAt(regDir, scope)
+	if err != nil {
+		return ConfigRoot{}, err
+	}
+	for _, r := range st.ConfigRoots {
+		if r.ID == rootID {
+			return r, nil
+		}
+	}
+	return ConfigRoot{}, fmt.Errorf("%w: config root %s", ErrNotFound, rootID)
+}
+
+// RemoveConfigRootResult reports a removed config root and any projects whose ConfigRootIDs were pruned.
+type RemoveConfigRootResult struct {
+	Root             ConfigRoot `json:"root"`
+	PrunedProjectIDs []string   `json:"pruned_project_ids"`
+}
+
+func (s *Store) findProjectOwnerScopeReadOnly(id string) (Scope, bool, error) {
+	for _, sc := range AllScopes() {
+		var found bool
+		err := s.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
+			if !exists || scopeDir == nil {
+				return nil
+			}
+			_, err := s.GetProjectInScopeLocked(scopeDir, sc, id)
+			if err == nil {
+				found = true
+				return nil
+			}
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			return err
+		})
+		if err != nil {
+			return "", false, err
+		}
+		if found {
+			return sc, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (s *Store) findConfigRootOwnerScopeReadOnly(id string) (Scope, bool, error) {
+	for _, sc := range AllScopes() {
+		var found bool
+		err := s.WithScopeReadLock(sc, func(scopeDir *os.File, exists bool) error {
+			if !exists || scopeDir == nil {
+				return nil
+			}
+			_, err := s.GetConfigRootInScopeLocked(scopeDir, sc, id)
+			if err == nil {
+				found = true
+				return nil
+			}
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			return err
+		})
+		if err != nil {
+			return "", false, err
+		}
+		if found {
+			return sc, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// RemoveProject removes a registered project from projects.json without deleting historical
+// checkpoints, handoffs, exports, or task mappings on disk.
+func (s *Store) RemoveProject(id string) (Project, error) {
+	if !IsValidProjectID(id) {
+		return Project{}, fmt.Errorf("%w: invalid project id %q", ErrInvalidInput, id)
+	}
+	ownerScope, found, err := s.findProjectOwnerScopeReadOnly(id)
+	if err != nil {
+		return Project{}, err
+	}
+	if !found {
+		return Project{}, fmt.Errorf("%w: project %s", ErrNotFound, id)
+	}
+
+	var removed Project
+	err = s.WithScopeWriteLock(ownerScope, func(scopeDir *os.File) error {
+		regDir, exists, err := OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: project %s", ErrNotFound, id)
+		}
+		defer regDir.Close()
+
+		st, err := s.readProjectsAt(regDir, ownerScope)
+		if err != nil {
+			return err
+		}
+		idx := -1
+		for i, p := range st.Projects {
+			if p.ID == id {
+				idx = i
+				removed = p
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("%w: project %s", ErrNotFound, id)
+		}
+		updated := make([]Project, 0, len(st.Projects)-1)
+		updated = append(updated, st.Projects[:idx]...)
+		updated = append(updated, st.Projects[idx+1:]...)
+		st.Projects = updated
+		return s.writeJSONFn(regDir, projectsFileName, st)
+	})
+	if err != nil {
+		return Project{}, err
+	}
+	return removed, nil
+}
+
+// RemoveConfigRoot durably prunes references from projects.json before removing the config root
+// from config-roots.json, preserving historical snapshots and restore previews on disk.
+func (s *Store) RemoveConfigRoot(id string) (RemoveConfigRootResult, error) {
+	if !IsValidConfigRootID(id) {
+		return RemoveConfigRootResult{}, fmt.Errorf("%w: invalid config root id %q", ErrInvalidInput, id)
+	}
+	ownerScope, found, err := s.findConfigRootOwnerScopeReadOnly(id)
+	if err != nil {
+		return RemoveConfigRootResult{}, err
+	}
+	if !found {
+		return RemoveConfigRootResult{}, fmt.Errorf("%w: config root %s", ErrNotFound, id)
+	}
+
+	res := RemoveConfigRootResult{PrunedProjectIDs: []string{}}
+	err = s.WithScopeWriteLock(ownerScope, func(scopeDir *os.File) error {
+		regDir, exists, err := OpenDirAtReadOnly(int(scopeDir.Fd()), registryDirName)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: config root %s", ErrNotFound, id)
+		}
+		defer regDir.Close()
+
+		cfgStore, err := s.readConfigRootsAt(regDir, ownerScope)
+		if err != nil {
+			return err
+		}
+		cfgIdx := -1
+		for i, r := range cfgStore.ConfigRoots {
+			if r.ID == id {
+				cfgIdx = i
+				res.Root = r
+				break
+			}
+		}
+		if cfgIdx < 0 {
+			return fmt.Errorf("%w: config root %s", ErrNotFound, id)
+		}
+
+		projStore, err := s.readProjectsAt(regDir, ownerScope)
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		projectsChanged := false
+		for i := range projStore.Projects {
+			p := &projStore.Projects[i]
+			if len(p.ConfigRootIDs) == 0 {
+				continue
+			}
+			filtered := make([]string, 0, len(p.ConfigRootIDs))
+			pruned := false
+			for _, cid := range p.ConfigRootIDs {
+				if cid == id {
+					pruned = true
+					continue
+				}
+				filtered = append(filtered, cid)
+			}
+			if pruned {
+				p.ConfigRootIDs = filtered
+				p.RegistrationRevision++
+				p.UpdatedAt = now
+				projectsChanged = true
+				res.PrunedProjectIDs = append(res.PrunedProjectIDs, p.ID)
+			}
+		}
+
+		if projectsChanged {
+			if err := s.writeJSONFn(regDir, projectsFileName, projStore); err != nil {
+				return err
+			}
+		}
+		// Enforce a durable registry-directory sync before deleting the root, even on a retry
+		// where a prior rename already pruned projects.json but its dir sync failed.
+		if err := s.syncDirFn(regDir); err != nil {
+			return fmt.Errorf("%w: sync registry after project prune: %v", ErrDurabilityUncertain, err)
+		}
+
+		updatedRoots := make([]ConfigRoot, 0, len(cfgStore.ConfigRoots)-1)
+		updatedRoots = append(updatedRoots, cfgStore.ConfigRoots[:cfgIdx]...)
+		updatedRoots = append(updatedRoots, cfgStore.ConfigRoots[cfgIdx+1:]...)
+		cfgStore.ConfigRoots = updatedRoots
+		if err := s.writeJSONFn(regDir, configRootsFileName, cfgStore); err != nil {
+			if projectsChanged && !errors.Is(err, ErrDurabilityUncertain) {
+				return fmt.Errorf("%w: pruned %d project link(s) from %s, but removing config root %s failed (root remains registered; retry is safe): %w",
+					ErrPartialCompletion, len(res.PrunedProjectIDs), projectsFileName, id, err)
+			}
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrPartialCompletion) {
+			return res, err
+		}
+		return RemoveConfigRootResult{}, err
+	}
+	return res, nil
 }
 
 // GetProjectInScopeLocked reads a project from scopeDir's registry for callers already

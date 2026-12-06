@@ -1,4 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { CommandPalette } from "./components/CommandPalette";
+import { OverviewSummary } from "./components/OverviewSummary";
+import { CopyCommandButton } from "./components/ui/CopyCommandButton";
+import type { SearchHit } from "./lib/api";
+import { ThemeToggle } from "./components/ThemeToggle";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowRightLeft,
@@ -15,9 +20,8 @@ import {
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./components/ui/card";
-import { CheckpointNotesCard } from "./components/CheckpointNotesCard";
+import { HandoffWorkspace } from "./components/HandoffWorkspace";
 import { ConfigStudioCard } from "./components/ConfigStudioCard";
-import { SafeMarkdownPreview } from "./components/SafeMarkdownPreview";
 import { SearchCard } from "./components/SearchCard";
 import { TaskBoardCard } from "./components/TaskBoardCard";
 import { UsageStatsCard } from "./components/UsageStatsCard";
@@ -54,9 +58,14 @@ function parseViewFromHash(hash: string): ViewId {
   return matched ? matched.id : "overview";
 }
 
+function privateContext(health: HealthResponse | null) {
+  return JSON.stringify([health?.instance_id, [...(health?.enabled_read_scopes ?? [])].sort()]);
+}
+
 const ACTIVE_GATES = ["Host", "Origin", "Sec-Fetch-Site", "frame-ancestors", "no-store"] as const;
 
 export default function App() {
+  const [jump, setJump] = useState({ project: "", root: "", query: "", handoff: "" });
   const [selectedView, setSelectedView] = useState<ViewId>(() => parseViewFromHash(window.location.hash));
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -67,32 +76,48 @@ export default function App() {
   const [smokeError, setSmokeError] = useState<string | null>(null);
   const [runningSmoke, setRunningSmoke] = useState<boolean>(false);
 
-  const [handoffs, setHandoffs] = useState<HandoffSummary[]>([]);
+  const [handoffContext, setHandoffContext] = useState("");
+  const [storedHandoffs, setHandoffs] = useState<HandoffSummary[]>([]);
   const [handoffsError, setHandoffsError] = useState<string | null>(null);
 
+  const healthSequence = useRef(0);
   const loadHealth = useCallback(async () => {
+    const sequence = ++healthSequence.current;
     setLoadingHealth(true);
     setHealthError(null);
     try {
       const data = await fetchHealth();
+      if (sequence !== healthSequence.current) return;
       setHealth(data);
+      const nextContext = privateContext(data);
+      setHandoffContext((prev) => {
+        if (prev && prev !== nextContext) {
+          setJump({ project: "", root: "", query: "", handoff: "" });
+        }
+        return prev;
+      });
       if ((data.enabled_read_scopes ?? []).length > 0) {
         try {
           const list = await fetchHandoffs();
+          if (sequence !== healthSequence.current) return;
+          setHandoffContext(nextContext);
           setHandoffs(list);
           setHandoffsError(null);
         } catch (err) {
+          if (sequence !== healthSequence.current) return;
+          setHandoffs([]);
           setHandoffsError(err instanceof Error ? err.message : "Failed to load handoffs");
         }
       } else {
         setHandoffs([]);
       }
     } catch (err) {
+      if (sequence !== healthSequence.current) return;
       setHealth(null);
       setHandoffs([]);
       setHealthError(err instanceof Error ? err.message : "Unknown error");
     } finally {
-      setLoadingHealth(false);
+      if (sequence === healthSequence.current) setLoadingHealth(false);
     }
   }, []);
 
@@ -102,6 +127,7 @@ export default function App() {
 
   useEffect(() => {
     const syncViewFromLocation = () => {
+      setJump({ project: "", root: "", query: "", handoff: "" });
       setSelectedView(parseViewFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", syncViewFromLocation);
@@ -130,19 +156,35 @@ export default function App() {
 
   const enabledScopes = health?.enabled_read_scopes ?? [];
   const hasEnabledReads = health !== null && enabledScopes.length > 0;
+  const context = privateContext(health);
+  const handoffs = handoffContext === context ? storedHandoffs : [];
   const scopeUnknown = health === null;
   const activeView: ViewId = hasEnabledReads ? selectedView : "overview";
+
+  function navigate(view: ViewId, project = "", root = "", query = "", handoff = "") {
+    setJump({ project, root, query, handoff });
+    setSelectedView(view);
+    if (location.hash !== `#${view}`) history.pushState(null, "", `#${view}`);
+  }
+
+  function openHit(hit: SearchHit) {
+    if (hit.kind === "config") navigate("config", "", hit.root_id || hit.id);
+    else navigate("board", hit.project_id || (hit.kind === "project" ? hit.id : ""), "", hit.kind === "project" ? "" : hit.title);
+  }
+
+  useEffect(() => {
+    if (health && !hasEnabledReads && location.hash && location.hash !== "#overview") {
+      history.replaceState(null, "", "#overview");
+      setSelectedView("overview");
+    }
+  }, [health, hasEnabledReads, selectedView]);
 
   function handleNavSelect(e: React.MouseEvent<HTMLAnchorElement>, viewId: ViewId) {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
       return;
     }
     e.preventDefault();
-    setSelectedView(viewId);
-    const nextHash = `#${viewId}`;
-    if (window.location.hash !== nextHash) {
-      window.history.pushState(null, "", nextHash);
-    }
+    navigate(viewId);
   }
 
   return (
@@ -212,6 +254,8 @@ export default function App() {
               })}
             </ul>
           </nav>
+          <ThemeToggle />
+          {hasEnabledReads && <CommandPalette key={context} views={NAV_ITEMS} onNavigate={id => navigate(parseViewFromHash(id))} onHit={openHit} />}
         </div>
 
         <div className="block rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs text-zinc-400 space-y-1.5">
@@ -239,15 +283,17 @@ export default function App() {
 
       {/* Main content */}
       <main className="flex-1 min-w-0 p-5 sm:p-6 lg:p-8">
-        <div className="mx-auto w-full max-w-6xl space-y-6">
+        <div key={context} className="mx-auto w-full max-w-6xl space-y-6">
           <header className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 pb-5">
             <div className="min-w-0">
               <h1 className="text-xl font-semibold tracking-tight">
-                Local Control Plane — {hasEnabledReads ? "Phase 3 (v0.3)" : "Milestone 0"}
+                {hasEnabledReads ? NAV_ITEMS.find(item => item.id === activeView)?.label : "Local Control Plane — Milestone 0"}
               </h1>
-              <p className="text-sm text-zinc-400 mt-0.5">
-                Foreground WSL2 baseline with browser-isolation &amp; single-port authority checks.
-              </p>
+              {!hasEnabledReads && (
+                <p className="text-sm text-zinc-400 mt-0.5">
+                  Foreground WSL2 baseline with browser-isolation &amp; single-port authority checks.
+                </p>
+              )}
             </div>
             <Button variant="secondary" onClick={() => void loadHealth()} disabled={loadingHealth}>
               <RefreshCw className={`h-4 w-4 ${loadingHealth ? "animate-spin" : ""}`} />
@@ -257,6 +303,17 @@ export default function App() {
 
           {activeView === "overview" && (
             <>
+              {hasEnabledReads && (
+                <OverviewSummary
+                  handoffs={handoffs}
+                  onHandoff={id => navigate("handoffs", "", "", "", id)}
+                  scopes={enabledScopes.length}
+                  onProject={id => navigate("board", id)}
+                  onStartHandoff={id => navigate("handoffs", id)}
+                />
+              )}
+              <details open={!hasEnabledReads} className={hasEnabledReads ? "diagnostics" : undefined}>
+                <summary hidden={!hasEnabledReads}>Loopback diagnostics</summary>
               <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
                 {/* Live Backend Status */}
                 <Card>
@@ -356,6 +413,7 @@ export default function App() {
                 </Card>
               </div>
 
+              </details>
               {health !== null && !hasEnabledReads && (
                 <Card data-testid="m0-unlock-hint" className="border-amber-500/30 bg-amber-500/5">
                   <CardHeader>
@@ -375,111 +433,34 @@ export default function App() {
                   <CardContent className="space-y-3 text-xs text-zinc-300">
                     <div>
                       <p className="font-medium text-zinc-200 mb-1.5">1. Register local repositories, config roots, or usage logs via CLI:</p>
-                      <pre className="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-zinc-200">
-                        {`./bin/agw project add --scope personal --name my-repo --path /path/to/repo --agent codex-cli\n./bin/agw config add --scope personal --tool kiro-cli --path ~/.kiro --include-glob "**"\n./bin/agw stats add-root --scope personal --tool claude-code --path ~/.claude/projects`}
-                      </pre>
+                      <CopyCommandButton command={`./bin/agw project add --scope personal --name my-repo --path /path/to/repo --agent codex-cli\n./bin/agw config add --scope personal --tool kiro-cli --path ~/.kiro --include-glob "**"\n./bin/agw stats add-root --scope personal --tool claude-code --path ~/.claude/projects`} />
                     </div>
                     <div>
                       <p className="font-medium text-zinc-200 mb-1.5">2. Restart the server with explicit scope read opt-in:</p>
-                      <pre className="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-emerald-300">
-                        {`./bin/agw serve --enable-personal-reads\n# or include work scope:\n./bin/agw serve --enable-personal-reads --enable-work-reads`}
-                      </pre>
+                      <CopyCommandButton command={`./bin/agw serve --enable-personal-reads\n# or include work scope:\n./bin/agw serve --enable-personal-reads --enable-work-reads`} />
                     </div>
                   </CardContent>
                 </Card>
               )}
 
-              {/* Roadmap Strip */}
-              <Card>
-                <CardHeader>
-                  <CardTitle>Delivery Roadmap</CardTitle>
-                  <CardDescription>Incremental milestones isolated until each security gate is verified.</CardDescription>
-                </CardHeader>
-                <CardContent>
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-3 text-sm">
-                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
-                      <div className="font-medium text-emerald-300">M0–M4 · v0.1 Foundation &amp; Handoffs (Verified)</div>
-                      <p className="text-xs text-zinc-400 mt-1">
-                        Go + embedded SPA, isolation gates, bounded Git fingerprint, redaction &amp; CLI export.
-                      </p>
-                    </div>
-                    <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                      <div className="font-medium text-zinc-200">M5–M8 &amp; Phase 1.2 · Config &amp; Validators (Verified)</div>
-                      <p className="text-xs text-zinc-400 mt-1">
-                        Per-file ownership, allowlisted snapshots, CLI restore &amp; allowlisted validators.
-                      </p>
-                    </div>
-                    <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                      <div className="font-medium text-zinc-200">Phase 2–3 · Board, Analytics, MCP &amp; Search (Verified)</div>
-                      <p className="text-xs text-zinc-400 mt-1">
-                        Task board, Git drift, offline usage rollups, stdio MCP, cross-repo search &amp; CLI GC.
-                      </p>
-                    </div>
-                  </div>
-                </CardContent>
-              </Card>
             </>
           )}
 
-          {hasEnabledReads && activeView === "search" && <SearchCard enabledScopes={enabledScopes} />}
-          {hasEnabledReads && activeView === "board" && <TaskBoardCard />}
-          {hasEnabledReads && activeView === "usage" && <UsageStatsCard />}
+          {hasEnabledReads && activeView === "search" && <SearchCard onHit={openHit} enabledScopes={enabledScopes} />}
+          {hasEnabledReads && activeView === "board" && <TaskBoardCard key={JSON.stringify(jump)} initialProject={jump.project} initialQuery={jump.query} onConfigRoot={id => navigate("config", "", id)} />}
+          {hasEnabledReads && activeView === "usage" && <UsageStatsCard scopes={enabledScopes} />}
           {hasEnabledReads && activeView === "handoffs" && (
-            <>
-              <CheckpointNotesCard />
-
-              {/* Private Handoff Previews (only shown when HTTP read scopes are opted in) */}
-              <Card>
-                <CardHeader>
-                  <div className="flex items-center justify-between gap-2">
-                    <CardTitle className="flex items-center gap-2">
-                      <ArrowRightLeft className="h-4 w-4 text-emerald-400 shrink-0" />
-                      Private Handoff Previews
-                    </CardTitle>
-                    <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                      {handoffs.length} stored
-                    </Badge>
-                  </div>
-                  <CardDescription>
-                    Untrusted repository and advisory Markdown rendered strictly as plain escaped blocks.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  {handoffsError && (
-                    <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">
-                      {handoffsError}
-                    </div>
-                  )}
-                  {handoffs.length === 0 && !handoffsError ? (
-                    <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 text-xs text-zinc-400">
-                      No handoffs stored for enabled scopes yet. Create via `agw handoff preview` or `agw handoff recover`.
-                    </div>
-                  ) : (
-                    handoffs.map((hof) => (
-                      <div key={hof.id} className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-4 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <span className="font-mono text-zinc-200">{hof.id}</span>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                              {hof.handoff_kind}
-                            </Badge>
-                            <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                              {hof.classification}
-                            </Badge>
-                            <Badge variant="outline" className="border-zinc-700 text-zinc-300">
-                              {hof.source_agent} -&gt; {hof.target_agent}
-                            </Badge>
-                          </div>
-                        </div>
-                        <SafeMarkdownPreview markdown={hof.markdown_preview} />
-                      </div>
-                    ))
-                  )}
-                </CardContent>
-              </Card>
-            </>
+            <HandoffWorkspace
+              key={`${jump.project}:${jump.handoff}`}
+              scopeContext={context}
+              initialProject={jump.project}
+              initialSelection={jump.handoff}
+              handoffs={handoffs}
+              error={handoffsError}
+              onRefresh={loadHealth}
+            />
           )}
-          {hasEnabledReads && activeView === "config" && <ConfigStudioCard />}
+          {hasEnabledReads && activeView === "config" && <ConfigStudioCard key={jump.root} initialRoot={jump.root} />}
         </div>
       </main>
     </div>

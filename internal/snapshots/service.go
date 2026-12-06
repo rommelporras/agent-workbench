@@ -248,6 +248,16 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 	var published ConfigSnapshot
 
 	lockErr := s.store.WithScopeWriteLockFD(cfgRoot.Scope, func(scopeDir, lockFile *os.File) (retErr error) {
+		// Re-verify registered ConfigRoot under lock before creating or mutating any snapshot state.
+		lockedRoot, err := readLockedConfigRoot(scopeDir, cfgRoot.ID)
+		if err != nil {
+			return err
+		}
+		if lockedRoot.RegistrationRevision != cfgRoot.RegistrationRevision ||
+			lockedRoot.ExpectedResolvedPath != cfgRoot.ExpectedResolvedPath {
+			return fmt.Errorf("%w: config root registration changed during snapshot", ErrConflict)
+		}
+
 		snapshotsDir, err := project.EnsurePrivateDirAt(int(scopeDir.Fd()), "snapshots")
 		if err != nil {
 			return err
@@ -274,16 +284,6 @@ func (s *Service) commitCandidates(cfgRoot project.ConfigRoot, clean []configstu
 
 		if err := reconcileScopeLocked(cfgRoot.Scope, gitDirF, lockFile, manifestsDir); err != nil {
 			return err
-		}
-
-		// Re-verify registered ConfigRoot under lock using O_NOFOLLOW + 0700/0600 checks.
-		lockedRoot, err := readLockedConfigRoot(scopeDir, cfgRoot.ID)
-		if err != nil {
-			return err
-		}
-		if lockedRoot.RegistrationRevision != cfgRoot.RegistrationRevision ||
-			lockedRoot.ExpectedResolvedPath != cfgRoot.ExpectedResolvedPath {
-			return fmt.Errorf("%w: config root registration changed during snapshot", ErrConflict)
 		}
 
 		if err := ensureBareGitRepo(gitDirF, lockFile); err != nil {
