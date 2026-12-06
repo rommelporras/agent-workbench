@@ -19,6 +19,8 @@ Open **`http://localhost:47821`** in Windows 11 Chrome.
 - On port conflict, override explicitly: `./bin/agw serve --port 47822`.
 - Verify health from WSL2: `curl -sS -H 'Host: localhost:47821' http://127.0.0.1:47821/healthz`.
 
+For repository registration, opt-in views, handoffs, and config restore, follow the [user guide](user-guide.md).
+
 ---
 
 ## 2. Opt-In Always-On Boot Profile (WSL2 + Windows 11)

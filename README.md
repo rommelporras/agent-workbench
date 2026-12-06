@@ -28,6 +28,8 @@ Private scope HTTP reads remain **disabled by default** (`--enable-personal-read
 
 The dark-first workspace includes a persistent light theme. In opt-in mode, use Ctrl+K or Cmd+K to find views and scoped records. The board shows project details and optional Git drift. Usage charts summarize local token counts. Handoffs & Checkpoints supports capture, preview, recovery, and revision-checked notes. Config Studio shows file content, diffs, snapshots, and restore previews. Export approval and restore execution use the CLI.
 
+Follow the [user guide](docs/user-guide.md) to try the complete workflow with disposable repositories and state.
+
 ## CLI Commands
 
 | Command | Purpose |
@@ -71,4 +73,6 @@ make test-browser # Real-browser Playwright security & accessibility suite (comp
 - [Phase 2D Read-Only Local MCP Spec](docs/phase-2d-mcp-spec.md)
 - [Phase 3 Search & GC Spec](docs/phase-3-spec.md)
 - [Phase 4 UI and Workflow Specification](docs/phase-4-ui-ux-spec.md)
+- [Phase 5 Workspace Specification](docs/phase-5-ux-refactor-spec.md)
 - [Setup & Opt-In Boot Guide](docs/setup.md)
+- [User Guide](docs/user-guide.md)

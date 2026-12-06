@@ -1,6 +1,6 @@
 # Phase 5 Specification — Product UX Refactor, Live Repo Visibility & Registry Cleanup
 
-> **Status:** Slices 5A–5D are complete on `feature/phase-4-control-plane`. Next is Slice 5E (User Guide + Dogfooding).
+> **Status:** Phase 5 (Slices 5A–5E) complete on `feature/phase-4-control-plane`.
 > **Scope:** Bounded Go + CLI additions (`agw project remove`, `agw config remove`, read-only `spec_docs` discovery, opt-in `board?git=1` summary) paired with a cohesive frontend UX overhaul (`Overview`, `Task Board`, resumable 3-step `HandoffWorkspace`, `Config Studio`, `Usage Stats`) and `docs/user-guide.md`.
 
 ---
@@ -144,4 +144,4 @@ Replace the confusing 2-tab form with a guided **"Switch Agent / Create Handoff"
 - **Slice 5B (Handoff Wizard):** Complete and signed off. TypeScript, privacy checks, and all 29 compiled browser tests passed.
 - **Slice 5C (Overview + Task Board):** Complete. TypeScript, privacy checks, and all 31 compiled browser tests passed.
 - **Slice 5D (Config Studio + Usage + Unified UI):** Complete. TypeScript, privacy checks, and all 33 compiled browser tests passed.
-- **Slice 5E (User Guide + Dogfooding + Final Sign-Off):** Pending (next)
+- **Slice 5E (User Guide + Dogfooding + Final Sign-Off):** Complete. `docs/user-guide.md`, `TODO.md`, and doc links verified end-to-end with disposable repos/state; `fmt-check`, `vet`, `test-shell`, `test-privacy` (7/7), `test-go` (`-race -count=1`, 16 packages), `test-web`, `test-security`, and `test-browser` (33/33) passed.

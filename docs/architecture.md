@@ -309,3 +309,7 @@ agent-workbench/
 The embedded React shell defaults to dark mode. Its external entry module restores the local theme preference before rendering. Vite packages the Latin Inter and JetBrains Mono fonts under `/assets/`. Native dialogs and disclosures, external CSS, and SVG presentation attributes support the existing shell CSP.
 
 Health determines which private views may mount. Enabled scopes expose board and usage summaries, metadata search, project detail, checkpoint capture and revision-checked notes, handoff preview and recovery, and Config Studio. The redaction report applies to the returned handoff. CLI commands prepare the operator for final export or single-file restore. The browser renders repository-derived strings as escaped text.
+
+Overview and Task Board read the same board response. Their ordinary requests leave Git inspection disabled. An explicit refresh adds `git=1`, and checklist drift is a separate `drift=1` option. The board endpoint can return bounded spec summaries and an incomplete flag. It rechecks the live registration before publishing repository metadata. The UI offers a checklist starter only from an accessible current registration with a verified empty, unfiltered checklist list.
+
+The handoff wizard pins a checkpoint when it captures one or edits its notes. After an uncertain write, the wizard keeps the current attempt gated until the user reconciles or dismisses it. Config Studio discards results from stale root and file selections. Usage results are keyed to the selected scope and lookback window.
