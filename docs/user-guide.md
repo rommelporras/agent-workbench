@@ -1,6 +1,6 @@
 # Agent Workbench user guide
 
-This walkthrough uses a disposable Git repository, config directory, usage log, and Workbench state. Run the commands from the Agent Workbench checkout in a WSL2 Ubuntu terminal. See the [setup guide](setup.md) for prerequisites, port settings, and the optional always-on service.
+This walkthrough uses a disposable Git repository, config directory, usage log, and Workbench state. Run the commands from the Agent Workbench checkout in a WSL2 Ubuntu terminal. See the [README Quickstart](../README.md#quickstart-v03) for Go, Node.js, npm, and Git prerequisites, and the [setup guide](setup.md) for port settings and the optional always-on service.
 
 ## Build and prepare a demo workspace
 
